@@ -103,6 +103,7 @@ interface PatrolRun {
   handoverNote?: string;
   verifiedStopsCount: number;
   scans: ScanRecord[];
+  endReason?: string;
 }
 
 interface LiveTrailData {
@@ -179,6 +180,22 @@ function resolveGuardCaptureCoords(scan: ScanRecord): { lat: number; lng: number
   return { lat: 0, lng: 0, isEstimated: false };
 }
 
+const ENDED_REASON_LABELS: Record<string, string> = {
+  SHIFT_ENDING: 'Shift ending',
+  OTHER_WORK: 'Other work',
+  EMERGENCY: 'Emergency',
+  ROUTE_BLOCKED: 'Route blocked',
+  AUTO_CLOSED: 'Auto-closed after timeout',
+  OTHER: 'Other reason',
+};
+
+function formatEndedReasonText(reason?: string | null, note?: string | null): string {
+  const label = reason ? (ENDED_REASON_LABELS[reason] || reason.replace(/_/g, ' ')) : '';
+  const cleanNote = (note || '').trim();
+  if (label && cleanNote) return `${label}: ${cleanNote}`;
+  return label || cleanNote;
+}
+
 function formatDuration(startIso: string, endIso: string, stopCount: number): string {
   if (!startIso || !endIso) return '—';
   const diffMs = new Date(endIso).getTime() - new Date(startIso).getTime();
@@ -233,6 +250,8 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
         status: isDone ? 'COMPLETED' : 'PARTIAL',
         verifiedStopsCount: isDone ? totalStops : 0,
         scans: [],
+        endReason: isDone ? undefined : formatEndedReasonText((cs as any).ended_reason, (cs as any).ended_note),
+        handoverNote: isDone ? undefined : (formatEndedReasonText((cs as any).ended_reason, (cs as any).ended_note) || `Ended partially (0/${totalStops} stops done)`),
       });
     });
     if (round.active_session) {
@@ -1292,6 +1311,11 @@ export const ReportsPage: React.FC = () => {
                               <span className="inline-flex items-center rounded-full border border-orange-200 bg-orange-50 px-2.5 py-0.5 text-[10px] font-extrabold text-orange-700">
                                 PARTIALLY ENDED
                               </span>
+                              {run.endReason && (
+                                <span className="text-[10px] font-semibold text-orange-800">
+                                  Reason: {run.endReason}
+                                </span>
+                              )}
                               {run.handoverNote && (
                                 <span className="text-[9px] font-medium text-orange-600">
                                   {run.handoverNote}
