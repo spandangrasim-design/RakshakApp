@@ -200,17 +200,7 @@ const QRGenerator: React.FC = () => {
 
     const map = leaflet.map(mapContainerRef.current).setView(initialCenter, 16);
 
-    if (!existingCp && navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          if (mapInstanceRef.current && currentCheckpoints.length === 0) {
-            mapInstanceRef.current.setView([pos.coords.latitude, pos.coords.longitude], 17);
-          }
-        },
-        () => {},
-        { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
-      );
-    }
+
 
     streetLayerRef.current = leaflet.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap',
@@ -237,6 +227,37 @@ const QRGenerator: React.FC = () => {
       stopMarkersRef.current = [];
     };
   }, [isMapLoaded]);
+
+  // Check existing QR checkpoints first once rounds finish loading; only auto-request GPS if none exist
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    const leaflet = window.L || L;
+    if (!map || !leaflet || !isMapLoaded || isLoadingRounds) return;
+    if (currentCheckpoints.length > 0 || markerInstanceRef.current || cpLat || cpLng) return;
+
+    const allSiteCps = savedRounds.flatMap((r) => r.checkpoints || []).filter((cp) => {
+      const la = parseFloat(cp.lat);
+      const ln = parseFloat(cp.lng);
+      return Number.isFinite(la) && Number.isFinite(ln) && (la !== 0 || ln !== 0);
+    });
+
+    if (allSiteCps.length === 1) {
+      map.setView([parseFloat(allSiteCps[0].lat), parseFloat(allSiteCps[0].lng)], 17);
+    } else if (allSiteCps.length > 1) {
+      const bounds = leaflet.latLngBounds(allSiteCps.map((cp) => [parseFloat(cp.lat), parseFloat(cp.lng)]));
+      map.fitBounds(bounds, { padding: [40, 40], maxZoom: 18 });
+    } else if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (mapInstanceRef.current && currentCheckpoints.length === 0 && !markerInstanceRef.current) {
+            mapInstanceRef.current.setView([pos.coords.latitude, pos.coords.longitude], 17);
+          }
+        },
+        () => {},
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
+      );
+    }
+  }, [savedRounds, isLoadingRounds, isMapLoaded]);
 
   // Render markers for current circuit stops, plus existing saved site checkpoints
   useEffect(() => {
