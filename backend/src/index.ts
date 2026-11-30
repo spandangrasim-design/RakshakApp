@@ -860,6 +860,55 @@ app.on('PATCH',  '/api/v1/incidents/:id/resolve', adminTiers, incidentsMod)
 app.on('DELETE', '/api/v1/incidents/:id', adminTiers, incidentsMod)
 
 app.on(['GET', 'POST'], '/api/v1/admin/configs', adminTiers)
+
+app.get('/api/v1/tenant/geofence', adminTiers, requireTenantFlag((f) => f.module_patrol.allow_industry_geofence), async (c) => {
+  try {
+    const supabase = getSupabase(c.env);
+    const tenantId = scopeTenant(c);
+    if (!tenantId) return c.json({ success: false, error: 'Tenant context required' }, 400);
+    const { data, error } = await supabase
+      .from('tenants')
+      .select('id, name, geofence_enabled, geofence_mode, geofence_center_lat, geofence_center_lng, geofence_radius_m, geofence_polygon')
+      .eq('id', tenantId)
+      .maybeSingle();
+    if (error) throw error;
+    return c.json({ success: true, geofence: data || { geofence_enabled: false, geofence_mode: 'RADIUS' } });
+  } catch (e: any) {
+    return c.json({ success: false, error: errMsg(e, 'Failed to load industry geofence') }, 500);
+  }
+});
+
+app.patch('/api/v1/tenant/geofence', adminTiers, requireTenantFlag((f) => f.module_patrol.allow_industry_geofence), async (c) => {
+  try {
+    const supabase = getSupabase(c.env);
+    const tenantId = scopeTenant(c);
+    if (!tenantId) return c.json({ success: false, error: 'Tenant context required' }, 400);
+    const body = await c.req.json();
+    const enabled = Boolean(body.geofence_enabled);
+    const mode = String(body.geofence_mode || 'RADIUS').toUpperCase() === 'POLYGON' ? 'POLYGON' : 'RADIUS';
+    const centerLat = body.geofence_center_lat !== null && body.geofence_center_lat !== undefined && String(body.geofence_center_lat).trim() !== '' ? Number(body.geofence_center_lat) : null;
+    const centerLng = body.geofence_center_lng !== null && body.geofence_center_lng !== undefined && String(body.geofence_center_lng).trim() !== '' ? Number(body.geofence_center_lng) : null;
+    const radiusM = body.geofence_radius_m !== null && body.geofence_radius_m !== undefined && String(body.geofence_radius_m).trim() !== '' ? Number(body.geofence_radius_m) : null;
+    const polygon = Array.isArray(body.geofence_polygon) ? body.geofence_polygon : null;
+    const { data, error } = await supabase
+      .from('tenants')
+      .update({
+        geofence_enabled: enabled,
+        geofence_mode: mode,
+        geofence_center_lat: Number.isFinite(centerLat as number) ? centerLat : null,
+        geofence_center_lng: Number.isFinite(centerLng as number) ? centerLng : null,
+        geofence_radius_m: Number.isFinite(radiusM as number) && (radiusM as number) > 0 ? radiusM : null,
+        geofence_polygon: polygon,
+      })
+      .eq('id', tenantId)
+      .select('id, name, geofence_enabled, geofence_mode, geofence_center_lat, geofence_center_lng, geofence_radius_m, geofence_polygon')
+      .maybeSingle();
+    if (error) throw error;
+    return c.json({ success: true, geofence: data });
+  } catch (e: any) {
+    return c.json({ success: false, error: errMsg(e, 'Failed to update industry geofence') }, 500);
+  }
+});
 app.on('POST',   '/api/v1/admin/test-gmail', adminTiers, requireModule('module_integrations'),
        requireTenantFlag((f) => f.module_integrations.channels.gmail_oauth))
 app.on('GET',    '/api/v1/access-control/roles', adminTiers)
