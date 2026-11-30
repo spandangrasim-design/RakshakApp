@@ -200,6 +200,7 @@ export function resolveAccess(tenantRaw: any, user: Partial<AppPermissions> | nu
       integration_telegram: tf.module_integrations.channels.telegram_bot,
       daily_reports: tf.module_patrol.allow_daily_reports,
       guest_enrollment: tf.module_patrol.allow_guest_enrollment,
+      industry_geofence: tf.module_patrol.allow_industry_geofence,
       manage_plants: tf.module_patrol.allow_plant_management,
     },
     incident_form_fields: fields,

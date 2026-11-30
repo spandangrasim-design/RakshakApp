@@ -395,12 +395,6 @@ export const PlantManagementPanel: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <p className="text-xs font-bold text-slate-800">Plant Geofence Boundary</p>
-              <p className="text-[11px] text-slate-500">Disabled by default. When enabled, field actions outside the boundary are blocked.</p>
-            </div>
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
               <input
                 type="checkbox"

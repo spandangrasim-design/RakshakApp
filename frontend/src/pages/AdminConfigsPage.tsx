@@ -64,7 +64,7 @@ export default function AdminConfigsPage() {
   const allowSmtp = visibleModules.integration_smtp === true;
   const allowWhatsapp = visibleModules.integration_whatsapp === true;
   const allowTelegram = visibleModules.integration_telegram === true;
-  const allowIndustryGeofence = visibleModules.module_patrol?.allow_industry_geofence === true || visibleModules['module_patrol.allow_industry_geofence'] === true;
+  const allowIndustryGeofence = visibleModules.industry_geofence === true || visibleModules.module_patrol?.allow_industry_geofence === true || visibleModules['module_patrol.allow_industry_geofence'] === true;
   const [gfEnabled, setGfEnabled] = useState<boolean>(false);
   const [gfMode, setGfMode] = useState<'RADIUS' | 'POLYGON'>('RADIUS');
   const [gfLat, setGfLat] = useState<string>('');
