@@ -2622,7 +2622,7 @@ app.post('/api/v1/rounds/renew-all', async (c) => {
 // Runs that were left open for far too long are closed by the scheduler so the board never shows ghosts.
 async function closeStaleRuns(env: Bindings) {
   const supabase = getSupabase(env);
-  const cutoff = new Date(Date.now() - 16 * 3600000).toISOString();
+  const cutoff = new Date(Date.now() - 8 * 3600000).toISOString();
   await supabase.from('patrol_sessions')
     .update({ status: 'ENDED_EARLY', end_time: new Date().toISOString(), ended_reason: 'AUTO_CLOSED', paused_at: null })
     .in('status', ['ACTIVE', 'PAUSED']).lt('start_time', cutoff);

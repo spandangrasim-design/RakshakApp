@@ -331,9 +331,18 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
       handoverNote = `Handed over (${uniqueCps}/${totalStops} stops completed)`;
     } else {
       const msSinceLast = Date.now() - new Date(last.scan_time).getTime();
-      if (msSinceLast > 30 * 60000) {
+      if (msSinceLast > 60 * 60000) {
         runStatus = 'PARTIAL';
-        handoverNote = `Ended partially (${uniqueCps}/${totalStops} stops done)`;
+        const matchedSession = (round.completed_sessions || []).find((cs: any) => {
+          const csStart = new Date(cs.start_time).getTime();
+          const csEnd = cs.end_time ? new Date(cs.end_time).getTime() : Date.now();
+          const firstMs = new Date(first.scan_time).getTime();
+          return cs.guard_id === first.guard_id && firstMs >= csStart - 300000 && firstMs <= csEnd + 300000;
+        });
+        const sessionReason = matchedSession
+          ? formatEndedReasonText((matchedSession as any).ended_reason, (matchedSession as any).ended_note)
+          : '';
+        handoverNote = sessionReason || `No scan activity for 1+ hour (not ended in app) (${uniqueCps}/${totalStops} stops done)`;
       } else {
         runStatus = 'IN_PROGRESS';
       }
@@ -356,6 +365,7 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
       verifiedStopsCount: uniqueCps,
       scans: bucket,
       isHandover,
+      endReason: runStatus === 'PARTIAL' ? handoverNote : undefined,
       handoverNote,
     });
   };
