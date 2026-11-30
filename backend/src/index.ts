@@ -2304,6 +2304,29 @@ app.get('/api/v1/field/routes', async (c) => {
   }
 });
 
+app.post('/api/v1/field/geofence-check', async (c) => {
+  try {
+    const a = c.get('auth');
+    const body = await c.req.json().catch(() => ({}));
+    const supabase = getSupabase(c.env);
+    const fence = await resolveTenantGeofence(supabase, a?.tenant_id, {
+      roundId: body?.round_id || null,
+      plantId: body?.plant_id || null,
+      plantName: body?.plant_name || null,
+    });
+    if (!fence.enforced) {
+      return c.json({ success: true, enforced: false, allowed: true });
+    }
+    const check = checkCoordsInGeofence(fence, body?.lat, body?.lng);
+    if (!check.allowed) {
+      return c.json({ success: false, enforced: true, allowed: false, code: check.code, message: check.message }, 403);
+    }
+    return c.json({ success: true, enforced: true, allowed: true, source: fence.source });
+  } catch (error) {
+    return c.json({ success: false, message: errMsg(error, 'Geofence check failed') }, 500);
+  }
+});
+
 app.post('/api/v1/field/runs/start', async (c) => {
   try {
     const a = c.get('auth');
@@ -5255,7 +5278,7 @@ app.delete('/api/v1/plants/:id', async (c) => {
 // ==========================================
 // 6. TICKETING & INCIDENT COMMAND (WITH DUAL-LAYER GATING ENFORCEMENT)
 // ==========================================
-app.post('/api/v1/incidents', async (c) => {
+app.post('/api/v1/incidents', enforceReadWriteAccess('incidents'), async (c) => {
   try {
     const authHeader = c.req.header('Authorization');
     let callerTokenGuardId: string | null = null;

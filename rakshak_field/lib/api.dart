@@ -45,6 +45,7 @@ class Api {
 
   /// Set by main.dart: send the guard back to the join screen.
   static void Function()? onUnauthorized;
+  static void Function(String message, String? code)? onGeofenceLocked;
 
   static Future<Map<String, dynamic>> _request(
     String method,
@@ -89,7 +90,18 @@ class Api {
       throw ApiException('Your session has ended. Please join again.', status: res.statusCode);
     }
 
-    if (res.statusCode >= 400) {
+        if (res.statusCode == 403) {
+      final code = (data['code'] ?? data['error_code'])?.toString();
+      final isFence = code == 'OUTSIDE_GEOFENCE' ||
+          code == 'GEOFENCE_MISSING_GPS' ||
+          (code ?? '').toUpperCase().contains('GEOFENCE') ||
+          message.toLowerCase().contains('geofence') ||
+          message.toLowerCase().contains('boundary');
+      if (isFence) {
+        onGeofenceLocked?.call(message, code);
+      }
+    }
+if (res.statusCode >= 400) {
       throw ApiException(
         message.isNotEmpty ? message : 'Something went wrong (${res.statusCode}).',
         status: res.statusCode,
