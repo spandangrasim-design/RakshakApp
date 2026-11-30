@@ -23,6 +23,13 @@ export interface PlantRecord {
   assigned_guard_ids?: string[];
   email_notifications_enabled?: boolean;
   is_active: boolean;
+  // RAKSHAK_PLANT_GEOFENCE_UI_V1
+  geofence_enabled?: boolean;
+  geofence_mode?: 'POLYGON' | 'RADIUS' | string | null;
+  geofence_polygon?: any;
+  geofence_center_lat?: number | null;
+  geofence_center_lng?: number | null;
+  geofence_radius_m?: number | null;
 }
 
 export interface PlantGuardOption {
@@ -55,6 +62,12 @@ export const PlantManagementPanel: React.FC<Props> = ({
   const [plantCode, setPlantCode] = useState('');
   const [emailNotificationsEnabled, setEmailNotificationsEnabled] = useState(true);
   const [selectedGuardIds, setSelectedGuardIds] = useState<string[]>([]);
+  const [geofenceEnabled, setGeofenceEnabled] = useState(false);
+  const [geofenceMode, setGeofenceMode] = useState<'POLYGON' | 'RADIUS'>('RADIUS');
+  const [geofenceCenterLat, setGeofenceCenterLat] = useState('');
+  const [geofenceCenterLng, setGeofenceCenterLng] = useState('');
+  const [geofenceRadiusM, setGeofenceRadiusM] = useState('250');
+  const [geofencePolygonJson, setGeofencePolygonJson] = useState('');
 
   // Keep callback ref stable to prevent infinite re-fetch loops
   const onPlantsChangedRef = useRef(onPlantsChanged);
@@ -97,6 +110,12 @@ export const PlantManagementPanel: React.FC<Props> = ({
     setPlantCode('');
     setEmailNotificationsEnabled(true);
     setSelectedGuardIds([]);
+    setGeofenceEnabled(false);
+    setGeofenceMode('RADIUS');
+    setGeofenceCenterLat('');
+    setGeofenceCenterLng('');
+    setGeofenceRadiusM('250');
+    setGeofencePolygonJson('');
   };
 
   const startEdit = (plant: PlantRecord) => {
@@ -105,6 +124,12 @@ export const PlantManagementPanel: React.FC<Props> = ({
     setPlantCode(plant.plant_code || '');
     setEmailNotificationsEnabled(plant.email_notifications_enabled !== false);
     setSelectedGuardIds(Array.isArray(plant.assigned_guard_ids) ? plant.assigned_guard_ids : []);
+    setGeofenceEnabled(Boolean(plant.geofence_enabled));
+    setGeofenceMode(String(plant.geofence_mode || 'RADIUS').toUpperCase() === 'POLYGON' ? 'POLYGON' : 'RADIUS');
+    setGeofenceCenterLat(plant.geofence_center_lat != null ? String(plant.geofence_center_lat) : '');
+    setGeofenceCenterLng(plant.geofence_center_lng != null ? String(plant.geofence_center_lng) : '');
+    setGeofenceRadiusM(plant.geofence_radius_m != null ? String(plant.geofence_radius_m) : '250');
+    setGeofencePolygonJson(plant.geofence_polygon ? JSON.stringify(plant.geofence_polygon) : '');
     setBanner(null);
   };
 
@@ -124,15 +149,40 @@ export const PlantManagementPanel: React.FC<Props> = ({
       const url = editingId ? `${API_BASE}/plants/${editingId}` : `${API_BASE}/plants`;
       const method = editingId ? 'PATCH' : 'POST';
 
+      if (geofenceEnabled && geofenceMode === 'POLYGON' && geofencePolygonJson.trim()) {
+        try {
+          JSON.parse(geofencePolygonJson.trim());
+        } catch {
+          setBanner({ type: 'err', text: 'Invalid polygon JSON. Provide an array of [lat, lng] or {lat, lng} points.' });
+          setSaving(false);
+          return;
+        }
+      }
       const res = await fetch(url, {
         method,
         headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          name: name.trim(),
+        body: JSON.stringify((() => {
+          let parsedPolygon: any = null;
+          if (geofenceEnabled && geofenceMode === 'POLYGON' && geofencePolygonJson.trim()) {
+            try {
+              parsedPolygon = JSON.parse(geofencePolygonJson.trim());
+            } catch {
+              parsedPolygon = '__INVALID_POLYGON__';
+            }
+          }
+          return {
+            name: name.trim(),
           plant_code: plantCode.trim(),
           assigned_guard_ids: selectedGuardIds,
           email_notifications_enabled: emailNotificationsEnabled,
-        }),
+            geofence_enabled: geofenceEnabled,
+            geofence_mode: geofenceMode,
+            geofence_center_lat: geofenceCenterLat.trim() ? Number(geofenceCenterLat) : null,
+            geofence_center_lng: geofenceCenterLng.trim() ? Number(geofenceCenterLng) : null,
+            geofence_radius_m: geofenceRadiusM.trim() ? Number(geofenceRadiusM) : null,
+            geofence_polygon: parsedPolygon,
+          };
+        })()),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
@@ -343,6 +393,86 @@ export const PlantManagementPanel: React.FC<Props> = ({
               );
             })}
           </div>
+        </div>
+
+        <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-bold text-slate-800">Plant Geofence Boundary</p>
+              <p className="text-[11px] text-slate-500">Disabled by default. When enabled, field actions outside the boundary are blocked.</p>
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+              <input
+                type="checkbox"
+                checked={geofenceEnabled}
+                onChange={(e) => setGeofenceEnabled(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+              />
+              <span>{geofenceEnabled ? 'Enabled' : 'Disabled'}</span>
+            </label>
+          </div>
+
+          {geofenceEnabled && (
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600">Mode</label>
+                <select
+                  value={geofenceMode}
+                  onChange={(e) => setGeofenceMode(e.target.value === 'POLYGON' ? 'POLYGON' : 'RADIUS')}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="RADIUS">Radius (Meters)</option>
+                  <option value="POLYGON">Polygon (JSON)</option>
+                </select>
+              </div>
+              {geofenceMode === 'RADIUS' ? (
+                <>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600">Center Lat</label>
+                    <input
+                      type="text"
+                      value={geofenceCenterLat}
+                      onChange={(e) => setGeofenceCenterLat(e.target.value)}
+                      placeholder="22.3072"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600">Center Lng</label>
+                    <input
+                      type="text"
+                      value={geofenceCenterLng}
+                      onChange={(e) => setGeofenceCenterLng(e.target.value)}
+                      placeholder="73.1812"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600">Radius (m)</label>
+                    <input
+                      type="number"
+                      min={10}
+                      value={geofenceRadiusM}
+                      onChange={(e) => setGeofenceRadiusM(e.target.value)}
+                      placeholder="250"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] font-semibold text-slate-600">Polygon Coordinates JSON</label>
+                  <input
+                    type="text"
+                    value={geofencePolygonJson}
+                    onChange={(e) => setGeofencePolygonJson(e.target.value)}
+                    placeholder='[[22.307,73.181],[22.308,73.181],[22.308,73.182]]'
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end">

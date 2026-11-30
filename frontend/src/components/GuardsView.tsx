@@ -1,6 +1,6 @@
 import { useAuth } from '../context/AuthContext';
 import { PlantManagementPanel, PlantRecord } from './PlantManagementPanel';
-import React, { useState, useEffect } from 'react';
+import React, {useState, useEffect, useMemo} from 'react';
 import {
   Plus,
   ShieldCheck,
@@ -91,6 +91,9 @@ interface Guard {
   tenant_name?: string | null;
   is_guest?: boolean;
   tier?: 'SUPER_ADMIN' | 'INDUSTRY_ADMIN' | 'USER' | string;
+  // RAKSHAK_HIERARCHICAL_RBAC_UI_V1
+  delegated_admin_modules?: string[] | null;
+  module_access?: Record<string, 'NONE' | 'READ' | 'READ_WRITE' | string> | null;
   assigned_round_id?: string | null;
   assigned_round_ids?: string[];
   selfie_url?: string | null;
@@ -234,9 +237,38 @@ export const GuardsView: React.FC = () => {
     return keepLicensedOnly ? out : out;
   };
 
+  const HIERARCHICAL_MODULES = [
+    { key: 'patrol', label: 'Patrol & Sessions' },
+    { key: 'checkpoints_qr', label: 'Checkpoints & QR' },
+    { key: 'plants', label: 'Plants & Sites' },
+    { key: 'rounds', label: 'Rounds / Routes' },
+    { key: 'guards', label: 'Guards & Users' },
+    { key: 'incidents', label: 'Incidents' },
+    { key: 'reports', label: 'Reports' },
+    { key: 'geofence', label: 'Geofence Controls' },
+  ] as const;
+
+  const [moduleAccessMap, setModuleAccessMap] = useState<Record<string, 'NONE' | 'READ' | 'READ_WRITE'>>({});
+  const [delegatedAdminModules, setDelegatedAdminModules] = useState<string[]>([]);
+
+  const allowedAdminModuleSet = useMemo(() => {
+    if (isSuper) return new Set<string>(HIERARCHICAL_MODULES.map((m) => m.key));
+    const raw = (me as any)?.delegated_admin_modules;
+    if (Array.isArray(raw) && raw.length > 0) return new Set<string>(raw.map(String));
+    return new Set<string>(HIERARCHICAL_MODULES.map((m) => m.key));
+  }, [isSuper, me]);
+
   const openPermissionsModal = (guard: Guard) => {
     setPermissionsGuard(guard);
     setPermForm(getGuardPermissions(guard));
+    const existingAccess = (guard.module_access && typeof guard.module_access === 'object') ? guard.module_access : {};
+    const initialMap: Record<string, 'NONE' | 'READ' | 'READ_WRITE'> = {};
+    for (const m of HIERARCHICAL_MODULES) {
+      const lvl = String(existingAccess[m.key] || 'READ_WRITE').toUpperCase();
+      initialMap[m.key] = (lvl === 'NONE' || lvl === 'READ' || lvl === 'READ_WRITE') ? lvl : 'READ_WRITE';
+    }
+    setModuleAccessMap(initialMap);
+    setDelegatedAdminModules(Array.isArray(guard.delegated_admin_modules) ? guard.delegated_admin_modules : []);
   };
 
   const handleSavePermissions = async (overridesToSave?: AppPermissions | null) => {
@@ -246,6 +278,8 @@ export const GuardsView: React.FC = () => {
       const token = localStorage.getItem('token') || '';
       const payload = {
         overrides: overridesToSave !== undefined ? overridesToSave : maskToLicensed(permForm),
+        module_access: moduleAccessMap,
+        ...(isSuper && permissionsGuard.tier === 'INDUSTRY_ADMIN' ? { delegated_admin_modules: delegatedAdminModules } : {}),
       };
 
       const res = await fetch(`${API_BASE_URL}/access-control/guards/${permissionsGuard.guard_id}`, {
@@ -1122,6 +1156,70 @@ export const GuardsView: React.FC = () => {
               >
                 Reset to Role Template
               </button>
+            </div>
+
+            {/* Granular Read vs Read/Write Module Access (Capped by Caller Rights) */}
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-black uppercase tracking-wider text-slate-700">
+                  Module Access Level (Read vs. Read/Write)
+                </h4>
+                <span className="text-[11px] text-slate-500">
+                  {isSuper ? 'Super Admin full scope' : 'Capped by your Admin permissions'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                {HIERARCHICAL_MODULES.filter((m) => allowedAdminModuleSet.has(m.key)).map((mod) => {
+                  const val = moduleAccessMap[mod.key] || 'READ_WRITE';
+                  return (
+                    <div key={mod.key} className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-3 py-2">
+                      <span className="font-semibold text-slate-700">{mod.label}</span>
+                      <select
+                        value={val}
+                        onChange={(e) => {
+                          const nextVal = (e.target.value === 'NONE' || e.target.value === 'READ' || e.target.value === 'READ_WRITE')
+                            ? e.target.value
+                            : 'READ_WRITE';
+                          setModuleAccessMap((prev) => ({ ...prev, [mod.key]: nextVal }));
+                        }}
+                        className="rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-xs font-semibold text-slate-800"
+                      >
+                        <option value="NONE">No Access</option>
+                        <option value="READ">Read Only</option>
+                        <option value="READ_WRITE">Read / Write</option>
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {isSuper && permissionsGuard?.tier === 'INDUSTRY_ADMIN' && (
+                <div className="mt-3 border-t border-slate-200 pt-3">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-700 mb-2">
+                    Super Admin → Admin Delegated Modules
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {HIERARCHICAL_MODULES.map((mod) => {
+                      const checked = delegatedAdminModules.includes(mod.key);
+                      return (
+                        <label key={mod.key} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setDelegatedAdminModules((prev) =>
+                                e.target.checked ? Array.from(new Set([...prev, mod.key])) : prev.filter((k) => k !== mod.key)
+                              );
+                            }}
+                            className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
+                          />
+                          <span>{mod.label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Section 1: Home Action Cards */}

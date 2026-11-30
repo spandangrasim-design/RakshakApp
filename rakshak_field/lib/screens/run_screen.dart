@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+import '../widgets/geofence_lock_screen.dart';
 import 'package:uuid/uuid.dart';
 
 import '../api.dart';
@@ -42,6 +43,11 @@ class _RunScreenState extends State<RunScreen> {
   String? _sessionId;
   bool _starting = true;
   bool _busy = false;
+  bool _geofenceLocked = false;
+  bool _geofenceRetrying = false;
+  String _geofenceLockMessage = '';
+  String? _geofenceLockCode;
+  Future<void> Function()? _geofenceRetryAction;
   bool _paused = false;
   String? _error;
   Timer? _clock;
@@ -157,6 +163,44 @@ class _RunScreenState extends State<RunScreen> {
       _lastPingSentAt = DateTime.now();
     } finally {
       _gpsPingInFlight = false;
+    }
+  }
+
+  void _showGeofenceLock(ApiException e, Future<void> Function() retryAction) {
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _geofenceLocked = true;
+      _geofenceRetrying = false;
+      _geofenceLockMessage = e.message;
+      _geofenceLockCode = (e.body?['code'] ?? e.body?['error_code'])?.toString();
+      _geofenceRetryAction = retryAction;
+    });
+  }
+
+  Future<void> _handleGeofenceRetry() async {
+    final retry = _geofenceRetryAction;
+    if (retry == null || _geofenceRetrying) return;
+    setState(() => _geofenceRetrying = true);
+    try {
+      await _position();
+      if (!mounted) return;
+      setState(() {
+        _geofenceLocked = false;
+        _geofenceRetrying = false;
+      });
+      await retry();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _geofenceRetrying = false;
+        _geofenceLocked = true;
+        _geofenceLockMessage = e.message;
+        _geofenceLockCode = (e.body?['code'] ?? e.body?['error_code'])?.toString();
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _geofenceRetrying = false);
     }
   }
 
@@ -293,6 +337,10 @@ class _RunScreenState extends State<RunScreen> {
       });
     } on ApiException catch (e) {
       if (!mounted) return;
+      if (e.isGeofenceLock) {
+        _showGeofenceLock(e, _scan);
+        return;
+      }
       setState(() => _busy = false);
       _snack(e.message);
       return;
@@ -444,6 +492,15 @@ class _RunScreenState extends State<RunScreen> {
   // ---------- UI ----------
   @override
   Widget build(BuildContext context) {
+    if (_geofenceLocked) {
+      return GeofenceLockScreen(
+        message: _geofenceLockMessage,
+        code: _geofenceLockCode,
+        retrying: _geofenceRetrying,
+        onRetry: _handleGeofenceRetry,
+        onDismiss: () => setState(() => _geofenceLocked = false),
+      );
+    }
     final total = _cps.length;
     final done = _scanned.length;
     final allScanned = total > 0 && done >= total;

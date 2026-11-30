@@ -13,7 +13,16 @@ class ApiException implements Exception {
 
   ApiException(this.message, {this.status, this.body = const {}});
 
-  @override
+  @override  bool get isGeofenceLock {
+    if (status != 403) return false;
+    final code = (body?['code'] ?? body?['error_code'] ?? '').toString().toUpperCase();
+    if (code == 'OUTSIDE_GEOFENCE' || code == 'GEOFENCE_MISSING_GPS' || code.contains('GEOFENCE')) {
+      return true;
+    }
+    final m = message.toLowerCase();
+    return m.contains('geofence') || m.contains('boundary') || m.contains('gps coordinates are required');
+  }
+
   String toString() => message;
 }
 
