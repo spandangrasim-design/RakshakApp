@@ -193,9 +193,24 @@ const QRGenerator: React.FC = () => {
     if (!isMapLoaded || !mapContainerRef.current || mapInstanceRef.current || !window.L) return;
 
     const leaflet = window.L;
-    const initialCenter = [22.2751, 73.1560];
+    const existingCp = currentCheckpoints[0] || savedRounds.find((r) => r.checkpoints && r.checkpoints.length > 0)?.checkpoints?.[0];
+    const initialCenter: [number, number] = existingCp
+      ? [parseFloat(existingCp.lat), parseFloat(existingCp.lng)]
+      : [22.2751, 73.1560];
 
     const map = leaflet.map(mapContainerRef.current).setView(initialCenter, 16);
+
+    if (!existingCp && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (mapInstanceRef.current && currentCheckpoints.length === 0) {
+            mapInstanceRef.current.setView([pos.coords.latitude, pos.coords.longitude], 17);
+          }
+        },
+        () => {},
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
+      );
+    }
 
     streetLayerRef.current = leaflet.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap',
