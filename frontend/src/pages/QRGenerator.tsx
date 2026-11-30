@@ -238,7 +238,7 @@ const QRGenerator: React.FC = () => {
     };
   }, [isMapLoaded]);
 
-  // Render numbered stop markers for all checkpoints currently in the circuit
+  // Render markers for current circuit stops, plus existing saved site checkpoints
   useEffect(() => {
     const map = mapInstanceRef.current;
     const leaflet = window.L || L;
@@ -247,18 +247,40 @@ const QRGenerator: React.FC = () => {
     stopMarkersRef.current.forEach((m) => map.removeLayer(m));
     stopMarkersRef.current = [];
 
-    currentCheckpoints.forEach((cp, idx) => {
-      const lat = parseFloat(cp.lat);
-      const lng = parseFloat(cp.lng);
-      if (Number.isFinite(lat) && Number.isFinite(lng)) {
-        const m = leaflet
-          .marker([lat, lng], { icon: createNumberedStopIcon(leaflet, idx + 1) })
-          .bindTooltip(`${idx + 1}. ${cp.name}`, { direction: 'top', offset: [0, -14] })
-          .addTo(map);
-        stopMarkersRef.current.push(m);
-      }
-    });
-  }, [currentCheckpoints, isMapLoaded]);
+    if (currentCheckpoints.length > 0) {
+      currentCheckpoints.forEach((cp, idx) => {
+        const lat = parseFloat(cp.lat);
+        const lng = parseFloat(cp.lng);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          const m = leaflet
+            .marker([lat, lng], { icon: createNumberedStopIcon(leaflet, idx + 1) })
+            .bindTooltip(`${idx + 1}. ${cp.name}`, { direction: 'top', offset: [0, -14] })
+            .addTo(map);
+          stopMarkersRef.current.push(m);
+        }
+      });
+    } else {
+      const existingIcon = leaflet.divIcon({
+        className: 'rakshak-existing-qr-pin',
+        html: `<div style="padding:2px 6px;border-radius:9999px;background:#059669;color:#ffffff;border:2px solid #ffffff;box-shadow:0 2px 6px rgba(0,0,0,0.35);font-size:10px;font-weight:800;white-space:nowrap;">QR</div>`,
+        iconSize: [30, 22],
+        iconAnchor: [15, 11],
+      });
+      savedRounds.forEach((r) => {
+        (r.checkpoints || []).forEach((cp) => {
+          const lat = parseFloat(cp.lat);
+          const lng = parseFloat(cp.lng);
+          if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
+            const m = leaflet
+              .marker([lat, lng], { icon: existingIcon })
+              .bindTooltip(`${r.name} • ${cp.name}`, { direction: 'top', offset: [0, -10] })
+              .addTo(map);
+            stopMarkersRef.current.push(m);
+          }
+        });
+      });
+    }
+  }, [currentCheckpoints, savedRounds, isMapLoaded]);
 
   // Location search: bias results towards Gujarat, India. Explicit state/country
   // terms supplied by the user are preserved.
@@ -407,8 +429,13 @@ const QRGenerator: React.FC = () => {
       (pos) => {
         const { latitude, longitude, accuracy } = pos.coords;
         setGpsAccuracy(Math.round(accuracy));
-        placeSelectionMarker(latitude, longitude, true);
+        setCpLat(latitude.toFixed(6));
+        setCpLng(longitude.toFixed(6));
+        const generatedId = `CP-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+        setCpId((prev) => (prev ? prev : generatedId));
         if (mapInstanceRef.current) {
+          mapInstanceRef.current.invalidateSize();
+          placeSelectionMarker(latitude, longitude, true);
           mapInstanceRef.current.setView([latitude, longitude], 19);
         }
         setIsFetchingGps(false);
