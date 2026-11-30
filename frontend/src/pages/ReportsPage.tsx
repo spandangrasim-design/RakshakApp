@@ -491,6 +491,7 @@ export const ReportsPage: React.FC = () => {
   const [mapZoomFocus, setMapZoomFocus] = useState<'ALL' | 'QR' | 'GUARD'>('ALL');
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const inspectPanelRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<any>(null);
   const hasInitialFitRef = useRef<boolean>(false);
   const userMovedMapRef = useRef<boolean>(false);
@@ -1217,7 +1218,7 @@ export const ReportsPage: React.FC = () => {
                   <th className="w-[130px] px-3 py-3.5">Duration</th>
                   <th className="w-[125px] px-3 py-3.5">Stops</th>
                   <th className="w-[130px] px-3 py-3.5">Status</th>
-                  <th className="w-[180px] py-3.5 pl-3 pr-5 text-right">Actions</th>
+                  
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1320,17 +1321,17 @@ export const ReportsPage: React.FC = () => {
                             </span>
                           )}
                           {run.status === 'PARTIAL' && (
-                            <div className="flex flex-col gap-0.5">
+                            <div className="flex flex-col gap-0.5 whitespace-normal break-words max-w-xs">
                               <span className="inline-flex items-center rounded-full border border-orange-200 bg-orange-50 px-2.5 py-0.5 text-[10px] font-extrabold text-orange-700">
                                 PARTIALLY ENDED
                               </span>
                               {run.endReason && (
-                                <span className="text-[10px] font-semibold text-orange-800">
+                                <span className="text-[10px] font-semibold leading-snug text-orange-800 whitespace-normal break-words">
                                   Reason: {run.endReason}
                                 </span>
                               )}
                               {run.handoverNote && (
-                                <span className="text-[9px] font-medium text-orange-600">
+                                <span className="text-[9px] font-medium leading-snug text-orange-600 whitespace-normal break-words">
                                   {run.handoverNote}
                                 </span>
                               )}
@@ -1348,34 +1349,7 @@ export const ReportsPage: React.FC = () => {
                           )}
                         </td>
 
-                        <td className="whitespace-nowrap py-3.5 pl-3 pr-5 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setMapModalRun(run);
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700 transition hover:bg-emerald-100"
-                            >
-                              <Navigation className="h-3 w-3" /> Live Map
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedRunId(run.runId);
-                              }}
-                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-bold transition ${
-                                isSelected
-                                  ? 'border-slate-900 bg-slate-900 text-white shadow-xs'
-                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                              }`}
-                            >
-                              Inspect <ChevronRight className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </td>
+                        
                       </tr>
                     );
                   })
@@ -1456,7 +1430,7 @@ export const ReportsPage: React.FC = () => {
 
         {/* Selected Patrol Run Inspection Panel */}
         {inspectedRun && (
-          <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-6">
+          <div ref={inspectPanelRef} className="scroll-mt-4 bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-100 pb-4">
               <div>
                 <div className="flex items-center gap-2.5">
