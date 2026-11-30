@@ -1694,6 +1694,50 @@ app.post('/api/v1/rounds', async (c) => {
     const roundTenant = authCtx.tenant_id;
     if (!roundTenant) return c.json({ success: false, message: 'Select a tenant before creating routes.' }, 400);
 
+    // RAKSHAK_ROUND_GEOFENCE_CHECK_V1
+    const fenceOverrideEnabled = Boolean(body?.geofence_override_enabled);
+    const fenceCfg: ActiveGeofence = fenceOverrideEnabled
+      ? {
+          enforced: true,
+          source: 'ROUND_OVERRIDE',
+          mode: String(body?.geofence_mode || 'RADIUS').toUpperCase() === 'POLYGON' ? 'POLYGON' : 'RADIUS',
+          polygon: Array.isArray(body?.geofence_polygon) ? body.geofence_polygon : undefined,
+          center:
+            body?.geofence_center_lat != null &&
+            body?.geofence_center_lat !== '' &&
+            body?.geofence_center_lng != null &&
+            body?.geofence_center_lng !== ''
+              ? { lat: Number(body.geofence_center_lat), lng: Number(body.geofence_center_lng) }
+              : undefined,
+          radiusMeters: body?.geofence_radius_m != null && body?.geofence_radius_m !== '' ? Number(body.geofence_radius_m) : 250,
+        }
+      : await resolveTenantGeofence(supabase, roundTenant, { roundId: activeRoundId || null });
+
+    if (fenceCfg.enforced && Array.isArray(checkpoints)) {
+      for (const cp of checkpoints) {
+        const latNum = cp?.lat !== undefined && cp?.lat !== '' ? Number(cp.lat) : NaN;
+        const lngNum = cp?.lng !== undefined && cp?.lng !== '' ? Number(cp.lng) : NaN;
+        const verdict = checkCoordsInGeofence(fenceCfg, latNum, lngNum);
+        if (!verdict.allowed) {
+          return c.json({
+            success: false,
+            code: verdict.code,
+            message: `Checkpoint "${cp?.name || cp?.id || 'route'}" is outside the active geofence boundary.`,
+          }, 403);
+        }
+      }
+    }
+
+    const roundFenceColumns: Record<string, any> = {};
+    if (typeof body?.geofence_override_enabled === 'boolean') {
+      roundFenceColumns.geofence_override_enabled = body.geofence_override_enabled;
+      roundFenceColumns.geofence_mode = fenceOverrideEnabled ? (String(body?.geofence_mode || 'RADIUS').toUpperCase() === 'POLYGON' ? 'POLYGON' : 'RADIUS') : null;
+      roundFenceColumns.geofence_polygon = fenceOverrideEnabled ? (body?.geofence_polygon ?? null) : null;
+      roundFenceColumns.geofence_center_lat = fenceOverrideEnabled && body?.geofence_center_lat != null ? Number(body.geofence_center_lat) : null;
+      roundFenceColumns.geofence_center_lng = fenceOverrideEnabled && body?.geofence_center_lng != null ? Number(body.geofence_center_lng) : null;
+      roundFenceColumns.geofence_radius_m = fenceOverrideEnabled && body?.geofence_radius_m != null ? Number(body.geofence_radius_m) : null;
+    }
+
     if (activeRoundId) {
       const { data: existingRound } = await supabase.from('rounds').select('tenant_id').eq('id', activeRoundId).maybeSingle();
       if (!existingRound || (authCtx.tier !== 'SUPER_ADMIN' && existingRound.tenant_id !== roundTenant)) {
@@ -1701,7 +1745,7 @@ app.post('/api/v1/rounds', async (c) => {
       }
       const { error: updateError } = await supabase
         .from('rounds')
-        .update({ name })
+        .update({ name, ...roundFenceColumns })
         .eq('id', activeRoundId);
 
       if (updateError) return c.json({ success: false, message: errMsg(updateError) }, 500);
@@ -1710,7 +1754,7 @@ app.post('/api/v1/rounds', async (c) => {
     } else {
       const { data: newRound, error: insertError } = await supabase
         .from('rounds')
-        .insert([{ name, tenant_id: roundTenant }])
+        .insert([{ name, tenant_id: roundTenant, ...roundFenceColumns }])
         .select()
         .single();
 
