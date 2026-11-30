@@ -106,6 +106,10 @@ const QRGenerator: React.FC = () => {
   const [cpId, setCpId] = useState('');
   const [cpLat, setCpLat] = useState('');
   const [cpLng, setCpLng] = useState('');
+  const [coordMode, setCoordMode] = useState<'gps' | 'manual'>('gps');
+  const [isFetchingGps, setIsFetchingGps] = useState(false);
+  const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
+  const [gpsError, setGpsError] = useState<string | null>(null);
 
   const [savedRounds, setSavedRounds] = useState<PatrolRound[]>([]);
   const [isLoadingRounds, setIsLoadingRounds] = useState(false);
@@ -377,6 +381,37 @@ const QRGenerator: React.FC = () => {
     }
   };
 
+  const handleFetchCurrentLocation = () => {
+    if (!navigator.geolocation) {
+      setGpsError('GPS is not supported by this browser/device.');
+      return;
+    }
+    setIsFetchingGps(true);
+    setGpsError(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const { latitude, longitude, accuracy } = pos.coords;
+        setGpsAccuracy(Math.round(accuracy));
+        placeSelectionMarker(latitude, longitude, true);
+        if (mapInstanceRef.current) {
+          mapInstanceRef.current.setView([latitude, longitude], 19);
+        }
+        setIsFetchingGps(false);
+      },
+      (err) => {
+        setIsFetchingGps(false);
+        if (err.code === err.PERMISSION_DENIED) {
+          setGpsError('Location permission denied. Allow GPS access in browser settings.');
+        } else if (err.code === err.TIMEOUT) {
+          setGpsError('GPS signal timed out. Step outdoors or near a window and retry.');
+        } else {
+          setGpsError('Unable to read GPS location. Try again or switch to Manual mode.');
+        }
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+    );
+  };
+
   const handleAddCheckpoint = (e: React.FormEvent) => {
     e.preventDefault();
     if (!roundName.trim()) {
@@ -389,6 +424,8 @@ const QRGenerator: React.FC = () => {
       setCpId('');
       setCpLat('');
       setCpLng('');
+      setGpsAccuracy(null);
+      setGpsError(null);
 
       if (markerInstanceRef.current && mapInstanceRef.current) {
         mapInstanceRef.current.removeLayer(markerInstanceRef.current);
@@ -929,6 +966,54 @@ const QRGenerator: React.FC = () => {
             </div>
           </div>
 
+          {/* Coordinate Capture Mode Switcher */}
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => { setCoordMode('gps'); setGpsError(null); }}
+                className={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${coordMode === 'gps' ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-200/70'}`}
+              >
+                📍 On-Site GPS Capture
+              </button>
+              <button
+                type="button"
+                onClick={() => { setCoordMode('manual'); setGpsError(null); }}
+                className={`rounded-lg px-2.5 py-1 text-xs font-bold transition ${coordMode === 'manual' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-200/70'}`}
+              >
+                ✏️ Manual / Map Pin
+              </button>
+            </div>
+
+            {coordMode === 'gps' ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {gpsAccuracy !== null && (
+                  <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${gpsAccuracy <= 20 ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                    GPS Accuracy: ±{gpsAccuracy}m {gpsAccuracy > 20 ? '(Move outdoors for better lock)' : '(Locked)'}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={handleFetchCurrentLocation}
+                  disabled={isFetchingGps}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-60"
+                >
+                  {isFetchingGps ? 'Fetching GPS...' : 'Fetch My Current Location'}
+                </button>
+              </div>
+            ) : (
+              <span className="text-[11px] font-medium text-slate-500">
+                Click on the map, drag the red pin, or enter coordinates manually below.
+              </span>
+            )}
+          </div>
+
+          {gpsError && (
+            <div className="mb-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+              {gpsError}
+            </div>
+          )}
+
           {/* Checkpoint Input Form */}
           <form onSubmit={handleAddCheckpoint} className="flex flex-wrap items-end gap-3">
             <div className="min-w-[200px] flex-1">
@@ -955,25 +1040,29 @@ const QRGenerator: React.FC = () => {
             </div>
 
             <div className="min-w-[150px] flex-1">
-              <label className="mb-1 block text-xs font-bold text-slate-600">Latitude</label>
+              <label className="mb-1 block text-xs font-bold text-slate-600">Latitude {coordMode === 'gps' ? '(GPS)' : ''}</label>
               <input
                 type="number"
                 step="any"
                 value={cpLat}
+                readOnly={coordMode === 'gps'}
+                placeholder={coordMode === 'gps' ? 'Tap Fetch Location' : '22.307200'}
                 onChange={(e) => setCpLat(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-xs outline-none"
+                className={`w-full rounded-xl border px-3.5 py-2 font-mono text-xs outline-none ${coordMode === 'gps' ? 'border-emerald-200 bg-emerald-50/50 text-slate-700' : 'border-slate-200 bg-slate-50'}`}
                 required
               />
             </div>
 
             <div className="min-w-[150px] flex-1">
-              <label className="mb-1 block text-xs font-bold text-slate-600">Longitude</label>
+              <label className="mb-1 block text-xs font-bold text-slate-600">Longitude {coordMode === 'gps' ? '(GPS)' : ''}</label>
               <input
                 type="number"
                 step="any"
                 value={cpLng}
+                readOnly={coordMode === 'gps'}
+                placeholder={coordMode === 'gps' ? 'Tap Fetch Location' : '73.181200'}
                 onChange={(e) => setCpLng(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-xs outline-none"
+                className={`w-full rounded-xl border px-3.5 py-2 font-mono text-xs outline-none ${coordMode === 'gps' ? 'border-emerald-200 bg-emerald-50/50 text-slate-700' : 'border-slate-200 bg-slate-50'}`}
                 required
               />
             </div>
