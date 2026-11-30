@@ -599,26 +599,6 @@ function checkCoordsInGeofence(fence: ActiveGeofence, lat: unknown, lng: unknown
   return { allowed: true };
 }
 
-function enforceReadWriteAccess(moduleKey: string) {
-  return async (c: any, next: () => Promise<void>) => {
-    const a = c.get('auth') as AuthContext | undefined;
-    if (!a) return next();
-    if (a.tier === 'SUPER_ADMIN') return next();
-    const method = String(c.req.method || 'GET').toUpperCase();
-    const isWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
-    const rawMap = (a as any)?.module_access || (a as any)?.app_permissions?.module_access || null;
-    if (rawMap && typeof rawMap === 'object' && moduleKey in rawMap) {
-      const level = String(rawMap[moduleKey] || 'READ_WRITE').toUpperCase();
-      if (level === 'NONE') {
-        return c.json({ success: false, code: 'MODULE_ACCESS_DENIED', message: 'Access denied for this module.' }, 403);
-      }
-      if (level === 'READ' && isWrite) {
-        return c.json({ success: false, code: 'READ_ONLY_MODULE', message: 'Read-only access: write operations are not permitted.' }, 403);
-      }
-    }
-    await next();
-  };
-}
 
 
 function extractGuardCoordsFromScan(scan: any): { lat: number; lng: number } {
@@ -5322,7 +5302,7 @@ app.delete('/api/v1/plants/:id', async (c) => {
 // ==========================================
 // 6. TICKETING & INCIDENT COMMAND (WITH DUAL-LAYER GATING ENFORCEMENT)
 // ==========================================
-app.post('/api/v1/incidents', enforceReadWriteAccess('incidents'), async (c) => {
+app.post('/api/v1/incidents', async (c) => {
   try {
     const authHeader = c.req.header('Authorization');
     let callerTokenGuardId: string | null = null;
