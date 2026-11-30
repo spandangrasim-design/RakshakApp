@@ -250,8 +250,8 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
         status: isDone ? 'COMPLETED' : 'PARTIAL',
         verifiedStopsCount: isDone ? totalStops : 0,
         scans: [],
-        endReason: isDone ? undefined : formatEndedReasonText((cs as any).ended_reason, (cs as any).ended_note),
-        handoverNote: isDone ? undefined : (formatEndedReasonText((cs as any).ended_reason, (cs as any).ended_note) || `Ended partially (0/${totalStops} stops done)`),
+        endReason: isDone ? undefined : (formatEndedReasonText((cs as any).ended_reason, (cs as any).ended_note) || 'Auto-closed after timeout'),
+        handoverNote: isDone ? undefined : `Ended partially (0/${totalStops} stops done)`,
       });
     });
     if (round.active_session) {
@@ -322,12 +322,14 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
     const isHandover = !!nextScan && nextScan.guard_id !== first.guard_id;
 
     let runStatus: 'COMPLETED' | 'IN_PROGRESS' | 'PAUSED' | 'PARTIAL' = 'IN_PROGRESS';
+    let endReason: string | undefined = undefined;
     let handoverNote = '';
 
     if (isCompleted) {
       runStatus = 'COMPLETED';
     } else if (isHandover) {
       runStatus = 'PARTIAL';
+      endReason = 'Handed over to next guard';
       handoverNote = `Handed over (${uniqueCps}/${totalStops} stops completed)`;
     } else {
       const msSinceLast = Date.now() - new Date(last.scan_time).getTime();
@@ -342,7 +344,8 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
         const sessionReason = matchedSession
           ? formatEndedReasonText((matchedSession as any).ended_reason, (matchedSession as any).ended_note)
           : '';
-        handoverNote = sessionReason || `No scan activity for 1+ hour (not ended in app) (${uniqueCps}/${totalStops} stops done)`;
+        endReason = sessionReason || 'Auto-closed after timeout';
+        handoverNote = `No scan activity for 1+ hour (not ended in app) (${uniqueCps}/${totalStops} stops done)`;
       } else {
         runStatus = 'IN_PROGRESS';
       }
@@ -365,7 +368,7 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
       verifiedStopsCount: uniqueCps,
       scans: bucket,
       isHandover,
-      endReason: runStatus === 'PARTIAL' ? handoverNote : undefined,
+      endReason,
       handoverNote,
     });
   };
