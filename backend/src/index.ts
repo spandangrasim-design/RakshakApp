@@ -1854,7 +1854,7 @@ app.post('/api/v1/guest/register', async (c) => {
     if ((await isLoginLocked(supabase, codeKey)) > 0) return c.json({ success: false, message: 'Too many wrong codes. Try again later.' }, 429);
     if (!safeEqual(input.join_code.trim().toUpperCase(), String(tenant.guest_join_code).trim().toUpperCase())) {
       await recordLoginFailure(supabase, codeKey, 8);
-      return c.json({ success: false, message: 'Wrong site code.' }, 403);
+      return c.json({ success: false, message: 'Unable to complete registration. Please contact your site administrator.' }, 403);
     }
 
     const origin = new URL(c.req.url).origin;
@@ -1866,7 +1866,7 @@ app.post('/api/v1/guest/register', async (c) => {
     let guard: any = existing.data;
 
     if (guard) {
-      if (guard.is_active === false) return c.json({ success: false, message: 'This number has been blocked by your administrator.' }, 403);
+      if (guard.is_active === false) return c.json({ success: false, message: 'Unable to complete registration. Please contact your site administrator.' }, 403);
       await supabase.from('guards').update({ full_name: input.full_name, selfie_url: selfieUrl, last_device_id: input.device_id || null }).eq('guard_id', guard.guard_id);
     } else {
       const base: Record<string, any> = {
