@@ -1242,7 +1242,12 @@ export const ReportsPage: React.FC = () => {
                     return (
                       <tr
                         key={run.runId}
-                        onClick={() => setSelectedRunId(run.runId)}
+                        onClick={() => {
+                          setSelectedRunId(run.runId);
+                          requestAnimationFrame(() => {
+                            inspectPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                          });
+                        }}
                         className={`cursor-pointer transition ${
                           isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50/90'
                         }`}
