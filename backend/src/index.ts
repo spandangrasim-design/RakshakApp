@@ -546,16 +546,27 @@ async function resolveTenantGeofence(
     if (rFence) return rFence;
   }
 
-  let pQuery = supabase
+  // Industry-level boundary: check tenant record first (if entitlement & boundary are enabled by Industry Admin)
+  const { data: tRow } = await supabase
+    .from('tenants')
+    .select('id, features, geofence_enabled, geofence_mode, geofence_polygon, geofence_center_lat, geofence_center_lng, geofence_radius_m')
+    .eq('id', tenantId)
+    .maybeSingle();
+
+  const industryEntitled = Boolean(tRow?.features?.module_patrol?.allow_industry_geofence);
+  if (industryEntitled && tRow?.geofence_enabled) {
+    const tFence = buildBoundaryFromRow(tRow, true, 'PLANT_DEFAULT');
+    if (tFence) return tFence;
+  }
+
+  // Fallback to any enabled tenant boundary row across the Industry (applies across all sub-plants of the tenant)
+  const { data: pRows } = await supabase
     .from('plants')
     .select('id, name, is_active, geofence_enabled, geofence_mode, geofence_polygon, geofence_center_lat, geofence_center_lng, geofence_radius_m')
     .eq('tenant_id', tenantId)
-    .eq('geofence_enabled', true);
+    .eq('geofence_enabled', true)
+    .limit(5);
 
-  if (opts.plantId) pQuery = pQuery.eq('id', opts.plantId);
-  else if (opts.plantName) pQuery = pQuery.eq('name', opts.plantName);
-
-  const { data: pRows } = await pQuery.limit(5);
   for (const p of pRows || []) {
     const pFence = buildBoundaryFromRow(p, Boolean(p.geofence_enabled), 'PLANT_DEFAULT');
     if (pFence) return pFence;

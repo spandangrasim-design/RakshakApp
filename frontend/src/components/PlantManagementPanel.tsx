@@ -175,7 +175,7 @@ export const PlantManagementPanel: React.FC<Props> = ({
           plant_code: plantCode.trim(),
           assigned_guard_ids: selectedGuardIds,
           email_notifications_enabled: emailNotificationsEnabled,
-            geofence_enabled: geofenceEnabled,
+            geofence_enabled: false,
             geofence_mode: geofenceMode,
             geofence_center_lat: geofenceCenterLat.trim() ? Number(geofenceCenterLat) : null,
             geofence_center_lng: geofenceCenterLng.trim() ? Number(geofenceCenterLng) : null,
