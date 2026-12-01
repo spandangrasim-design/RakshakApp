@@ -535,6 +535,11 @@ async function resolveTenantGeofence(
 ): Promise<ActiveGeofence> {
   if (!tenantId) return { enforced: false, source: 'NONE' };
 
+  // PHASE0: Level-1 master switch. The Super Admin entitlement must be ON before ANY fence
+  // (round override, tenant, plant) can apply. Missing/false/error => no enforcement.
+  const { data: gateRow } = await supabase.from('tenants').select('features').eq('id', tenantId).maybeSingle();
+  if (gateRow?.features?.module_patrol?.allow_industry_geofence !== true) return { enforced: false, source: 'NONE' };
+
   if (opts.roundId) {
     const { data: rRow } = await supabase
       .from('rounds')

@@ -43,6 +43,12 @@ class Api {
     } catch (_) {}
   }
 
+  /// Asks the server whether this GPS position is inside the allowed work zone.
+  /// Throws ApiException (status 403, code OUTSIDE_GEOFENCE) when outside.
+  static Future<void> checkGeofence({required double lat, required double lng}) async {
+    await _request('POST', '/field/geofence-check', body: {'lat': lat, 'lng': lng});
+  }
+
   /// Set by main.dart: send the guard back to the join screen.
   static void Function()? onUnauthorized;
   static void Function(String message, String? code)? onGeofenceLocked;

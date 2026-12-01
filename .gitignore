@@ -88,3 +88,12 @@ Thumbs.db
 rakshak_mobile/android/key.properties
 *.jks
 *.keystore
+
+# --- added by phase0_step1 ---
+.env
+.env.*
+rakshak_mobile/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+**/ios/Flutter/Generated.xcconfig
+**/ios/Flutter/flutter_export_environment.sh
+**/ios/Runner/GeneratedPluginRegistrant.*
+_phase0_backup/
