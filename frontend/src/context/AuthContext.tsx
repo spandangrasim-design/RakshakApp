@@ -9,6 +9,7 @@ export interface VisibleModules {
   module_integrations?: boolean;
   module_activity_logs?: boolean;
   module_sync_queue?: boolean;
+  module_geofencing?: boolean;
   integration_gmail?: boolean;
   integration_whatsapp?: boolean;
   integration_telegram?: boolean;

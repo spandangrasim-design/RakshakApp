@@ -3,7 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { Link, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard, FileText, AlertTriangle, Users, QrCode, Sliders, Building2,
-  LogOut, ChevronsLeft, ChevronsRight, Shield, Mail, MoreHorizontal, X,
+  LogOut, ChevronsLeft, ChevronsRight, Shield, Mail, MapPin, MoreHorizontal, X,
 } from 'lucide-react';
 
 /**
@@ -29,6 +29,7 @@ const TITLES: [RegExp, string][] = [
   [/^\/incidents/, 'Incident queue'],
   [/^\/guards/, 'People & access'],
   [/^\/qr-generator/, 'Routes & QR codes'],
+  [/^\/geofencing/, 'Geofencing'],
   [/^\/daily-reports/, 'Daily shift reports'],
   [/^\/admin\/configs/, 'Integrations'],
 ];
@@ -98,6 +99,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         { to: '/guards', label: 'People & access', short: 'People', icon: <Users className={ic} />, show: true, match: (p) => p.startsWith('/guards') },
         { to: '/daily-reports', label: 'Daily reports', short: 'Daily', icon: <Mail className={ic} />, show: !isSuper && modules.module_patrol === true && modules.daily_reports === true, match: (p) => p.startsWith('/daily-reports') },
         { to: '/qr-generator', label: 'Routes & QR codes', short: 'QR', icon: <QrCode className={ic} />, show: modules.module_qr_generator === true, match: (p) => p.startsWith('/qr-generator') },
+        { to: '/geofencing', label: 'Geofencing', short: 'Zones', icon: <MapPin className={ic} />, show: !isSuper && modules.module_geofencing === true, match: (p) => p.startsWith('/geofencing') },
         { to: '/admin/configs', label: 'Integrations', short: 'Setup', icon: <Sliders className={ic} />, show: modules.module_integrations === true, match: (p) => p.startsWith('/admin/configs') },
       ],
     },

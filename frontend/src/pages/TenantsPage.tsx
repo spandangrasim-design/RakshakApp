@@ -50,6 +50,7 @@ const CATALOG: ModuleDef[] = [
   { path: 'module_qr_generator', label: 'QR Generator', children: [{ path: 'module_qr_generator.allow_pdf_export', label: 'PDF export' }] },
   { path: 'module_activity_logs', label: 'Activity Log', children: [] },
   { path: 'module_sync_queue', label: 'Sync Queue', children: [] },
+  { path: 'module_geofencing', label: 'Geofencing (work-zone lock for guards)', children: [] },
 ];
 
 const getPath = (obj: any, path: string): boolean => {

@@ -43,6 +43,7 @@ export interface TenantFeatures {
   module_qr_generator: { enabled: boolean; allow_pdf_export: boolean }
   module_activity_logs: { enabled: boolean }
   module_sync_queue: { enabled: boolean }
+  module_geofencing: { enabled: boolean } // Level 1: Super Admin allows the Geofencing module for this industry
 }
 
 // Nothing is licensed by default. A new tenant must be explicitly provisioned.
@@ -64,6 +65,7 @@ export const NO_FEATURES: TenantFeatures = {
   module_qr_generator: { enabled: false, allow_pdf_export: false },
   module_activity_logs: { enabled: false },
   module_sync_queue: { enabled: false },
+  module_geofencing: { enabled: false },
 }
 
 // Every flag is read with `=== true` so a missing/garbled value can never grant access.
@@ -111,6 +113,7 @@ export function normalizeTenantFeatures(raw: any): TenantFeatures {
     module_qr_generator: { enabled: t(q.enabled), allow_pdf_export: t(q.enabled) && t(q.allow_pdf_export) },
     module_activity_logs: { enabled: t((r.module_activity_logs || {}).enabled) },
     module_sync_queue: { enabled: t((r.module_sync_queue || {}).enabled) },
+    module_geofencing: { enabled: t((r.module_geofencing || {}).enabled) },
   }
 }
 
@@ -194,6 +197,7 @@ export function resolveAccess(tenantRaw: any, user: Partial<AppPermissions> | nu
       module_integrations: tf.module_integrations.enabled,
       module_activity_logs: tf.module_activity_logs.enabled,
       module_sync_queue: tf.module_sync_queue.enabled,
+      module_geofencing: tf.module_geofencing.enabled,
       integration_gmail: tf.module_integrations.channels.gmail_oauth,
       integration_smtp: tf.module_integrations.channels.smtp_email,
       integration_whatsapp: tf.module_integrations.channels.whatsapp_api,
