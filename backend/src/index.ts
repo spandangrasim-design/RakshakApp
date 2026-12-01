@@ -4,6 +4,7 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { sign, verify } from 'hono/jwt' 
 import { createClient } from '@supabase/supabase-js'
+import { registerGeofenceRoutes } from './geofence/routes'
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
 import {
@@ -822,6 +823,9 @@ app.use('/api/v1/*', async (c, next) => {
 
 const incidentsMod = requireModule('module_incidents')
 
+// PHASE1: geofence admin + policy API (must stay AFTER the global requireAuth middleware above)
+registerGeofenceRoutes(app, { getSupabase, adminOnly: adminTiers })
+
 app.on('POST',   '/api/v1/scans', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('GET',    '/api/v1/scans', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('GET',    '/api/v1/rounds/:id/scans', adminTiers, requireModule('module_patrol'), ownedRow('rounds', 'id', 'id'))
@@ -1031,13 +1035,13 @@ app.post('/api/v1/auth/login', async (c) => {
 // ==========================================
 // 2. PATROL SCANS API
 // ==========================================
-interface CheckpointRow { checkpoint_id: string; lat: any; lng: any; qr_payload: string | null; tenant_id: string | null }
+interface CheckpointRow { checkpoint_id: string; lat: any; lng: any; qr_payload: string | null; tenant_id: string | null; round_id?: string | null }
 
 /** The checkpoint must exist AND belong to the caller's organization. */
 async function loadCheckpointForScan(supabase: any, auth: AuthContext, checkpointId: string): Promise<CheckpointRow | null> {
   const { data: cp } = await supabase
     .from('checkpoints')
-    .select('checkpoint_id, lat, lng, qr_payload, tenant_id')
+    .select('checkpoint_id, lat, lng, qr_payload, tenant_id, round_id')
     .eq('checkpoint_id', checkpointId)
     .maybeSingle()
   if (!cp) return null
@@ -1157,7 +1161,7 @@ app.post('/api/v1/scans', async (c) => {
             paused_seconds: (s.paused_seconds || 0) + pausedExtraSeconds(s),
           }).eq('id', s.id);
           if (cp.tenant_id || auth.tenant_id) {
-            c.executionCtx.waitUntil(dispatchRouteCompletionReport(c.env, cp.tenant_id || auth.tenant_id, guard_id, s, doneAt));
+            c.executionCtx.waitUntil(dispatchRouteCompletionReport(c.env, (cp.tenant_id || auth.tenant_id) as string, guard_id, s, doneAt));
           }
           routeCompleted = true;
         }
