@@ -13,11 +13,11 @@
 // Nothing here blocks any user action; enforcement is a separate, later step.
 // =============================================================================
 import { z } from 'zod'
-import { isLevel1Enabled, loadPolicy, GeofenceUnavailable } from './policy'
+import { isLevel1Enabled, loadPolicy, GeofenceUnavailable, analyzePolygon, type LatLng } from './policy'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MAX_FENCES_PER_TENANT = 50
-const FENCE_COLS = 'id, tenant_id, plant_id, name, site_name, address, center_lat, center_lng, radius_m, is_active, created_by, updated_by, created_at, updated_at'
+const FENCE_COLS = 'id, tenant_id, plant_id, name, site_name, address, center_lat, center_lng, radius_m, is_active, shape, boundary, created_by, updated_by, created_at, updated_at'
 
 // numbers may arrive as "22.3" from a form; empty string / null must NOT silently become 0
 const num = (inner: z.ZodNumber) =>
@@ -36,11 +36,30 @@ const createSchema = z.object({
   radius_m: num(z.number().int().min(25).max(5000)),
   is_active: z.boolean().optional(),
 })
-const patchSchema = createSchema.partial()
+// A drawn boundary: centre and radius are derived by the server, so the client does not send them.
+const boundarySchema = z.array(z.tuple([num(z.number().min(-90).max(90)), num(z.number().min(-180).max(180))])).min(3).max(200)
+const polygonCreateSchema = z.object({
+  name: createSchema.shape.name,
+  site_name: createSchema.shape.site_name,
+  address: createSchema.shape.address,
+  plant_id: createSchema.shape.plant_id,
+  is_active: z.boolean().optional(),
+  shape: z.literal('POLYGON'),
+  boundary: boundarySchema,
+})
+const patchSchema = createSchema.partial().extend({
+  shape: z.enum(['CIRCLE', 'POLYGON']).optional(),
+  boundary: boundarySchema.optional(),
+})
 const settingsSchema = z.object({
   geofence_enabled: z.boolean().optional(),
   geofence_enforcement: z.enum(['AUDIT', 'ENFORCE']).optional(),
 })
+
+async function supabase_shape_check(supabase: any, id: string, tenantId: string): Promise<string | null> {
+  const r = await supabase.from('geofences').select('shape').eq('id', id).eq('tenant_id', tenantId).maybeSingle()
+  return r?.data?.shape ?? null
+}
 
 type Deps = { getSupabase: (env: any) => any; adminOnly: any }
 
@@ -142,9 +161,19 @@ export function registerGeofenceRoutes(app: any, { getSupabase, adminOnly }: Dep
       const a = c.get('auth')
       const tenantId = targetTenant(c)
       if (!tenantId) return fail(c, 400, 'tenant_id is required.')
-      const parsed = createSchema.safeParse(await c.req.json().catch(() => null))
-      if (!parsed.success) return fail(c, 400, 'Invalid geofence: ' + parsed.error.issues.map((i) => i.path.join('.') || 'body').join(', '))
-      const b = parsed.data
+      const raw = await c.req.json().catch(() => null)
+      const isPoly = !!raw && typeof raw === 'object' && raw.shape === 'POLYGON'
+      const parsed: any = isPoly ? polygonCreateSchema.safeParse(raw) : createSchema.safeParse(raw)
+      if (!parsed.success) return fail(c, 400, 'Invalid geofence: ' + parsed.error.issues.map((i: any) => i.path.join('.') || 'body').join(', '))
+      const b: any = { ...parsed.data }
+      let shape: 'CIRCLE' | 'POLYGON' = 'CIRCLE'
+      let boundary: LatLng[] | null = null
+      if (isPoly) {
+        const an = analyzePolygon(b.boundary)
+        if ('error' in an) return fail(c, 400, 'Invalid geofence: ' + an.error)
+        shape = 'POLYGON'; boundary = b.boundary
+        b.center_lat = an.center_lat; b.center_lng = an.center_lng; b.radius_m = an.radius_m
+      }
       if (b.center_lat === 0 && b.center_lng === 0) return fail(c, 400, 'Invalid geofence: pick a real location on the map.')
 
       const supabase = getSupabase(c.env)
@@ -173,6 +202,8 @@ export function registerGeofenceRoutes(app: any, { getSupabase, adminOnly }: Dep
           center_lng: b.center_lng,
           radius_m: b.radius_m,
           is_active: b.is_active !== false,
+          shape,
+          boundary,
           created_by: a.guard_id,
           updated_by: a.guard_id,
         }])
@@ -199,8 +230,24 @@ export function registerGeofenceRoutes(app: any, { getSupabase, adminOnly }: Dep
       if (!tenantId) return fail(c, 400, 'tenant_id is required.')
       const parsed = patchSchema.safeParse(await c.req.json().catch(() => null))
       if (!parsed.success) return fail(c, 400, 'Invalid geofence: ' + parsed.error.issues.map((i) => i.path.join('.') || 'body').join(', '))
-      const b = parsed.data
+      const b: any = { ...parsed.data }
       if (Object.keys(b).length === 0) return fail(c, 400, 'Nothing to update.')
+      if (b.shape === 'POLYGON' || b.boundary) {
+        if (!b.boundary) return fail(c, 400, 'Invalid geofence: boundary is required.')
+        if (b.shape === 'CIRCLE') return fail(c, 400, 'Invalid geofence: shape and boundary do not match.')
+        const an = analyzePolygon(b.boundary)
+        if ('error' in an) return fail(c, 400, 'Invalid geofence: ' + an.error)
+        b.shape = 'POLYGON'
+        b.center_lat = an.center_lat; b.center_lng = an.center_lng; b.radius_m = an.radius_m
+      } else if (b.shape === 'CIRCLE') {
+        // switching back to a circle needs the circle values
+        if (b.center_lat === undefined || b.center_lng === undefined || b.radius_m === undefined) return fail(c, 400, 'Invalid geofence: circle needs centre and radius.')
+        b.boundary = null
+      } else if (b.center_lat !== undefined || b.center_lng !== undefined || b.radius_m !== undefined) {
+        // editing a drawn boundary's centre/radius directly would desync it; boundaries are edited by redrawing
+        const cur = await supabase_shape_check(getSupabase(c.env), id, tenantId)
+        if (cur === 'POLYGON') return fail(c, 400, 'Invalid geofence: edit a drawn boundary by moving its corner points.')
+      }
       if (b.center_lat === 0 && b.center_lng === 0) return fail(c, 400, 'Invalid geofence: pick a real location on the map.')
 
       const supabase = getSupabase(c.env)

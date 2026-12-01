@@ -21,6 +21,8 @@ interface Fence {
   center_lng: number;
   radius_m: number;
   is_active: boolean;
+  shape?: 'CIRCLE' | 'POLYGON';
+  boundary?: [number, number][] | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -38,10 +40,12 @@ interface FormState {
   lng: string;
   radius: number;
   is_active: boolean;
+  shape: 'CIRCLE' | 'POLYGON';
+  points: [number, number][];
 }
 interface Hit { label: string; lat: number; lng: number }
 
-const EMPTY: FormState = { id: null, name: '', site_name: '', address: '', lat: '', lng: '', radius: 200, is_active: true };
+const EMPTY: FormState = { id: null, name: '', site_name: '', address: '', lat: '', lng: '', radius: 200, is_active: true, shape: 'CIRCLE', points: [] };
 const DEFAULT_CENTER: [number, number] = [22.3072, 73.1812];
 const TILE_STREET = (import.meta as any).env?.VITE_MAP_TILE_URL || 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
 const TILE_SAT = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
@@ -51,6 +55,28 @@ const validNum = (s: string, lo: number, hi: number) => {
   const n = Number(s);
   return Number.isFinite(n) && n >= lo && n <= hi ? n : null;
 };
+
+const crosses = (pts: [number, number][]): boolean => {
+  const n = pts.length;
+  if (n < 4) return false;
+  const o = (p: number[], q: number[], r: number[]) => Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      if (j === i + 1 || (i === 0 && j === n - 1)) continue;
+      const a = pts[i], b = pts[(i + 1) % n], c = pts[j], d = pts[(j + 1) % n];
+      if (o(a, b, c) !== o(a, b, d) && o(c, d, a) !== o(c, d, b) && o(a, b, c) !== 0 && o(a, b, d) !== 0 && o(c, d, a) !== 0 && o(c, d, b) !== 0) return true;
+    }
+  }
+  return false;
+};
+
+const corner = (first: boolean) =>
+  L.divIcon({
+    className: '',
+    iconSize: [18, 18],
+    iconAnchor: [9, 9],
+    html: `<div style="width:18px;height:18px;border-radius:50%;background:${first ? '#059669' : '#fff'};border:3px solid #2563eb;box-shadow:0 1px 5px rgba(0,0,0,.5)"></div>`,
+  });
 
 const pin = () =>
   L.divIcon({
@@ -77,7 +103,8 @@ const GeofencingPage: React.FC = () => {
   const map = useRef<L.Map | null>(null);
   const street = useRef<L.TileLayer | null>(null);
   const sat = useRef<L.TileLayer | null>(null);
-  const draw = useRef<{ circle?: L.Circle; marker?: L.Marker; others: L.Circle[] }>({ others: [] });
+  const draw = useRef<{ circle?: L.Circle; marker?: L.Marker; poly?: L.Polygon; corners: L.Marker[]; others: L.Layer[] }>({ corners: [], others: [] });
+  const shapeRef = useRef<'CIRCLE' | 'POLYGON'>('CIRCLE');
   const fitted = useRef(false);
 
   const api = useCallback(
@@ -108,18 +135,24 @@ const GeofencingPage: React.FC = () => {
   useEffect(() => { load(); }, [load]);
 
   /* ---------------- map init (once) ---------------- */
+  // Runs again when loading finishes: the map container only exists after the first load.
   useEffect(() => {
-    if (!mapEl.current || map.current) return;
+    if (loading || !mapEl.current || map.current) return;
     const m = L.map(mapEl.current).setView(DEFAULT_CENTER, 15);
     street.current = L.tileLayer(TILE_STREET, { attribution: '&copy; OpenStreetMap', maxZoom: 19 }).addTo(m);
     sat.current = L.tileLayer(TILE_SAT, { attribution: 'Tiles &copy; Esri', maxZoom: 19 });
     m.on('click', (e: L.LeafletMouseEvent) => {
-      setForm((f) => ({ ...f, lat: e.latlng.lat.toFixed(6), lng: e.latlng.lng.toFixed(6) }));
+      if (shapeRef.current === 'POLYGON') {
+        setForm((f) => (f.points.length >= 200 ? f : { ...f, points: [...f.points, [Number(e.latlng.lat.toFixed(6)), Number(e.latlng.lng.toFixed(6))]] }));
+      } else {
+        setForm((f) => ({ ...f, lat: e.latlng.lat.toFixed(6), lng: e.latlng.lng.toFixed(6) }));
+      }
     });
     map.current = m;
+    setTimeout(() => m.invalidateSize(), 0);
     setMapReady(true);
-    return () => { m.remove(); map.current = null; draw.current = { others: [] }; setMapReady(false); };
-  }, []);
+    return () => { m.remove(); map.current = null; draw.current = { corners: [], others: [] }; setMapReady(false); };
+  }, [loading]);
 
   useEffect(() => {
     const m = map.current;
@@ -135,7 +168,7 @@ const GeofencingPage: React.FC = () => {
     const m = map.current;
     if (!m) return;
     const d = draw.current;
-    if (lat === null || lng === null) {
+    if (form.shape !== 'CIRCLE' || lat === null || lng === null) {
       d.circle?.remove(); d.marker?.remove(); d.circle = undefined; d.marker = undefined;
       return;
     }
@@ -150,7 +183,35 @@ const GeofencingPage: React.FC = () => {
         setForm((f) => ({ ...f, lat: p.lat.toFixed(6), lng: p.lng.toFixed(6) }));
       });
     } else d.marker.setLatLng(ll);
-  }, [lat, lng, form.radius, mapReady]);
+  }, [lat, lng, form.radius, form.shape, mapReady]);
+
+  /* ---------------- boundary (polygon) being drawn: shape + draggable corner points ---------------- */
+  useEffect(() => {
+    shapeRef.current = form.shape;
+    const m = map.current;
+    if (!m) return;
+    const d = draw.current;
+    d.poly?.remove(); d.poly = undefined;
+    d.corners.forEach((c) => c.remove()); d.corners = [];
+    if (form.shape !== 'POLYGON' || form.points.length === 0) return;
+    const pts = form.points;
+    const style = { color: '#2563eb', weight: 3, fillOpacity: 0.18 };
+    d.poly = (pts.length >= 3 ? L.polygon(pts, style) : L.polyline(pts, style) as any).addTo(m);
+    d.corners = pts.map((p, i) => {
+      const mk = L.marker(p, { icon: corner(i === 0), draggable: true, title: 'Drag to move. Right-click or long-press to delete.' }).addTo(m);
+      mk.on('drag', (e: any) => {
+        const ll = e.target.getLatLng();
+        const next = pts.map((q, k) => (k === i ? [ll.lat, ll.lng] : q)) as [number, number][];
+        d.poly?.setLatLngs(next as any);
+      });
+      mk.on('dragend', (e: any) => {
+        const ll = e.target.getLatLng();
+        setForm((f) => ({ ...f, points: f.points.map((q, k) => (k === i ? [Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6))] : q)) as [number, number][] }));
+      });
+      mk.on('contextmenu', () => setForm((f) => ({ ...f, points: f.points.filter((_, k) => k !== i) })));
+      return mk;
+    });
+  }, [form.shape, form.points, mapReady]);
 
   /* ---------------- draw the other saved geofences ---------------- */
   useEffect(() => {
@@ -159,17 +220,19 @@ const GeofencingPage: React.FC = () => {
     draw.current.others.forEach((c) => c.remove());
     draw.current.others = fences
       .filter((f) => f.id !== form.id)
-      .map((f) =>
-        L.circle([f.center_lat, f.center_lng], {
-          radius: f.radius_m,
+      .map((f) => {
+        const st = {
           color: f.is_active ? '#059669' : '#94a3b8',
           weight: 2,
           dashArray: f.is_active ? undefined : '6 6',
           fillOpacity: f.is_active ? 0.1 : 0.04,
-        })
-          .bindTooltip(f.name + (f.is_active ? '' : ' (inactive)'))
-          .addTo(m)
-      );
+        };
+        const layer: L.Layer =
+          f.shape === 'POLYGON' && f.boundary && f.boundary.length >= 3
+            ? L.polygon(f.boundary, st)
+            : L.circle([f.center_lat, f.center_lng], { radius: f.radius_m, ...st });
+        return (layer as any).bindTooltip(f.name + (f.is_active ? '' : ' (inactive)')).addTo(m) as L.Layer;
+      });
     if (!fitted.current && fences.length > 0) {
       fitted.current = true;
       const b = L.latLngBounds(fences.map((f) => [f.center_lat, f.center_lng] as [number, number]));
@@ -181,11 +244,14 @@ const GeofencingPage: React.FC = () => {
   const flyTo = (la: number, ln: number, zoom = 17) => map.current?.flyTo([la, ln], zoom);
 
   const edit = (f: Fence) => {
+    const poly = f.shape === 'POLYGON' && !!f.boundary && f.boundary.length >= 3;
     setForm({
       id: f.id, name: f.name, site_name: f.site_name || '', address: f.address || '',
-      lat: String(f.center_lat), lng: String(f.center_lng), radius: f.radius_m, is_active: f.is_active,
+      lat: String(f.center_lat), lng: String(f.center_lng), radius: poly ? 200 : f.radius_m, is_active: f.is_active,
+      shape: poly ? 'POLYGON' : 'CIRCLE', points: poly ? (f.boundary as [number, number][]) : [],
     });
-    flyTo(f.center_lat, f.center_lng, 17);
+    if (poly) map.current?.fitBounds(L.latLngBounds(f.boundary as [number, number][]).pad(0.4), { maxZoom: 18 });
+    else flyTo(f.center_lat, f.center_lng, 17);
   };
 
   const search = async (e: React.FormEvent) => {
@@ -229,7 +295,7 @@ const GeofencingPage: React.FC = () => {
   };
 
   const pick = (h: Hit) => {
-    setForm((f) => ({ ...f, lat: h.lat.toFixed(6), lng: h.lng.toFixed(6), address: f.address || h.label }));
+    setForm((f) => ({ ...f, ...(f.shape === 'CIRCLE' ? { lat: h.lat.toFixed(6), lng: h.lng.toFixed(6) } : {}), address: f.address || h.label }));
     flyTo(h.lat, h.lng, 17);
     setHits([]);
   };
@@ -238,7 +304,7 @@ const GeofencingPage: React.FC = () => {
     if (!navigator.geolocation) return toast('Location is not available in this browser.', 'error');
     navigator.geolocation.getCurrentPosition(
       (p) => {
-        setForm((f) => ({ ...f, lat: p.coords.latitude.toFixed(6), lng: p.coords.longitude.toFixed(6) }));
+        setForm((f) => (f.shape === 'CIRCLE' ? { ...f, lat: p.coords.latitude.toFixed(6), lng: p.coords.longitude.toFixed(6) } : f));
         flyTo(p.coords.latitude, p.coords.longitude, 17);
       },
       () => toast('Could not get your location. Allow location access, or click the map.', 'error'),
@@ -249,20 +315,20 @@ const GeofencingPage: React.FC = () => {
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.name.trim()) return toast('Please enter a geofence name.', 'error');
-    if (lat === null || lng === null) return toast('Please pick a location: search, click the map, or enter valid latitude and longitude.', 'error');
-    if (lat === 0 && lng === 0) return toast('Please pick a real location on the map.', 'error');
-    if (!(form.radius >= 25 && form.radius <= 5000)) return toast('Radius must be between 25 and 5000 metres.', 'error');
+    const common = { name: form.name.trim(), site_name: form.site_name.trim() || null, address: form.address.trim() || null, is_active: form.is_active };
+    let body: Record<string, unknown>;
+    if (form.shape === 'POLYGON') {
+      if (form.points.length < 3) return toast('Click at least 3 corner points on the map to draw the boundary.', 'error');
+      if (crosses(form.points)) return toast('The boundary lines cross each other. Move the corner points so they do not cross.', 'error');
+      body = { ...common, shape: 'POLYGON', boundary: form.points };
+    } else {
+      if (lat === null || lng === null) return toast('Please pick a location: search, click the map, or enter valid latitude and longitude.', 'error');
+      if (lat === 0 && lng === 0) return toast('Please pick a real location on the map.', 'error');
+      if (!(form.radius >= 25 && form.radius <= 5000)) return toast('Radius must be between 25 and 5000 metres.', 'error');
+      body = { ...common, ...(form.id ? { shape: 'CIRCLE' } : {}), center_lat: lat, center_lng: lng, radius_m: Math.round(form.radius) };
+    }
     setBusy(true);
     try {
-      const body = {
-        name: form.name.trim(),
-        site_name: form.site_name.trim() || null,
-        address: form.address.trim() || null,
-        center_lat: lat,
-        center_lng: lng,
-        radius_m: Math.round(form.radius),
-        is_active: form.is_active,
-      };
       const d = await api(form.id ? `/geofences/${form.id}` : '/geofences', { method: form.id ? 'PATCH' : 'POST', body: JSON.stringify(body) });
       toast(form.id ? 'Geofence updated.' : 'Geofence created.', 'success');
       await load();
@@ -417,7 +483,7 @@ const GeofencingPage: React.FC = () => {
               <button type="button" onClick={() => setLayer('satellite')} className={`px-3 py-1.5 ${layer === 'satellite' ? 'bg-brand-600 text-white' : 'text-slate-700'}`}>Satellite</button>
             </div>
           </div>
-          <p className="mt-2 text-xs text-slate-500">Click the map to place the centre, or drag the blue pin. Green circles are your other active geofences; grey dashed ones are inactive.</p>
+          <p className="mt-2 text-xs text-slate-500">Circle: click the map to place the centre, or drag the blue pin. Boundary: click corners around the site. Green circles are your other active geofences; grey dashed ones are inactive.</p>
         </section>
 
         {/* ---- form ---- */}
@@ -443,6 +509,25 @@ const GeofencingPage: React.FC = () => {
               <label className="label">Address</label>
               <input className="field" maxLength={400} value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} />
             </div>
+            <div>
+              <label className="label">Area type</label>
+              <div className="flex overflow-hidden rounded-xl border border-slate-200 text-sm font-bold">
+                <button type="button" onClick={() => setForm({ ...form, shape: 'CIRCLE' })} className={`flex-1 px-3 py-2 ${form.shape === 'CIRCLE' ? 'bg-brand-600 text-white' : 'bg-white text-slate-700'}`}>Circle</button>
+                <button type="button" onClick={() => setForm({ ...form, shape: 'POLYGON' })} className={`flex-1 px-3 py-2 ${form.shape === 'POLYGON' ? 'bg-brand-600 text-white' : 'bg-white text-slate-700'}`}>Boundary (draw)</button>
+              </div>
+            </div>
+            {form.shape === 'POLYGON' ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+                <p className="font-semibold text-slate-800">{form.points.length} corner point{form.points.length === 1 ? '' : 's'}</p>
+                <p className="mt-1">Click the map to add corners one after another around the site (in order, like walking its fence). Drag a corner to adjust it; right-click a corner to delete it. Needs at least 3.</p>
+                {crosses(form.points) && <p className="mt-2 font-bold text-rose-700">The lines cross each other. Move the corners so they do not cross.</p>}
+                <div className="mt-2 flex gap-2">
+                  <button type="button" className="btn-ghost !min-h-0 px-3 py-1.5 text-xs" disabled={form.points.length === 0} onClick={() => setForm({ ...form, points: form.points.slice(0, -1) })}>Undo last point</button>
+                  <button type="button" className="btn-ghost !min-h-0 px-3 py-1.5 text-xs" disabled={form.points.length === 0} onClick={() => setForm({ ...form, points: [] })}>Clear</button>
+                </div>
+              </div>
+            ) : (
+            <>
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="label">Latitude *</label>
@@ -459,6 +544,8 @@ const GeofencingPage: React.FC = () => {
               <input className="field mt-2" type="number" min={25} max={5000} value={form.radius} onChange={(e) => setForm({ ...form, radius: Number(e.target.value) || 0 })} />
               <p className="mt-1 text-[11px] text-slate-500">25 – 5000 metres. Allow for GPS error: very small circles can wrongly lock people out.</p>
             </div>
+            </>
+            )}
             <label className="flex cursor-pointer items-center gap-2 text-sm font-semibold text-slate-700">
               <input type="checkbox" className="h-4 w-4 accent-brand-600" checked={form.is_active} onChange={(e) => setForm({ ...form, is_active: e.target.checked })} />
               Active
@@ -483,14 +570,14 @@ const GeofencingPage: React.FC = () => {
           <div className="table-wrap rounded-none border-0">
             <table>
               <thead>
-                <tr><th>Name</th><th>Site</th><th>Radius</th><th>Centre</th><th>Status</th><th></th></tr>
+                <tr><th>Name</th><th>Site</th><th>Area</th><th>Centre</th><th>Status</th><th></th></tr>
               </thead>
               <tbody>
                 {fences.map((f) => (
                   <tr key={f.id} className={form.id === f.id ? 'bg-brand-50/50' : ''}>
                     <td className="font-semibold text-slate-900">{f.name}</td>
                     <td>{f.site_name || '—'}</td>
-                    <td>{f.radius_m} m</td>
+                    <td>{f.shape === 'POLYGON' ? `Boundary (${f.boundary?.length ?? 0} pts)` : `${f.radius_m} m`}</td>
                     <td className="font-mono text-xs">{f.center_lat.toFixed(5)}, {f.center_lng.toFixed(5)}</td>
                     <td>
                       <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold">
