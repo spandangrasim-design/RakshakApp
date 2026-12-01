@@ -47,6 +47,8 @@ interface Hit { label: string; lat: number; lng: number }
 
 const EMPTY: FormState = { id: null, name: '', site_name: '', address: '', lat: '', lng: '', radius: 200, is_active: true, shape: 'CIRCLE', points: [] };
 const DEFAULT_CENTER: [number, number] = [22.3072, 73.1812];
+// Gujarat bounding box: west, south, east, north
+const GJ = { w: 68.1, s: 20.1, e: 74.5, n: 24.75 };
 const TILE_STREET = (import.meta as any).env?.VITE_MAP_TILE_URL || 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
 const TILE_SAT = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
 
@@ -138,7 +140,7 @@ const GeofencingPage: React.FC = () => {
   // Runs again when loading finishes: the map container only exists after the first load.
   useEffect(() => {
     if (loading || !mapEl.current || map.current) return;
-    const m = L.map(mapEl.current).setView(DEFAULT_CENTER, 15);
+    const m = L.map(mapEl.current, { minZoom: 7, maxBounds: [[GJ.s - 0.4, GJ.w - 0.4], [GJ.n + 0.4, GJ.e + 0.4]], maxBoundsViscosity: 0.9 }).setView(DEFAULT_CENTER, 15);
     street.current = L.tileLayer(TILE_STREET, { attribution: '&copy; OpenStreetMap', maxZoom: 19 }).addTo(m);
     sat.current = L.tileLayer(TILE_SAT, { attribution: 'Tiles &copy; Esri', maxZoom: 19 });
     m.on('click', (e: L.LeafletMouseEvent) => {
@@ -263,15 +265,15 @@ const GeofencingPage: React.FC = () => {
     try {
       let out: Hit[] = [];
       const nr = await fetch(
-        `https://nominatim.openstreetmap.org/search?${new URLSearchParams({ format: 'jsonv2', q: text, limit: '6', countrycodes: 'in', 'accept-language': 'en' })}`,
+        `https://nominatim.openstreetmap.org/search?${new URLSearchParams({ format: 'jsonv2', q: text, limit: '8', countrycodes: 'in', viewbox: `${GJ.w},${GJ.n},${GJ.e},${GJ.s}`, bounded: '1', addressdetails: '1', 'accept-language': 'en' })}`,
         { headers: { Accept: 'application/json' } }
       );
       if (nr.ok) {
         const j = await nr.json();
-        out = (Array.isArray(j) ? j : []).map((r: any) => ({ label: r.display_name, lat: Number(r.lat), lng: Number(r.lon) }));
+        out = (Array.isArray(j) ? j : []).filter((r: any) => !r.address?.state || r.address.state === 'Gujarat').map((r: any) => ({ label: r.display_name, lat: Number(r.lat), lng: Number(r.lon) }));
       }
       if (out.length === 0) {
-        const pr = await fetch(`https://photon.komoot.io/api/?${new URLSearchParams({ q: text, limit: '6', lang: 'en' })}`);
+        const pr = await fetch(`https://photon.komoot.io/api/?${new URLSearchParams({ q: text, limit: '8', lang: 'en', bbox: `${GJ.w},${GJ.s},${GJ.e},${GJ.n}` })}`);
         if (pr.ok) {
           const j = await pr.json();
           out = (j?.features || []).map((x: any) => {
@@ -329,10 +331,11 @@ const GeofencingPage: React.FC = () => {
     }
     setBusy(true);
     try {
-      const d = await api(form.id ? `/geofences/${form.id}` : '/geofences', { method: form.id ? 'PATCH' : 'POST', body: JSON.stringify(body) });
+      await api(form.id ? `/geofences/${form.id}` : '/geofences', { method: form.id ? 'PATCH' : 'POST', body: JSON.stringify(body) });
       toast(form.id ? 'Geofence updated.' : 'Geofence created.', 'success');
       await load();
-      if (d?.geofence) edit(d.geofence);
+      setForm(EMPTY);
+      setHits([]);
     } catch (err: any) {
       toast(err.message || 'Could not save geofence.', 'error');
     } finally {
@@ -452,7 +455,7 @@ const GeofencingPage: React.FC = () => {
           <form onSubmit={search} className="flex flex-wrap gap-2">
             <input
               className="field min-w-0 flex-1"
-              placeholder="Search an address or site name, then press Enter"
+              placeholder="Search an address or site name in Gujarat, then press Enter"
               value={q}
               onChange={(e) => setQ(e.target.value)}
             />
