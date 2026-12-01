@@ -5,6 +5,7 @@ import { cors } from 'hono/cors'
 import { sign, verify } from 'hono/jwt' 
 import { createClient } from '@supabase/supabase-js'
 import { registerGeofenceRoutes } from './geofence/routes'
+import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
 import {
@@ -825,6 +826,8 @@ const incidentsMod = requireModule('module_incidents')
 
 // PHASE1: geofence admin + policy API (must stay AFTER the global requireAuth middleware above)
 registerGeofenceRoutes(app, { getSupabase, adminOnly: adminTiers })
+// PHASE2: server-side geofence enforcement for guard actions (AUDIT = record only, ENFORCE = block). Off unless L1+L2+active fence.
+app.use('/api/v1/*', geofenceGate({ getSupabase }))
 
 app.on('POST',   '/api/v1/scans', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('GET',    '/api/v1/scans', requireModule('module_patrol'), requirePermission('patrol_route'))
@@ -1507,6 +1510,12 @@ app.post('/api/v1/patrols/sync', async (c) => {
       const syncFenceCheck = checkCoordsInGeofence(syncFence, scan.guard_lat, scan.guard_lng);
       if (!syncFenceCheck.allowed) {
         results.push({ client_scan_id: clientScanId, status: 'failed', reason: syncFenceCheck.message || 'Outside geofence' });
+        continue;
+      }
+      // PHASE2: work-zone policy for queued (offline) scans, judged by where the scan was taken.
+      const syncZone = await geofenceDecide(c, supabase, auth, (Number.isFinite(Number(scan.guard_lat)) && Number.isFinite(Number(scan.guard_lng))) ? { lat: Number(scan.guard_lat), lng: Number(scan.guard_lng), is_mocked: scan.is_mocked === true } : null, 'patrols/sync');
+      if (syncZone.block) {
+        results.push({ client_scan_id: clientScanId, status: 'failed', reason: syncZone.decision.message || 'Outside work zone' });
         continue;
       }
 
