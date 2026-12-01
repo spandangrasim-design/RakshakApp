@@ -1131,7 +1131,34 @@ app.post('/api/v1/scans', async (c) => {
       .eq('client_scan_id', client_scan_id)
       .eq('guard_id', guard_id); // can only touch your own scan
 
-    return c.json({ success: true, verification: data });
+    let routeCompleted = false;
+    if (cp.round_id) {
+      const rb = await computeRouteBoard(supabase, c.env, cp.tenant_id || auth.tenant_id, guard_id, cp.round_id);
+      const rItem = rb[0];
+      const missingCount = Array.isArray(rItem?.checkpoints) ? rItem.checkpoints.filter((x: any) => !x.scanned).length : 1;
+      if (rItem && rItem.progress && rItem.progress.total > 0 && missingCount === 0) {
+        const doneAt = new Date().toISOString();
+        const { data: openSess } = await supabase.from('patrol_sessions')
+          .select('id, round_id, guard_id, start_time, paused_seconds, paused_at')
+          .eq('round_id', cp.round_id)
+          .eq('guard_id', guard_id)
+          .in('status', ['ACTIVE', 'PAUSED']);
+        for (const s of openSess || []) {
+          await supabase.from('patrol_sessions').update({
+            status: 'COMPLETED',
+            completed_route: true,
+            end_time: doneAt,
+            paused_at: null,
+            paused_seconds: (s.paused_seconds || 0) + pausedExtraSeconds(s),
+          }).eq('id', s.id);
+          if (cp.tenant_id || auth.tenant_id) {
+            c.executionCtx.waitUntil(dispatchRouteCompletionReport(c.env, cp.tenant_id || auth.tenant_id, guard_id, s, doneAt));
+          }
+          routeCompleted = true;
+        }
+      }
+    }
+    return c.json({ success: true, verification: data, route_completed: routeCompleted });
 
   } catch (error) {
     if (error instanceof z.ZodError) {
@@ -5421,7 +5448,21 @@ app.post('/api/v1/incidents', async (c) => {
     const requestedCategory = String(category || 'Security / Patrol').trim();
     const { data: activeCategory } = await supabase.from('incident_categories')
       .select('id').eq('tenant_id', authCtx.tenant_id).eq('name', requestedCategory).eq('is_active', true).maybeSingle();
-    if (!activeCategory) return c.json({ success: false, message: 'Please select an active incident category.' }, 400);
+    let resolvedCategoryName = requestedCategory;
+    if (!activeCategory) {
+      const { data: anyActiveCategories } = await supabase.from('incident_categories')
+        .select('id, name')
+        .eq('tenant_id', authCtx.tenant_id)
+        .eq('is_active', true)
+        .order('created_at', { ascending: true });
+      if (anyActiveCategories && anyActiveCategories.length > 0) {
+        if (!category || !allowed.incident_option_2_category) {
+          resolvedCategoryName = anyActiveCategories[0].name;
+        } else {
+          return c.json({ success: false, message: 'Please select an active incident category.' }, 400);
+        }
+      }
+    }
 
     const finalPhotoUrl = photo_url
       ? await storeImage(c.env.R2_BUCKET, url.origin, 'incidents', 'photo', photo_url)
@@ -5467,7 +5508,7 @@ app.post('/api/v1/incidents', async (c) => {
       plant_name: targetPlant,
       plant_code: targetPlantCode,
       priority: priority || null,
-      category: requestedCategory,
+      category: resolvedCategoryName,
       impact: impact || '2 - Medium',
       urgency: urgency || '2 - Medium',
       photo_url: finalPhotoUrl,
