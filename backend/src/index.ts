@@ -1144,6 +1144,8 @@ app.post('/api/v1/scans', async (c) => {
       .eq('guard_id', guard_id); // can only touch your own scan
 
     let routeCompleted = false;
+    let autoCompleteError: string | null = null;
+    try {
     if (cp.round_id) {
       const rb = await computeRouteBoard(supabase, c.env, cp.tenant_id || auth.tenant_id, guard_id, cp.round_id);
       const rItem = rb[0];
@@ -1170,13 +1172,21 @@ app.post('/api/v1/scans', async (c) => {
         }
       }
     }
-    return c.json({ success: true, verification: data, route_completed: routeCompleted });
+    } catch (acErr: any) {
+      // The scan is ALREADY saved. A problem in this optional extra step must not turn a good scan into an error.
+      autoCompleteError = String(acErr?.message || acErr?.code || JSON.stringify(acErr) || 'unknown').slice(0, 300);
+      console.error('route auto-complete failed (scan was saved):', autoCompleteError);
+    }
+    const showDetail = (c.env as any).ENVIRONMENT !== 'production';
+    return c.json({ success: true, verification: data, route_completed: routeCompleted, ...(autoCompleteError && showDetail ? { auto_complete_error: autoCompleteError } : {}) });
 
-  } catch (error) {
+  } catch (error: any) {
     if (error instanceof z.ZodError) {
       return c.json({ success: false, message: 'Invalid data format' }, 400);
     }
-    return c.json({ success: false, message: errMsg(error, 'Server error') }, 500);
+    const detail = String(error?.message || error?.code || (typeof error === 'string' ? error : '') || '').slice(0, 200);
+    const showDetail = (c.env as any).ENVIRONMENT !== 'production';
+    return c.json({ success: false, message: errMsg(error, 'Server error') + (showDetail && detail ? ` [${detail}]` : '') }, 500);
   }
 });
 
