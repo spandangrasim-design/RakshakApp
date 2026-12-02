@@ -161,6 +161,17 @@ double? distanceOutsideAllZones(GeoPolicy p, double lat, double lng, double accu
 
 // ---------------------------------------------------------------- service
 
+/// Where the guard stands relative to the work zone (for the home-screen chip only; locking is decided elsewhere).
+class ZoneStatus {
+  final bool inside;
+  final int? distanceM; // metres to the nearest zone edge when outside (rounded to 5 m so the chip does not flicker)
+  const ZoneStatus(this.inside, this.distanceM);
+  @override
+  bool operator ==(Object other) => other is ZoneStatus && other.inside == inside && other.distanceM == distanceM;
+  @override
+  int get hashCode => Object.hash(inside, distanceM);
+}
+
 class GeofenceService with WidgetsBindingObserver {
   GeofenceService._();
   static final GeofenceService instance = GeofenceService._();
@@ -170,6 +181,9 @@ class GeofenceService with WidgetsBindingObserver {
   /// Not null => the whole app must show the lock screen.
   final ValueNotifier<GeoLock?> lock = ValueNotifier<GeoLock?>(null);
   final ValueNotifier<bool> checking = ValueNotifier<bool>(false);
+
+  /// For the home-screen chip: null = not applicable / no GPS fix yet.
+  final ValueNotifier<ZoneStatus?> zone = ValueNotifier<ZoneStatus?>(null);
 
   String _apiBase = '';
   Future<String?> Function()? _token;
@@ -320,7 +334,19 @@ class GeofenceService with WidgetsBindingObserver {
     _reevaluate();
   }
 
+  void _updateZone() {
+    final p = _policy;
+    final pos = _last;
+    if (p == null || !p.enforced || p.fences.isEmpty || pos == null || pos.accuracy > 100) {
+      zone.value = null;
+      return;
+    }
+    final out = distanceOutsideAllZones(p, pos.latitude, pos.longitude, pos.accuracy);
+    zone.value = out == null ? const ZoneStatus(true, null) : ZoneStatus(false, (out / 5).round() * 5);
+  }
+
   void _reevaluate() {
+    _updateZone();
     final p = _policy;
     // Trial mode and "off" never lock the phone. (In trial mode the server still records.)
     if (p == null || !p.enforced || p.mode != 'ENFORCE') {

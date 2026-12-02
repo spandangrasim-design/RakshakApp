@@ -8,6 +8,7 @@ import '../util.dart';
 import '../theme/app_theme.dart';
 import '../widgets/responsive.dart';
 import '../widgets/ui_kit.dart';
+import '../widgets/zone_chip.dart';
 import 'incident_screen.dart';
 import 'onboarding_screen.dart';
 import 'run_screen.dart';
@@ -145,6 +146,7 @@ class _RoutesScreenState extends State<RoutesScreen> {
               child: CustomScrollView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: [
+                  SliverToBoxAdapter(child: Padding(padding: EdgeInsets.fromLTRB(pad.left, 0, pad.right, 0), child: const ZoneChip())),
                   if (_routes.isNotEmpty)
                     SliverToBoxAdapter(
                       child: Padding(

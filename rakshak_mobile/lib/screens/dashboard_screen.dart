@@ -18,6 +18,7 @@ import 'patrol_route_screen.dart';
 import 'activity_log_screen.dart';
 import 'mobile_admin_access_screen.dart';
 import '../widgets/offline_banner.dart';
+import '../widgets/zone_chip.dart';
 import '../widgets/home_incidents_preview.dart';
 import '../theme/app_theme.dart';
 import '../widgets/responsive.dart';
@@ -393,6 +394,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
+                          const ZoneChip(),
                           _buildShiftHero(),
                           const SizedBox(height: 20),
                           if (scanOk != null) ...[

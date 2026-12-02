@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 
 import '../api.dart';
 import '../media/photo_stamp.dart';
+import '../widgets/scan_success.dart';
 import '../session.dart';
 import '../util.dart';
 import 'camera_capture_screen.dart';
@@ -380,7 +381,7 @@ class _RunScreenState extends State<RunScreen> {
       return;
     }
 
-    _snack('"$cpName" verified');
+    await showScanSuccess(context, name: cpName, photo: siteStamped);
 
     if (!mounted) return;
     if (_scanned.length >= _cps.length) await _finish();

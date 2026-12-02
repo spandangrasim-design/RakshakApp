@@ -9,6 +9,7 @@ import '../services/token_store.dart';
 
 import '../config/api_config.dart';
 import 'locked_camera_screen.dart';
+import '../widgets/scan_success.dart';
 import '../geofence/geofence_core.dart';
 
 class PatrolRouteScreen extends StatefulWidget {
@@ -552,6 +553,8 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
 
       // Force UI rebuild so Stop #(stopIndex + 2) unlocks automatically
       setState(() {});
+      await showScanSuccess(context, name: checkpointName);
+      if (!mounted) return;
 
       final verifiedInRoute = currentCheckpoints
           .where((cp) => _verifiedCheckpointIds.contains(_getCpId(cp)))
