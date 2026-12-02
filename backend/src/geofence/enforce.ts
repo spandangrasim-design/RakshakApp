@@ -27,6 +27,7 @@ const GATED: RegExp[] = [
   /^\/api\/v1\/incidents\/[^/]+\/updates$/,
 ]
 const NO_ALLOW_LOG = /\/session\/ping$/ // pings are frequent; only record their blocks
+const lastPingEvent = new Map<string, number>() // guard -> time of the last stored ping event (per server instance)
 
 const POLICY_TTL_MS = 5_000
 const cache = new Map<string, { at: number; policy: Policy }>()
@@ -92,7 +93,18 @@ export async function geofenceDecide(
 
   const d = evaluate(policy, fix)
   const decision = d.allowed ? 'ALLOW' : policy.mode === 'AUDIT' ? 'AUDIT_BLOCK' : 'BLOCK'
-  if (decision !== 'ALLOW' || !NO_ALLOW_LOG.test(op)) {
+  // A guard standing outside the zone sends a background ping every few seconds: keep one such event per 5 minutes.
+  let skipPing = false
+  if (decision !== 'ALLOW' && NO_ALLOW_LOG.test(op)) {
+    const k = `${auth.tenant_id}:${auth.guard_id || ''}`
+    const now = Date.now()
+    if (now - (lastPingEvent.get(k) || 0) < 300_000) skipPing = true
+    else {
+      if (lastPingEvent.size > 2000) lastPingEvent.clear()
+      lastPingEvent.set(k, now)
+    }
+  }
+  if (!skipPing && (decision !== 'ALLOW' || !NO_ALLOW_LOG.test(op))) {
     const row = {
       tenant_id: auth.tenant_id,
       guard_id: auth.guard_id || null,

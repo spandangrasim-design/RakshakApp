@@ -8,7 +8,7 @@ import { toast } from '../components/ui/Toast';
 
 /**
  * Industry Admin: where and when guards were blocked (or WOULD have been blocked in trial mode) by the geofence.
- * Data: GET /api/v1/geofence/events
+ * Data: GET /api/v1/geofence/events. Attempts by one guard within 10 minutes are shown as ONE incident.
  */
 
 interface Ev {
@@ -37,16 +37,37 @@ interface FenceShape {
   is_active: boolean;
 }
 interface Payload { days: number; has_location: boolean; truncated: boolean; events: Ev[]; fences: FenceShape[] }
+interface Incident {
+  key: string;
+  guard_id: string | null;
+  guard_name: string;
+  employee_code: string;
+  start: string;
+  end: string;
+  count: number;
+  tried: string[];
+  code: string | null;
+  blocked: boolean;
+  mocked: boolean;
+  maxDist: number | null;
+  lat: number | null;
+  lng: number | null;
+  events: Ev[];
+}
 
 type ResultFilter = 'ALL' | 'BLOCK' | 'AUDIT_BLOCK' | 'MOCK';
 
+const GAP_MS = 10 * 60 * 1000; // attempts closer together than this belong to the same incident
 const DEFAULT_CENTER: [number, number] = [22.3072, 73.1812];
 const TILE_STREET = (import.meta as any).env?.VITE_MAP_TILE_URL || 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
 const TILE_SAT = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] as string));
 const fmtTime = (iso: string) => new Date(iso).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+const fmtClock = (iso: string) => new Date(iso).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+const fmtRange = (a: string, b: string) => (Math.abs(+new Date(b) - +new Date(a)) < 60000 ? fmtTime(a) : `${fmtTime(a)} - ${fmtClock(b)}`);
 const fmtDist = (m: number | null) => (m === null || m === undefined ? '-' : m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);
+const isPing = (op: string) => /ping/i.test(op);
 const opLabel = (op: string) => {
   const t = op.replace(/:id/g, '').replace(/[/_-]+/g, ' ').trim();
   return t ? t.charAt(0).toUpperCase() + t.slice(1) : 'Action';
@@ -57,14 +78,60 @@ const codeLabel = (c: string | null) =>
     : c === 'GEOFENCE_MISSING_GPS' ? 'No GPS signal'
     : c ? c.replace(/_/g, ' ').toLowerCase() : 'Outside work zone';
 
-const dot = (ev: Ev) => {
-  const color = ev.decision === 'BLOCK' ? '#dc2626' : '#f59e0b';
-  const ring = ev.is_mocked ? '#7c3aed' : '#fff';
+function buildIncidents(evs: Ev[]): Incident[] {
+  const byGuard = new Map<string, Ev[]>();
+  for (const e of evs) {
+    const k = e.guard_id || e.guard_name || 'unknown';
+    const list = byGuard.get(k);
+    if (list) list.push(e); else byGuard.set(k, [e]);
+  }
+  const out: Incident[] = [];
+  byGuard.forEach((list, k) => {
+    list.sort((a, b) => +new Date(a.at) - +new Date(b.at));
+    let cur: Incident | null = null;
+    let last = 0;
+    const codeCount = new Map<string, number>();
+    const finish = () => {
+      if (!cur) return;
+      let best: string | null = null, n = 0;
+      codeCount.forEach((v, c) => { if (v > n) { n = v; best = c; } });
+      cur.code = best;
+      codeCount.clear();
+    };
+    for (const e of list) {
+      const t = +new Date(e.at);
+      if (!cur || t - last > GAP_MS) {
+        finish();
+        cur = { key: `${k}|${e.id}`, guard_id: e.guard_id, guard_name: e.guard_name, employee_code: e.employee_code, start: e.at, end: e.at, count: 0, tried: [], code: null, blocked: false, mocked: false, maxDist: null, lat: null, lng: null, events: [] };
+        out.push(cur);
+      }
+      last = t;
+      cur.end = e.at;
+      cur.count += 1;
+      cur.events.push(e);
+      if (e.decision === 'BLOCK') cur.blocked = true;
+      if (e.is_mocked) cur.mocked = true;
+      if (e.distance_m !== null && (cur.maxDist === null || e.distance_m > cur.maxDist)) cur.maxDist = e.distance_m;
+      if (cur.lat === null && e.lat !== null && e.lng !== null) { cur.lat = e.lat; cur.lng = e.lng; }
+      if (!isPing(e.op)) { const l = opLabel(e.op); if (!cur.tried.includes(l)) cur.tried.push(l); }
+      const cc = e.code || 'OUTSIDE_GEOFENCE';
+      codeCount.set(cc, (codeCount.get(cc) || 0) + 1);
+    }
+    finish();
+  });
+  out.sort((a, b) => +new Date(b.end) - +new Date(a.end));
+  return out;
+}
+const triedText = (i: Incident) => (i.tried.length ? i.tried.join(', ') : 'Background location updates');
+
+const dot = (i: Incident) => {
+  const color = i.blocked ? '#dc2626' : '#f59e0b';
+  const ring = i.mocked ? '#7c3aed' : '#fff';
   return L.divIcon({
     className: '',
-    iconSize: [20, 20],
-    iconAnchor: [10, 10],
-    html: `<div style="width:20px;height:20px;border-radius:50%;background:${color};border:3px solid ${ring};box-shadow:0 1px 6px rgba(0,0,0,.5)"></div>`,
+    iconSize: [22, 22],
+    iconAnchor: [11, 11],
+    html: `<div style="width:22px;height:22px;border-radius:50%;background:${color};border:3px solid ${ring};box-shadow:0 1px 6px rgba(0,0,0,.5)"></div>`,
   });
 };
 
@@ -77,13 +144,14 @@ const GeofenceAlertsPage: React.FC = () => {
   const [refreshing, setRefreshing] = useState(false);
   const [layer, setLayer] = useState<'street' | 'satellite'>('street');
   const [mapReady, setMapReady] = useState(false);
+  const [open, setOpen] = useState<string | null>(null);
 
   const mapEl = useRef<HTMLDivElement | null>(null);
   const map = useRef<L.Map | null>(null);
   const street = useRef<L.TileLayer | null>(null);
   const sat = useRef<L.TileLayer | null>(null);
   const group = useRef<L.LayerGroup | null>(null);
-  const markers = useRef<Map<number, L.Marker>>(new Map());
+  const markers = useRef<Map<string, L.Marker>>(new Map());
   const fitKey = useRef('');
 
   const load = useCallback(async (quiet = false) => {
@@ -103,8 +171,9 @@ const GeofenceAlertsPage: React.FC = () => {
 
   useEffect(() => { load(); }, [load]);
 
-  const events = (data?.events || []).filter((e) =>
-    filter === 'ALL' ? true : filter === 'MOCK' ? e.is_mocked : e.decision === filter);
+  const all = data ? buildIncidents(data.events) : [];
+  const incidents = all.filter((i) =>
+    filter === 'ALL' ? true : filter === 'MOCK' ? i.mocked : filter === 'BLOCK' ? i.blocked : !i.blocked);
 
   /* ---- map (created once the container exists, i.e. after the first load) ---- */
   useEffect(() => {
@@ -126,7 +195,7 @@ const GeofenceAlertsPage: React.FC = () => {
     else { m.removeLayer(sat.current); street.current.addTo(m); }
   }, [layer, mapReady]);
 
-  /* ---- zones + one dot per alert ---- */
+  /* ---- zones + one dot per incident ---- */
   useEffect(() => {
     const m = map.current, g = group.current;
     if (!m || !g || !data) return;
@@ -142,27 +211,28 @@ const GeofenceAlertsPage: React.FC = () => {
       const b = (shape as any).getBounds?.();
       if (b) { bounds.push(b.getSouthWest(), b.getNorthEast()); }
     }
-    for (const ev of events) {
-      if (ev.lat === null || ev.lng === null) continue;
-      const mk = L.marker([ev.lat, ev.lng], { icon: dot(ev) }).addTo(g);
+    for (const inc of incidents) {
+      if (inc.lat === null || inc.lng === null) continue;
+      const mk = L.marker([inc.lat, inc.lng], { icon: dot(inc) }).addTo(g);
       mk.bindPopup(
-        `<b>${esc(ev.guard_name || 'Guard')}</b>${ev.employee_code ? ` (${esc(ev.employee_code)})` : ''}<br/>` +
-        `${esc(fmtTime(ev.at))}<br/>${esc(opLabel(ev.op))}: ${esc(codeLabel(ev.code))}<br/>` +
-        `${ev.decision === 'BLOCK' ? 'Blocked' : 'Trial (not blocked)'}${ev.distance_m != null ? ` &middot; ${esc(fmtDist(ev.distance_m))} outside` : ''}` +
-        `${ev.is_mocked ? '<br/><b style="color:#7c3aed">Fake GPS suspected</b>' : ''}`
+        `<b>${esc(inc.guard_name || 'Guard')}</b>${inc.employee_code ? ` (${esc(inc.employee_code)})` : ''}<br/>` +
+        `${esc(fmtRange(inc.start, inc.end))}<br/>${esc(triedText(inc))}<br/>` +
+        `${inc.count} attempt${inc.count > 1 ? 's' : ''} &middot; ${inc.blocked ? 'Blocked' : 'Trial (not blocked)'}` +
+        `${inc.maxDist != null ? ` &middot; up to ${esc(fmtDist(inc.maxDist))} outside` : ''}` +
+        `${inc.mocked ? '<br/><b style="color:#7c3aed">Fake GPS suspected</b>' : ''}`
       );
-      markers.current.set(ev.id, mk);
-      bounds.push(L.latLng(ev.lat, ev.lng));
+      markers.current.set(inc.key, mk);
+      bounds.push(L.latLng(inc.lat, inc.lng));
     }
     const key = `${days}|${filter}|${data.events.length}|${data.fences.length}`;
     if (bounds.length && fitKey.current !== key) {
       fitKey.current = key;
       m.fitBounds(L.latLngBounds(bounds), { padding: [40, 40], maxZoom: 17 });
     }
-  }, [data, events.length, filter, days, mapReady]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [data, incidents.length, filter, days, mapReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const focus = (ev: Ev) => {
-    const mk = markers.current.get(ev.id);
+  const focus = (inc: Incident) => {
+    const mk = markers.current.get(inc.key);
     if (!mk || !map.current) return;
     map.current.flyTo(mk.getLatLng(), Math.max(map.current.getZoom(), 17));
     mk.openPopup();
@@ -173,12 +243,12 @@ const GeofenceAlertsPage: React.FC = () => {
     return <div className="page flex items-center gap-2 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin" /> Loading geofence alerts…</div>;
   }
 
-  const all = data?.events || [];
-  const blocked = all.filter((e) => e.decision === 'BLOCK').length;
-  const trial = all.filter((e) => e.decision === 'AUDIT_BLOCK').length;
-  const fake = all.filter((e) => e.is_mocked).length;
-  const guards = new Set(all.map((e) => e.guard_id || e.guard_name)).size;
-  const withoutPlace = all.filter((e) => e.lat === null || e.lng === null).length;
+  const blocked = all.filter((i) => i.blocked).length;
+  const trial = all.length - blocked;
+  const fake = all.filter((i) => i.mocked).length;
+  const guards = new Set(all.map((i) => i.guard_id || i.guard_name)).size;
+  const attempts = data?.events.length || 0;
+  const withoutPlace = all.filter((i) => i.lat === null).length;
 
   const tile = (label: string, value: number, tone: string) => (
     <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
@@ -196,8 +266,8 @@ const GeofenceAlertsPage: React.FC = () => {
               <AlertTriangle className="h-5 w-5 text-amber-600" /> Geofence alerts
             </h1>
             <p className="mt-1 max-w-2xl text-sm text-slate-600">
-              Every time a guard tried to work outside your approved zones: who, where and when. In trial mode ("Only record it") nobody is blocked,
-              but the attempts are listed here so you can check your zones before switching to blocking.
+              Each row is one incident: a guard who tried to work outside your approved zones. Attempts by the same guard within 10 minutes are combined.
+              In trial mode ("Only record it") nobody is blocked, but the incidents are listed here so you can check your zones before switching to blocking.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -207,7 +277,7 @@ const GeofenceAlertsPage: React.FC = () => {
               <option value={30}>Last 30 days</option>
             </select>
             <select className="field" value={filter} onChange={(e) => setFilter(e.target.value as ResultFilter)}>
-              <option value="ALL">All alerts</option>
+              <option value="ALL">All incidents</option>
               <option value="BLOCK">Blocked only</option>
               <option value="AUDIT_BLOCK">Trial only</option>
               <option value="MOCK">Fake GPS only</option>
@@ -219,24 +289,25 @@ const GeofenceAlertsPage: React.FC = () => {
         </div>
 
         <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-          {tile('Blocked', blocked, 'text-rose-600')}
-          {tile('Trial (not blocked)', trial, 'text-amber-600')}
+          {tile('Blocked incidents', blocked, 'text-rose-600')}
+          {tile('Trial incidents (not blocked)', trial, 'text-amber-600')}
           {tile('Guards involved', guards, 'text-slate-900')}
           {tile('Fake GPS suspected', fake, 'text-violet-600')}
         </div>
+        <div className="mt-3 text-xs text-slate-500">{attempts} individual attempt{attempts === 1 ? '' : 's'} combined into {all.length} incident{all.length === 1 ? '' : 's'}.</div>
 
         {data && !data.has_location && (
           <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-            Locations are not being saved yet (database update 016 has not been run). Alerts are listed below but cannot be placed on the map.
+            Locations are not being saved yet (database update 016 has not been run). Incidents are listed below but cannot be placed on the map.
           </div>
         )}
         {data && data.has_location && withoutPlace > 0 && (
-          <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-            {withoutPlace} older alert{withoutPlace > 1 ? 's were' : ' was'} recorded before locations were saved: listed below, not shown on the map.
+          <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+            {withoutPlace} older incident{withoutPlace > 1 ? 's were' : ' was'} recorded before locations were saved: listed below, not shown on the map.
           </div>
         )}
         {data?.truncated && (
-          <div className="mt-3 text-xs text-slate-500">Showing the latest 500 alerts. Choose a shorter period to see fewer.</div>
+          <div className="mt-3 text-xs text-slate-500">Showing the latest 500 attempts. Choose a shorter period to see fewer.</div>
         )}
       </section>
 
@@ -259,30 +330,43 @@ const GeofenceAlertsPage: React.FC = () => {
       </section>
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-        <h2 className="text-sm font-extrabold text-slate-900">Alerts ({events.length})</h2>
-        {events.length === 0 ? (
-          <p className="mt-3 text-sm text-slate-500">No alerts in this period.</p>
+        <h2 className="text-sm font-extrabold text-slate-900">Incidents ({incidents.length})</h2>
+        {incidents.length === 0 ? (
+          <p className="mt-3 text-sm text-slate-500">No incidents in this period.</p>
         ) : (
           <div className="mt-3 overflow-x-auto">
             <table>
               <thead>
-                <tr><th>When</th><th>Guard</th><th>Tried to</th><th>Reason</th><th>Outside by</th><th>Result</th><th></th></tr>
+                <tr><th>When</th><th>Guard</th><th>Tried to</th><th>Attempts</th><th>Reason</th><th>Outside by</th><th>Result</th><th></th></tr>
               </thead>
               <tbody>
-                {events.map((ev) => (
-                  <tr key={ev.id}>
-                    <td className="whitespace-nowrap">{fmtTime(ev.at)}</td>
-                    <td>{ev.guard_name || 'Guard'}{ev.employee_code ? <span className="text-slate-400"> ({ev.employee_code})</span> : null}</td>
-                    <td>{opLabel(ev.op)}</td>
-                    <td>{codeLabel(ev.code)}{ev.is_mocked ? <span className="badge-danger ml-1">fake GPS</span> : null}</td>
-                    <td>{fmtDist(ev.distance_m)}</td>
-                    <td><span className={ev.decision === 'BLOCK' ? 'badge-danger' : 'badge-warn'}>{ev.decision === 'BLOCK' ? 'Blocked' : 'Trial'}</span></td>
-                    <td>
-                      {ev.lat !== null && ev.lng !== null ? (
-                        <button type="button" className="btn-ghost" onClick={() => focus(ev)}>Show on map</button>
-                      ) : null}
-                    </td>
-                  </tr>
+                {incidents.map((inc) => (
+                  <React.Fragment key={inc.key}>
+                    <tr>
+                      <td className="whitespace-nowrap">{fmtRange(inc.start, inc.end)}</td>
+                      <td>{inc.guard_name || 'Guard'}{inc.employee_code ? <span className="text-slate-400"> ({inc.employee_code})</span> : null}</td>
+                      <td>{triedText(inc)}</td>
+                      <td>{inc.count}</td>
+                      <td>{codeLabel(inc.code)}{inc.mocked ? <span className="badge-danger ml-1">fake GPS</span> : null}</td>
+                      <td>{fmtDist(inc.maxDist)}</td>
+                      <td><span className={inc.blocked ? 'badge-danger' : 'badge-warn'}>{inc.blocked ? 'Blocked' : 'Trial'}</span></td>
+                      <td className="whitespace-nowrap">
+                        {inc.lat !== null ? <button type="button" className="btn-ghost" onClick={() => focus(inc)}>Show on map</button> : null}
+                        {inc.count > 1 ? <button type="button" className="btn-ghost" onClick={() => setOpen(open === inc.key ? null : inc.key)}>{open === inc.key ? 'Hide details' : 'Details'}</button> : null}
+                      </td>
+                    </tr>
+                    {open === inc.key && (
+                      <tr>
+                        <td colSpan={8} className="bg-slate-50 text-xs text-slate-600">
+                          {inc.events.map((e) => (
+                            <div key={e.id} className="py-0.5">
+                              {fmtClock(e.at)} &middot; {opLabel(e.op)} &middot; {codeLabel(e.code)}{e.distance_m !== null ? ` &middot; ${fmtDist(e.distance_m)} outside` : ''} &middot; {e.decision === 'BLOCK' ? 'Blocked' : 'Trial'}
+                            </div>
+                          ))}
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
                 ))}
               </tbody>
             </table>
