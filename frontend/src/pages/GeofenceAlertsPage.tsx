@@ -69,6 +69,7 @@ const fmtRange = (a: string, b: string) => (Math.abs(+new Date(b) - +new Date(a)
 const fmtDist = (m: number | null) => (m === null || m === undefined ? '-' : m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);
 const isPing = (op: string) => /ping/i.test(op);
 const opLabel = (op: string) => {
+  if (/app\/location/i.test(op)) return 'Was in the app outside the zone';
   const t = op.replace(/:id/g, '').replace(/[/_-]+/g, ' ').trim();
   return t ? t.charAt(0).toUpperCase() + t.slice(1) : 'Action';
 };

@@ -14,6 +14,7 @@
 // =============================================================================
 import { z } from 'zod'
 import { isLevel1Enabled, loadPolicy, GeofenceUnavailable, analyzePolygon, type LatLng } from './policy'
+import { geofenceDecide, fixFromBody } from './enforce'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MAX_FENCES_PER_TENANT = 50
@@ -96,6 +97,20 @@ export function registerGeofenceRoutes(app: any, { getSupabase, adminOnly }: Dep
     geofence_enabled: t.geofence_enabled === true,
     geofence_enforcement: t.geofence_enforcement === 'AUDIT' ? 'AUDIT' : 'ENFORCE',
     geofence_version: Number(t.geofence_version) || 0,
+  })
+
+  // ---- the apps report where they are when OUTSIDE the zone (so Block-mode locks and "app opened outside" are seen) ----
+  // The server re-checks the position with its own rules; the app only says where the phone is. Never fails the app.
+  app.post('/api/v1/geofence/report', async (c: any) => {
+    try {
+      const a = c.get('auth')
+      const fix = fixFromBody(await c.req.json().catch(() => null)) // null = the app had no GPS: recorded as "No GPS signal"
+      const r = await geofenceDecide(c, getSupabase(c.env), a, fix, 'app/location')
+      return c.json({ success: true, inside: r.decision.allowed === true })
+    } catch (e: any) {
+      if (!(e instanceof GeofenceUnavailable)) console.error('geofence report:', e?.message || e)
+      return c.json({ success: true, recorded: false })
+    }
   })
 
   // ---- policy for the mobile apps (any signed-in user of the tenant) -------------------

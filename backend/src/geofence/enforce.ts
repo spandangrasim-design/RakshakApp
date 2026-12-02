@@ -26,7 +26,7 @@ const GATED: RegExp[] = [
   /^\/api\/v1\/incidents$/,
   /^\/api\/v1\/incidents\/[^/]+\/updates$/,
 ]
-const NO_ALLOW_LOG = /\/session\/ping$/ // pings are frequent; only record their blocks
+const NO_ALLOW_LOG = /(\/session\/ping|^app\/location)$/ // pings and app location reports are frequent; only record their blocks
 const lastPingEvent = new Map<string, number>() // guard -> time of the last stored ping event (per server instance)
 
 const POLICY_TTL_MS = 5_000
