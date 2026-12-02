@@ -360,7 +360,7 @@ const GeofenceAlertsPage: React.FC = () => {
                         <td colSpan={8} className="bg-slate-50 text-xs text-slate-600">
                           {inc.events.map((e) => (
                             <div key={e.id} className="py-0.5">
-                              {fmtClock(e.at)} &middot; {opLabel(e.op)} &middot; {codeLabel(e.code)}{e.distance_m !== null ? ` &middot; ${fmtDist(e.distance_m)} outside` : ''} &middot; {e.decision === 'BLOCK' ? 'Blocked' : 'Trial'}
+                              {fmtClock(e.at)} &middot; {opLabel(e.op)} &middot; {codeLabel(e.code)}{e.distance_m !== null ? ` \u00b7 ${fmtDist(e.distance_m)} outside` : ''} &middot; {e.decision === 'BLOCK' ? 'Blocked' : 'Trial'}
                             </div>
                           ))}
                         </td>
