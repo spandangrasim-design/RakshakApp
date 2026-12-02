@@ -221,7 +221,7 @@ class GeofenceService with WidgetsBindingObserver {
     await refreshPolicy();
     await _syncStream();
     _timer?.cancel();
-    _timer = Timer.periodic(const Duration(seconds: 60), (_) async {
+    _timer = Timer.periodic(const Duration(seconds: 15), (_) async {
       await refreshPolicy();
       await _syncStream();
       _reevaluate();

@@ -28,7 +28,7 @@ const GATED: RegExp[] = [
 ]
 const NO_ALLOW_LOG = /\/session\/ping$/ // pings are frequent; only record their blocks
 
-const POLICY_TTL_MS = 15_000
+const POLICY_TTL_MS = 5_000
 const cache = new Map<string, { at: number; policy: Policy }>()
 /** Test helper */
 export function _clearGeofencePolicyCache() { cache.clear() }
