@@ -978,7 +978,13 @@ app.post('/api/v1/auth/login', async (c) => {
       return c.json({ error_code: 'TOO_MANY_ATTEMPTS', message: `Too many failed attempts. Try again in ${Math.ceil(lockedFor / 60)} minute(s).` }, 429)
     }
 
-    const { data: guard } = await supabase.from('guards').select('*').eq('employee_code', employee_code).maybeSingle()
+    let { data: guard } = await supabase.from('guards').select('*').eq('employee_code', employee_code).maybeSingle()
+    if (!guard) {
+      // Not found exactly: allow a different letter case ("g-101" for "G-101"). Wildcard characters are escaped.
+      const like = employee_code.trim().replace(/[\\%_]/g, (ch) => '\\' + ch)
+      const { data: ci } = await supabase.from('guards').select('*').ilike('employee_code', like).limit(2)
+      if (ci && ci.length === 1) guard = ci[0] // two codes that differ only by case: stay ambiguous, refuse
+    }
     // Always run a hash so response time doesn't reveal whether the account exists.
     const pw = await verifyPassword(password, guard?.password_hash ?? 'pbkdf2$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAA')
     if (!guard || guard.is_active === false || guard.is_guest === true || !pw.ok) {

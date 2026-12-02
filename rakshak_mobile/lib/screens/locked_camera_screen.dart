@@ -19,6 +19,7 @@ class LockedCameraScreen extends StatefulWidget {
   final double expectedLat;
   final double expectedLng;
   final String signature;
+  final String? checkpointName;
 
   const LockedCameraScreen({
     super.key,
@@ -26,6 +27,7 @@ class LockedCameraScreen extends StatefulWidget {
     required this.expectedLat,
     required this.expectedLng,
     required this.signature,
+    this.checkpointName,
   });
 
   @override
@@ -39,6 +41,8 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
   bool _isInitializing = true;
   bool _isSubmitting = false;
   String? _cameraError;
+  String _guardName = '';
+  String _industry = '';
 
   // 2-Step Protocol:
   // Step 1: Guard Selfie (Front Camera)
@@ -54,6 +58,11 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
   }
 
   Future<void> _initializeHardware() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      _guardName = sp.getString('guard_name') ?? '';
+      _industry = sp.getString('tenant_name') ?? '';
+    } catch (_) {}
     try {
       LocationPermission permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
@@ -156,6 +165,8 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
     final p = _guardPosition;
     final out = await stampPhoto(bytes, [
       'RAKSHAK  |  $stepLabel',
+      if (_guardName.isNotEmpty || _industry.isNotEmpty) '$_guardName  |  $_industry',
+      if ((widget.checkpointName ?? '').isNotEmpty) 'Checkpoint: ${widget.checkpointName}',
       p != null
           ? 'GPS ${p.latitude.toStringAsFixed(6)}, ${p.longitude.toStringAsFixed(6)}  (accuracy ${p.accuracy.round()} m)'
           : 'GPS unavailable',

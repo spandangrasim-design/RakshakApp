@@ -500,6 +500,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
       MaterialPageRoute(
         builder: (context) => LockedCameraScreen(
           checkpointId: expectedCheckpointId,
+          checkpointName: checkpointName,
           expectedLat: expectedLat,
           expectedLng: expectedLng,
           signature: signature,
