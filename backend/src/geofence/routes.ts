@@ -114,6 +114,54 @@ export function registerGeofenceRoutes(app: any, { getSupabase, adminOnly }: Dep
     }
   })
 
+  // ---- admin: recent violations for the "Geofence alerts" page -------------------------
+  app.get('/api/v1/geofence/events', adminOnly, async (c: any) => {
+    try {
+      const tenantId = targetTenant(c)
+      if (!tenantId) return fail(c, 400, 'tenant_id is required.')
+      const supabase = getSupabase(c.env)
+      const g = await gate(c, supabase, tenantId)
+      if (g.res) return g.res
+      const days = Math.min(90, Math.max(1, parseInt(String(c.req.query('days') || '7'), 10) || 7))
+      const since = new Date(Date.now() - days * 86400000).toISOString()
+      const base = 'id, guard_id, op, decision, code, distance_m, accuracy_m, is_mocked, created_at'
+      const run = (cols: string) => supabase.from('geofence_events').select(cols)
+        .eq('tenant_id', tenantId).in('decision', ['BLOCK', 'AUDIT_BLOCK']).gte('created_at', since)
+        .order('created_at', { ascending: false }).limit(500)
+      let hasLocation = true
+      let q: any = await run(`${base}, lat, lng`)
+      if (q.error) { hasLocation = false; q = await run(base) } // SQL 016 not run yet
+      if (q.error) throw q.error
+      const rows: any[] = q.data || []
+      const ids = [...new Set(rows.map((r) => r.guard_id).filter(Boolean))] as string[]
+      const names = new Map<string, { name: string; code: string }>()
+      if (ids.length) {
+        const gr = await supabase.from('guards').select('guard_id, full_name, employee_code').eq('tenant_id', tenantId).in('guard_id', ids)
+        for (const x of gr.data || []) names.set(String(x.guard_id), { name: x.full_name || '', code: x.employee_code || '' })
+      }
+      const fr = await supabase.from('geofences').select('id, name, center_lat, center_lng, radius_m, shape, boundary, is_active').eq('tenant_id', tenantId)
+      const events = rows.map((r) => ({
+        id: r.id,
+        at: r.created_at,
+        guard_id: r.guard_id,
+        guard_name: names.get(String(r.guard_id))?.name || '',
+        employee_code: names.get(String(r.guard_id))?.code || '',
+        op: r.op,
+        decision: r.decision,
+        code: r.code,
+        distance_m: r.distance_m,
+        accuracy_m: r.accuracy_m,
+        is_mocked: r.is_mocked === true,
+        lat: hasLocation ? r.lat ?? null : null,
+        lng: hasLocation ? r.lng ?? null : null,
+      }))
+      return c.json({ success: true, days, has_location: hasLocation, truncated: rows.length >= 500, events, fences: fr.data || [] })
+    } catch (e: any) {
+      console.error('geofence events:', e?.message || e)
+      return fail(c, 500, 'Internal server error.')
+    }
+  })
+
   // ---- admin: list + settings ---------------------------------------------------------
   app.get('/api/v1/geofences', adminOnly, async (c: any) => {
     try {

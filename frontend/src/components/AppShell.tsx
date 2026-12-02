@@ -30,6 +30,7 @@ const TITLES: [RegExp, string][] = [
   [/^\/guards/, 'People & access'],
   [/^\/qr-generator/, 'Routes & QR codes'],
   [/^\/geofencing/, 'Geofencing'],
+  [/^\/geofence-alerts/, 'Geofence alerts'],
   [/^\/daily-reports/, 'Daily shift reports'],
   [/^\/admin\/configs/, 'Integrations'],
 ];
@@ -100,6 +101,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         { to: '/daily-reports', label: 'Daily reports', short: 'Daily', icon: <Mail className={ic} />, show: !isSuper && modules.module_patrol === true && modules.daily_reports === true, match: (p) => p.startsWith('/daily-reports') },
         { to: '/qr-generator', label: 'Routes & QR codes', short: 'QR', icon: <QrCode className={ic} />, show: modules.module_qr_generator === true, match: (p) => p.startsWith('/qr-generator') },
         { to: '/geofencing', label: 'Geofencing', short: 'Zones', icon: <MapPin className={ic} />, show: !isSuper && modules.module_geofencing === true, match: (p) => p.startsWith('/geofencing') },
+        { to: '/geofence-alerts', label: 'Geofence alerts', short: 'Alerts', icon: <AlertTriangle className={ic} />, show: !isSuper && modules.module_geofencing === true, match: (p) => p.startsWith('/geofence-alerts') },
         { to: '/admin/configs', label: 'Integrations', short: 'Setup', icon: <Sliders className={ic} />, show: modules.module_integrations === true, match: (p) => p.startsWith('/admin/configs') },
       ],
     },

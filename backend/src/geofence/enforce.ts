@@ -104,10 +104,18 @@ export async function geofenceDecide(
       accuracy_m: fix?.accuracy_m ?? null,
       is_mocked: fix?.is_mocked === true,
       app_build: String(c.req?.header?.('X-App-Build') || '').slice(0, 40) || null,
+      lat: fix?.lat ?? null, // where it happened (for the admin "Geofence alerts" map)
+      lng: fix?.lng ?? null,
     }
-    const p = Promise.resolve(supabase.from('geofence_events').insert([row])).then((r: any) => {
+    const p = (async () => {
+      let r: any = await supabase.from('geofence_events').insert([row])
+      if (r?.error && /\b(lat|lng)\b/.test(String(r.error.message || ''))) {
+        // location columns not added yet (SQL 016 not run): still record the event, without the position
+        const { lat: _la, lng: _ln, ...plain } = row
+        r = await supabase.from('geofence_events').insert([plain])
+      }
       if (r?.error) console.error('geofence_events insert:', r.error.message)
-    }).catch((e: any) => console.error('geofence_events insert:', e?.message || e))
+    })().catch((e: any) => console.error('geofence_events insert:', e?.message || e))
     try { c.executionCtx.waitUntil(p) } catch { /* no execution context (tests / local) */ }
   }
   return { block: decision === 'BLOCK', decision: d, mode: policy.mode }

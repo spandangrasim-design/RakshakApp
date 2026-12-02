@@ -15,6 +15,7 @@ const QRGenerator = lazy(() => import('./pages/QRGenerator'));
 const AdminConfigsPage = lazy(() => import('./pages/AdminConfigsPage'));
 const TenantsPage = lazy(() => import('./pages/TenantsPage'));
 const GeofencingPage = lazy(() => import('./pages/GeofencingPage'));
+const GeofenceAlertsPage = lazy(() => import('./pages/GeofenceAlertsPage'));
 
 const RouteFallback: React.FC = () => (
   <div className="flex items-center justify-center min-h-[240px] text-sm text-slate-500">
@@ -105,6 +106,17 @@ const AppRoutes: React.FC = () => {
           element={
             token && !isSuper && can('module_geofencing') ? (
               renderShell(<GeofencingPage />)
+            ) : (
+              <Navigate to={token ? defaultRedirect : '/login'} replace />
+            )
+          }
+        />
+
+        <Route
+          path="/geofence-alerts"
+          element={
+            token && !isSuper && can('module_geofencing') ? (
+              renderShell(<GeofenceAlertsPage />)
             ) : (
               <Navigate to={token ? defaultRedirect : '/login'} replace />
             )
