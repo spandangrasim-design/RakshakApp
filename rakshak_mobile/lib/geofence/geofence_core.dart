@@ -241,6 +241,7 @@ class GeofenceService with WidgetsBindingObserver {
     _gpsProblem = false;
     _zoneState = 'unknown';
     _modeReported = null;
+    _lastReportMs = 0; // the next login outside the zone is always reported
     lock.value = null;
     WidgetsBinding.instance.removeObserver(this);
     try {
@@ -262,6 +263,7 @@ class GeofenceService with WidgetsBindingObserver {
   Future<void> _loadCached() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      _wasOutside = prefs.getBool(_outsideKey) ?? false;
       final s = prefs.getString(_prefsKey);
       if (s == null || s.isEmpty) return;
       final j = jsonDecode(s);
@@ -340,6 +342,19 @@ class GeofenceService with WidgetsBindingObserver {
   String _zoneState = 'unknown'; // 'unknown' | 'inside' | 'outside'
   String? _modeReported;
   int _lastReportMs = 0;
+  bool _wasOutside = false; // remembered on the phone, so "came back inside" is still sent after logout / app closed
+  static const String _outsideKey = 'geofence_was_outside_v1';
+
+  void _markOutside(bool v) {
+    if (_wasOutside == v) return;
+    _wasOutside = v;
+    unawaited(() async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool(_outsideKey, v);
+      } catch (_) {}
+    }());
+  }
 
   /// Tells the server what CHANGED, so the admin can see when a guard left, what mode applied, and when they came back:
   /// EXIT (left the zone), OPEN (app opened while outside), MODE (Trial <-> Block changed while outside),
@@ -371,19 +386,20 @@ class GeofenceService with WidgetsBindingObserver {
     final t = DateTime.now().millisecondsSinceEpoch;
     if (now == 'outside') {
       final first = prev != 'outside';
-      if (first && prev == 'unknown' && t - _lastReportMs < 120000) {
-        _modeReported = p.mode; // the app only came back to the front a moment after the last report
-        return;
-      }
-      final modeChanged = !first && _modeReported != null && _modeReported != p.mode;
+      // The app only came back to the front a moment after the last report: nothing new, UNLESS the mode changed meanwhile.
+      final recent = first && prev == 'unknown' && t - _lastReportMs < 120000;
+      if (recent && _modeReported == p.mode) return;
+      final modeChanged = (!first || recent) && _modeReported != null && _modeReported != p.mode;
       final keepAlive = !first && t - _lastReportMs > 600000;
       if (first || modeChanged || keepAlive) {
         _modeReported = p.mode;
         _lastReportMs = t;
-        unawaited(_sendReport(fix, first ? (prev == 'inside' ? 'EXIT' : 'OPEN') : (modeChanged ? 'MODE' : 'STILL')));
+        _markOutside(true);
+        unawaited(_sendReport(fix, modeChanged ? 'MODE' : (first ? (prev == 'inside' ? 'EXIT' : 'OPEN') : 'STILL')));
       }
     } else {
-      if (prev == 'outside') unawaited(_sendReport(fix, 'ENTER'));
+      if (prev == 'outside' || (prev == 'unknown' && _wasOutside)) unawaited(_sendReport(fix, 'ENTER'));
+      _markOutside(false);
       _modeReported = null;
     }
   }
