@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/token_store.dart';
+import '../geofence/geofence_core.dart';
 
 import '../config/api_config.dart';
 import '../services/api_client.dart';
@@ -70,6 +71,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final localShiftState = prefs.getBool('is_shift_active') ?? false;
     final cachedPermsJson = prefs.getString('app_permissions');
     final isSuper = prefs.getBool('is_super_admin') ?? false;
+    // Work-zone service: guards only (admin consoles have no GPS rule). Does nothing if the industry has geofencing off.
+    if (!isSuper && savedToken.isNotEmpty) {
+      GeofenceService.instance.start(
+        apiBase: ApiConfig.apiBase,
+        tokenProvider: () async => TokenStore.read(),
+        appBuild: 'mobile',
+      );
+    }
 
     if (cachedPermsJson != null && cachedPermsJson.isNotEmpty) {
       try {
@@ -239,6 +248,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Future<void> _handleLogout() async {
     final prefs = await SharedPreferences.getInstance();
+    await GeofenceService.instance.stop();
     await TokenStore.clear();
     await prefs.clear();
 

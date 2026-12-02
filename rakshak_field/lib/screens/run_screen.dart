@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import '../widgets/geofence_lock_screen.dart';
+import '../geofence/geofence_core.dart';
 import 'package:uuid/uuid.dart';
 
 import '../api.dart';
@@ -289,6 +290,18 @@ class _RunScreenState extends State<RunScreen> {
     if (_scanned.contains(cpId)) {
       _snack('"$cpName" is already scanned in this round.');
       return;
+    }
+
+    // Too far from the checkpoint? Say so NOW, before any selfie or site photo is taken.
+    final qrLat = double.tryParse(qr['lat'] ?? '');
+    final qrLng = double.tryParse(qr['lng'] ?? '');
+    if (qrLat != null && qrLng != null) {
+      final tooFar = await GeofenceService.instance.tooFarFromCheckpoint(qrLat, qrLng, name: cpName);
+      if (tooFar != null) {
+        if (!mounted) return;
+        _snack(tooFar);
+        return;
+      }
     }
 
     // Step 1: Capture Selfie (front camera)

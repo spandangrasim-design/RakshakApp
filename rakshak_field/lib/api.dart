@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import 'config.dart';
 import 'session.dart';
+import 'geofence/geofence_core.dart';
 
 class ApiException implements Exception {
   final String message;
@@ -150,6 +151,11 @@ if (res.statusCode >= 400) {
       guard: Map<String, dynamic>.from(d['guard'] as Map),
       perms: Map<String, dynamic>.from((d['app_permissions'] as Map?) ?? {}),
       fields: ((d['incident_form_fields'] as List?) ?? []).map((e) => e.toString()).toList(),
+    );
+    GeofenceService.instance.start(
+      apiBase: AppConfig.apiBase,
+      tokenProvider: () async => Session.token,
+      appBuild: 'field',
     );
   }
 

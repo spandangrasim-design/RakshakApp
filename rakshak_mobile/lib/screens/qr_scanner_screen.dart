@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'locked_camera_screen.dart';
+import '../geofence/geofence_core.dart';
 
 class QrScannerScreen extends StatefulWidget {
   const QrScannerScreen({super.key});
@@ -115,6 +116,23 @@ class _QrScannerScreenState extends State<QrScannerScreen>
             lat != null &&
             lng != null &&
             signature != null) {
+          // Too far from the checkpoint? Say so NOW, before any selfie or site photo.
+          final tooFar = await GeofenceService.instance
+              .tooFarFromCheckpoint(double.parse(lat), double.parse(lng));
+          if (tooFar != null) {
+            if (!mounted) return;
+            await showDialog<void>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: const Text('Too far from the checkpoint'),
+                content: Text(tooFar),
+                actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+              ),
+            );
+            await Future.delayed(const Duration(seconds: 2));
+            if (mounted) setState(() => _isProcessing = false);
+            return;
+          }
           _isNavigatingAway = true;
           await _stopScanner();
 

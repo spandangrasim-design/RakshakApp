@@ -9,6 +9,7 @@ import '../services/token_store.dart';
 
 import '../config/api_config.dart';
 import 'locked_camera_screen.dart';
+import '../geofence/geofence_core.dart';
 
 class PatrolRouteScreen extends StatefulWidget {
   const PatrolRouteScreen({super.key});
@@ -339,6 +340,20 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
       }
 
       if (!mounted) return false;
+
+      // Beyond the server's range the scan would be refused AFTER the photos: stop right here instead.
+      if (distanceMeters > kCheckpointRangeM) {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Too far from the checkpoint'),
+            content: Text(
+                'You are ${distanceMeters.round()} m away from "$checkpointName". Move within ${kCheckpointRangeM.round()} m of the checkpoint and scan again.'),
+            actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+          ),
+        );
+        return false;
+      }
 
       final bool? proceedAnyway = await showDialog<bool>(
         context: context,
