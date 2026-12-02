@@ -18,6 +18,8 @@ import { geofenceDecide, fixFromBody } from './enforce'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MAX_FENCES_PER_TENANT = 50
+// what the app says happened -> how it is stored (the server decides Blocked / Trial / allowed itself)
+const REPORT_OPS: Record<string, string> = { EXIT: 'app/zone-exit', OPEN: 'app/zone-open', MODE: 'app/zone-mode', STILL: 'app/zone-still', ENTER: 'app/zone-enter' }
 const FENCE_COLS = 'id, tenant_id, plant_id, name, site_name, address, center_lat, center_lng, radius_m, is_active, shape, boundary, created_by, updated_by, created_at, updated_at'
 
 // numbers may arrive as "22.3" from a form; empty string / null must NOT silently become 0
@@ -104,8 +106,10 @@ export function registerGeofenceRoutes(app: any, { getSupabase, adminOnly }: Dep
   app.post('/api/v1/geofence/report', async (c: any) => {
     try {
       const a = c.get('auth')
-      const fix = fixFromBody(await c.req.json().catch(() => null)) // null = the app had no GPS: recorded as "No GPS signal"
-      const r = await geofenceDecide(c, getSupabase(c.env), a, fix, 'app/location')
+      const body = await c.req.json().catch(() => null)
+      const fix = fixFromBody(body) // null = the app had no GPS: recorded as "No GPS signal"
+      const op = REPORT_OPS[String(body?.kind || '').toUpperCase()] || 'app/zone-still'
+      const r = await geofenceDecide(c, getSupabase(c.env), a, fix, op)
       return c.json({ success: true, inside: r.decision.allowed === true })
     } catch (e: any) {
       if (!(e instanceof GeofenceUnavailable)) console.error('geofence report:', e?.message || e)
@@ -141,7 +145,7 @@ export function registerGeofenceRoutes(app: any, { getSupabase, adminOnly }: Dep
       const since = new Date(Date.now() - days * 86400000).toISOString()
       const base = 'id, guard_id, op, decision, code, distance_m, accuracy_m, is_mocked, created_at'
       const run = (cols: string) => supabase.from('geofence_events').select(cols)
-        .eq('tenant_id', tenantId).in('decision', ['BLOCK', 'AUDIT_BLOCK']).gte('created_at', since)
+        .eq('tenant_id', tenantId).or('decision.in.(BLOCK,AUDIT_BLOCK),op.eq.app/zone-enter').gte('created_at', since)
         .order('created_at', { ascending: false }).limit(500)
       let hasLocation = true
       let q: any = await run(`${base}, lat, lng`)

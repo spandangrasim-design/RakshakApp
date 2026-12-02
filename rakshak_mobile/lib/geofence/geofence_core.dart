@@ -239,6 +239,8 @@ class GeofenceService with WidgetsBindingObserver {
     _policy = null;
     _last = null;
     _gpsProblem = false;
+    _zoneState = 'unknown';
+    _modeReported = null;
     lock.value = null;
     WidgetsBinding.instance.removeObserver(this);
     try {
@@ -250,6 +252,7 @@ class GeofenceService with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && _started) {
+      _zoneState = 'unknown'; // coming back to the app outside the zone counts as "opened the app"
       recheck();
     }
   }
@@ -334,58 +337,77 @@ class GeofenceService with WidgetsBindingObserver {
     _reevaluate();
   }
 
+  String _zoneState = 'unknown'; // 'unknown' | 'inside' | 'outside'
+  String? _modeReported;
   int _lastReportMs = 0;
 
-  /// Tells the server when the phone is outside the zone / has no GPS / uses a fake location, so the admin sees it
-  /// even when the app locks itself. At most one report per 5 minutes; a new one at once after coming back inside.
-  void _reportIfOutside() {
+  /// Tells the server what CHANGED, so the admin can see when a guard left, what mode applied, and when they came back:
+  /// EXIT (left the zone), OPEN (app opened while outside), MODE (Trial <-> Block changed while outside),
+  /// STILL (every 10 min while outside), ENTER (came back inside). The server re-checks the position itself.
+  void _trackZone() {
     final p = _policy;
-    if (!_started || p == null || !p.enforced) return;
+    if (!_started || p == null || !p.enforced) {
+      _zoneState = 'unknown';
+      return;
+    }
     final pos = _last;
     Position? fix;
-    bool bad;
+    String now;
     if (_gpsProblem) {
-      bad = true;
+      now = 'outside';
     } else if (pos == null) {
       return;
     } else if (pos.isMocked) {
-      bad = true;
+      now = 'outside';
       fix = pos;
     } else if (pos.accuracy > 100) {
       return;
     } else {
-      bad = distanceOutsideAllZones(p, pos.latitude, pos.longitude, pos.accuracy) != null;
+      now = distanceOutsideAllZones(p, pos.latitude, pos.longitude, pos.accuracy) == null ? 'inside' : 'outside';
       fix = pos;
     }
-    if (!bad) {
-      _lastReportMs = 0;
-      return;
+    final prev = _zoneState;
+    _zoneState = now;
+    final t = DateTime.now().millisecondsSinceEpoch;
+    if (now == 'outside') {
+      final first = prev != 'outside';
+      if (first && prev == 'unknown' && t - _lastReportMs < 120000) {
+        _modeReported = p.mode; // the app only came back to the front a moment after the last report
+        return;
+      }
+      final modeChanged = !first && _modeReported != null && _modeReported != p.mode;
+      final keepAlive = !first && t - _lastReportMs > 600000;
+      if (first || modeChanged || keepAlive) {
+        _modeReported = p.mode;
+        _lastReportMs = t;
+        unawaited(_sendReport(fix, first ? (prev == 'inside' ? 'EXIT' : 'OPEN') : (modeChanged ? 'MODE' : 'STILL')));
+      }
+    } else {
+      if (prev == 'outside') unawaited(_sendReport(fix, 'ENTER'));
+      _modeReported = null;
     }
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - _lastReportMs < 300000) return;
-    _lastReportMs = now;
-    unawaited(_sendReport(fix));
   }
 
-  Future<void> _sendReport(Position? pos) async {
+  Future<void> _sendReport(Position? pos, String kind) async {
     final tokenProvider = _token;
     if (tokenProvider == null) return;
-    try {
-      final token = await tokenProvider();
-      if (token == null || token.isEmpty) return;
-      final res = await http
-          .post(
-            Uri.parse('$_apiBase/geofence/report'),
-            headers: {'Authorization': 'Bearer $token', 'Content-Type': 'application/json'},
-            body: jsonEncode(pos == null
-                ? <String, dynamic>{}
-                : {'lat': pos.latitude, 'lng': pos.longitude, 'accuracy': pos.accuracy, 'is_mocked': pos.isMocked}),
-          )
-          .timeout(const Duration(seconds: 10));
-      if (res.statusCode >= 500) throw Exception('server');
-    } catch (_) {
-      // offline or server busy: try again in about 30 seconds
-      _lastReportMs = DateTime.now().millisecondsSinceEpoch - 270000;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        final token = await tokenProvider();
+        if (token == null || token.isEmpty) return;
+        final res = await http
+            .post(
+              Uri.parse('$_apiBase/geofence/report'),
+              headers: {'Authorization': 'Bearer $token', 'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'kind': kind,
+                if (pos != null) ...{'lat': pos.latitude, 'lng': pos.longitude, 'accuracy': pos.accuracy, 'is_mocked': pos.isMocked},
+              }),
+            )
+            .timeout(const Duration(seconds: 10));
+        if (res.statusCode < 500) return;
+      } catch (_) {}
+      await Future.delayed(const Duration(seconds: 30)); // offline or server busy: try again
     }
   }
 
@@ -402,7 +424,7 @@ class GeofenceService with WidgetsBindingObserver {
 
   void _reevaluate() {
     _updateZone();
-    _reportIfOutside();
+    _trackZone();
     final p = _policy;
     // Trial mode and "off" never lock the phone. (In trial mode the server still records.)
     if (p == null || !p.enforced || p.mode != 'ENFORCE') {
