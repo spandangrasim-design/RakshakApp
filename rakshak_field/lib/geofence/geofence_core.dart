@@ -242,6 +242,7 @@ class GeofenceService with WidgetsBindingObserver {
     _zoneState = 'unknown';
     _modeReported = null;
     _lastReportMs = 0; // the next login outside the zone is always reported
+    _lastHelloMs = 0;
     lock.value = null;
     WidgetsBinding.instance.removeObserver(this);
     try {
@@ -263,7 +264,6 @@ class GeofenceService with WidgetsBindingObserver {
   Future<void> _loadCached() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      _wasOutside = prefs.getBool(_outsideKey) ?? _wasOutside; // logout wipes saved data; the in-memory note survives
       final s = prefs.getString(_prefsKey);
       if (s == null || s.isEmpty) return;
       final j = jsonDecode(s);
@@ -342,19 +342,7 @@ class GeofenceService with WidgetsBindingObserver {
   String _zoneState = 'unknown'; // 'unknown' | 'inside' | 'outside'
   String? _modeReported;
   int _lastReportMs = 0;
-  bool _wasOutside = false; // remembered on the phone, so "came back inside" is still sent after logout / app closed
-  static const String _outsideKey = 'geofence_was_outside_v1';
-
-  void _markOutside(bool v) {
-    if (_wasOutside == v) return;
-    _wasOutside = v;
-    unawaited(() async {
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool(_outsideKey, v);
-      } catch (_) {}
-    }());
-  }
+  int _lastHelloMs = 0;
 
   /// Tells the server what CHANGED, so the admin can see when a guard left, what mode applied, and when they came back:
   /// EXIT (left the zone), OPEN (app opened while outside), MODE (Trial <-> Block changed while outside),
@@ -394,12 +382,17 @@ class GeofenceService with WidgetsBindingObserver {
       if (first || modeChanged || keepAlive) {
         _modeReported = p.mode;
         _lastReportMs = t;
-        _markOutside(true);
         unawaited(_sendReport(fix, modeChanged ? 'MODE' : (first ? (prev == 'inside' ? 'EXIT' : 'OPEN') : 'STILL')));
       }
     } else {
-      if (prev == 'outside' || (prev == 'unknown' && _wasOutside)) unawaited(_sendReport(fix, 'ENTER'));
-      _markOutside(false);
+      // Live return: say so at once. First look after opening / resuming / logging in: say "hello, I am inside" - the SERVER
+      // closes any open incident itself, so this also works after logout or a closed app.
+      if (prev == 'outside') {
+        unawaited(_sendReport(fix, 'ENTER'));
+      } else if (prev == 'unknown' && t - _lastHelloMs > 60000) {
+        _lastHelloMs = t;
+        unawaited(_sendReport(fix, 'HELLO'));
+      }
       _modeReported = null;
     }
   }

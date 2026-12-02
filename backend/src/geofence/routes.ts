@@ -20,6 +20,24 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MAX_FENCES_PER_TENANT = 50
 // what the app says happened -> how it is stored (the server decides Blocked / Trial / allowed itself)
 const REPORT_OPS: Record<string, string> = { EXIT: 'app/zone-exit', OPEN: 'app/zone-open', MODE: 'app/zone-mode', STILL: 'app/zone-still', ENTER: 'app/zone-enter' }
+// The SERVER decides when an incident ends: when a guard is verified INSIDE the zone and their latest zone event is an
+// "outside" one (last 24 h), store ONE "came back inside". Nothing depends on what the phone remembers (logout, app closed,
+// phone data cleared) and a duplicate can never be stored.
+async function closeOpenIncident(sb: any, a: any, fix: any, build: string | undefined) {
+  const since = new Date(Date.now() - 24 * 3600_000).toISOString()
+  const q = await sb.from('geofence_events').select('id, op').eq('tenant_id', a.tenant_id).eq('guard_id', a.guard_id)
+    .gte('created_at', since).or('decision.in.(BLOCK,AUDIT_BLOCK),op.eq.app/zone-enter').order('created_at', { ascending: false }).limit(1)
+  const last = q?.data?.[0]
+  if (q?.error || !last || last.op === 'app/zone-enter') return
+  const row: any = {
+    tenant_id: a.tenant_id, guard_id: a.guard_id, op: 'app/zone-enter', decision: 'ALLOW', code: null, fence_id: null,
+    distance_m: null, accuracy_m: fix?.accuracy_m ?? null, is_mocked: false, app_build: String(build || '').slice(0, 40) || null,
+    lat: fix?.lat ?? null, lng: fix?.lng ?? null,
+  }
+  let r: any = await sb.from('geofence_events').insert([row])
+  if (r?.error && /\b(lat|lng)\b/.test(String(r.error.message || ''))) { delete row.lat; delete row.lng; r = await sb.from('geofence_events').insert([row]) }
+  if (r?.error) console.error('geofence close incident:', r.error.message)
+}
 const FENCE_COLS = 'id, tenant_id, plant_id, name, site_name, address, center_lat, center_lng, radius_m, is_active, shape, boundary, created_by, updated_by, created_at, updated_at'
 
 // numbers may arrive as "22.3" from a form; empty string / null must NOT silently become 0
@@ -108,9 +126,16 @@ export function registerGeofenceRoutes(app: any, { getSupabase, adminOnly }: Dep
       const a = c.get('auth')
       const body = await c.req.json().catch(() => null)
       const fix = fixFromBody(body) // null = the app had no GPS: recorded as "No GPS signal"
-      const op = REPORT_OPS[String(body?.kind || '').toUpperCase()] || 'app/zone-still'
-      const r = await geofenceDecide(c, getSupabase(c.env), a, fix, op)
-      return c.json({ success: true, inside: r.decision.allowed === true })
+      const kind = String(body?.kind || '').toUpperCase()
+      // ENTER / HELLO only say "I am inside": the server verifies it itself and records the return (below), nothing else.
+      const op = kind === 'ENTER' || kind === 'HELLO' ? 'app/zone-still' : (REPORT_OPS[kind] || 'app/zone-still')
+      const sb = getSupabase(c.env)
+      const r = await geofenceDecide(c, sb, a, fix, op)
+      const inside = r.decision.allowed === true
+      if (inside && r.mode && fix && a.guard_id && (kind === 'ENTER' || kind === 'HELLO' || kind === 'STILL' || kind === '')) {
+        await closeOpenIncident(sb, a, fix, c.req?.header?.('X-App-Build'))
+      }
+      return c.json({ success: true, inside })
     } catch (e: any) {
       if (!(e instanceof GeofenceUnavailable)) console.error('geofence report:', e?.message || e)
       return c.json({ success: true, recorded: false })
