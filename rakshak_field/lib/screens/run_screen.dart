@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
@@ -8,6 +9,7 @@ import '../geofence/geofence_core.dart';
 import 'package:uuid/uuid.dart';
 
 import '../api.dart';
+import '../media/photo_stamp.dart';
 import '../session.dart';
 import '../util.dart';
 import 'camera_capture_screen.dart';
@@ -240,6 +242,23 @@ class _RunScreenState extends State<RunScreen> {
     }
   }
 
+  /// Prints who / where / when on the photo and shrinks it before upload. Never blocks a scan.
+  Future<Uint8List> _stampShot(Uint8List raw, String label, String checkpoint) async {
+    Position? p;
+    try {
+      p = await _position();
+    } catch (_) {}
+    return stampPhoto(raw, [
+      'RAKSHAK  |  $label',
+      '${Session.name}  |  ${Session.industry}',
+      'Checkpoint: $checkpoint',
+      p != null
+          ? 'GPS ${p.latitude.toStringAsFixed(6)}, ${p.longitude.toStringAsFixed(6)}  (accuracy ${p.accuracy.round()} m)'
+          : 'GPS unavailable',
+      stampTime(DateTime.now()),
+    ]);
+  }
+
   Future<Position> _position() async {
     try {
       if (!await Geolocator.isLocationServiceEnabled()) {
@@ -314,6 +333,7 @@ class _RunScreenState extends State<RunScreen> {
       _snack('Selfie is required to verify "$cpName".');
       return;
     }
+    final selfieStamped = await _stampShot(selfieBytes, 'Guard selfie', cpName);
 
     // Step 2: Capture Field / Site Photo (rear camera)
     final siteBytes = await captureImage(
@@ -325,6 +345,7 @@ class _RunScreenState extends State<RunScreen> {
       _snack('Site photo is required to verify "$cpName".');
       return;
     }
+    final siteStamped = await _stampShot(siteBytes, 'Site photo', cpName);
 
     // Step 3: Complete QR verification only after both photos are captured
     setState(() => _busy = true);
@@ -338,8 +359,8 @@ class _RunScreenState extends State<RunScreen> {
         guardLat: pos.latitude,
         guardLng: pos.longitude,
         clientScanId: const Uuid().v4(),
-        selfieBase64: base64Encode(selfieBytes),
-        locationPhotoBase64: base64Encode(siteBytes),
+        selfieBase64: base64Encode(selfieStamped),
+        locationPhotoBase64: base64Encode(siteStamped),
       );
       if (!mounted) return;
       setState(() {

@@ -402,9 +402,7 @@ class GeofenceService with WidgetsBindingObserver {
         if (pos == null || now - atMs > 90000) return null; // better no fix than a stale one
       }
     }
-    final fix = pos;
-    if (fix == null) return null;
-    return '${fix.latitude},${fix.longitude},${fix.accuracy.round()},${atMs + _skewMs},${fix.isMocked ? 1 : 0}';
+    return '${pos.latitude},${pos.longitude},${pos.accuracy.round()},${atMs + _skewMs},${pos.isMocked ? 1 : 0}';
   }
 
   /// Checkpoint range check done at QR-scan time, BEFORE any selfie or photo.
