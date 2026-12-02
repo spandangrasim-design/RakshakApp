@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, ArrowRight, Loader2, MapPin, RefreshCw, X } from 'lucide-react';
 import { API_V1 } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
@@ -251,14 +252,14 @@ const MapModal: React.FC<{ title: string; incidents: Incident[]; fences: FenceSh
     if (mk && map.current) { map.current.flyTo(mk.getLatLng(), Math.max(map.current.getZoom(), 17)); }
   };
 
-  return (
-    <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-slate-900/60 p-3" onClick={onClose}>
-      <div className="flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl" onClick={(e) => e.stopPropagation()}>
+  return createPortal(
+    <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/60 p-3" onClick={onClose}>
+      <div className="flex h-[92vh] w-full max-w-[1600px] flex-col overflow-hidden rounded-2xl bg-white shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3">
           <h2 className="flex items-center gap-2 text-base font-extrabold text-slate-900"><MapPin className="h-4 w-4 text-brand-600" /> {title}</h2>
           <button type="button" className="btn-ghost" onClick={onClose} aria-label="Close"><X className="h-4 w-4" /></button>
         </div>
-        <div className={`grid min-h-0 flex-1 gap-0 ${single ? 'md:grid-cols-[1fr_340px]' : ''}`}>
+        <div className={`grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-0 ${single ? 'md:grid-cols-[1fr_340px]' : ''}`}>
           <div className="relative isolate min-h-[360px]">
             <div ref={el} className="h-full min-h-[360px] w-full" />
             <div className="absolute right-3 top-3 z-[500] flex overflow-hidden rounded-lg border border-slate-300 bg-white text-xs font-bold shadow">
@@ -282,7 +283,8 @@ const MapModal: React.FC<{ title: string; incidents: Incident[]; fences: FenceSh
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };
 

@@ -263,7 +263,7 @@ class GeofenceService with WidgetsBindingObserver {
   Future<void> _loadCached() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      _wasOutside = prefs.getBool(_outsideKey) ?? false;
+      _wasOutside = prefs.getBool(_outsideKey) ?? _wasOutside; // logout wipes saved data; the in-memory note survives
       final s = prefs.getString(_prefsKey);
       if (s == null || s.isEmpty) return;
       final j = jsonDecode(s);
