@@ -225,6 +225,7 @@ if (res.statusCode >= 400) {
     required String clientScanId,
     required String selfieBase64,
     required String locationPhotoBase64,
+    int queuedForSeconds = 0,
   }) async {
     await _request(
       'POST',
@@ -241,6 +242,7 @@ if (res.statusCode >= 400) {
         'uptime_seconds': 0,
         'selfie_url': selfieBase64,
         'location_photo_url': locationPhotoBase64,
+        if (queuedForSeconds > 30) 'queued_for_seconds': queuedForSeconds,
       },
     );
   }

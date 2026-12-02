@@ -129,7 +129,8 @@ const scanSchema = z.object({
   uptime_seconds: z.number().optional(), 
   selfie_url: z.string().optional(),
   location_photo_url: z.string().optional(),
-  photo_url: z.string().optional()
+  photo_url: z.string().optional(),
+  queued_for_seconds: z.number().min(0).max(172800).optional() // offline scans: how long the phone held it (the phone's own measurement, so its clock cannot fake the time)
 })
 
 const roundSaveSchema = z.object({
@@ -1094,7 +1095,7 @@ app.post('/api/v1/scans', async (c) => {
     const body = await c.req.json();
     const {
       client_scan_id, checkpoint_id, qr_lat, qr_lng, signature,
-      guard_lat, guard_lng, uptime_seconds, selfie_url, location_photo_url, photo_url
+      guard_lat, guard_lng, uptime_seconds, selfie_url, location_photo_url, photo_url, queued_for_seconds
     } = scanSchema.parse(body);
 
     const supabase = getSupabase(c.env);
@@ -1144,7 +1145,8 @@ app.post('/api/v1/scans', async (c) => {
         location_photo_url: finalLocationUrl,
         guard_lat: guard_lat,
         guard_lng: guard_lng,
-        tenant_id: cp.tenant_id
+        tenant_id: cp.tenant_id,
+        ...(queued_for_seconds && queued_for_seconds > 30 ? { scan_time: new Date(Date.now() - queued_for_seconds * 1000).toISOString() } : {})
       })
       .eq('client_scan_id', client_scan_id)
       .eq('guard_id', guard_id); // can only touch your own scan

@@ -9,6 +9,8 @@ import '../theme/app_theme.dart';
 import '../widgets/responsive.dart';
 import '../widgets/ui_kit.dart';
 import '../widgets/zone_chip.dart';
+import '../offline/scan_queue.dart';
+import '../widgets/queue_banner.dart';
 import 'incident_screen.dart';
 import 'onboarding_screen.dart';
 import 'run_screen.dart';
@@ -30,6 +32,7 @@ class _RoutesScreenState extends State<RoutesScreen> {
   @override
   void initState() {
     super.initState();
+    ScanQueue.instance.ensureStarted();
     _load();
     // Keep the board fresh so a route finished by another guard shows as DONE here.
     _timer = Timer.periodic(const Duration(seconds: 30), (_) => _load(silent: true));
@@ -84,7 +87,9 @@ class _RoutesScreenState extends State<RoutesScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Leave this device?'),
-        content: const Text('You will need the site code and a new selfie to join again.'),
+        content: Text(ScanQueue.instance.pendingCount > 0
+            ? '${ScanQueue.instance.pendingCount} scan(s) are still waiting to upload and will be LOST. Connect to the internet first if you can. You will need the site code and a new selfie to join again.'
+            : 'You will need the site code and a new selfie to join again.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Leave')),
@@ -92,6 +97,7 @@ class _RoutesScreenState extends State<RoutesScreen> {
       ),
     );
     if (ok != true) return;
+    await ScanQueue.instance.clearAll();
     await Session.clear();
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
@@ -146,6 +152,7 @@ class _RoutesScreenState extends State<RoutesScreen> {
               child: CustomScrollView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: [
+                  const SliverToBoxAdapter(child: QueueBanner()),
                   SliverToBoxAdapter(child: Padding(padding: EdgeInsets.fromLTRB(pad.left, 0, pad.right, 0), child: const ZoneChip())),
                   if (_routes.isNotEmpty)
                     SliverToBoxAdapter(

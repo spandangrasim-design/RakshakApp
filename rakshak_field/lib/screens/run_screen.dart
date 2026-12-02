@@ -10,6 +10,8 @@ import 'package:uuid/uuid.dart';
 
 import '../api.dart';
 import '../media/photo_stamp.dart';
+import '../offline/scan_queue.dart';
+import '../widgets/queue_banner.dart';
 import '../widgets/scan_success.dart';
 import '../session.dart';
 import '../util.dart';
@@ -77,6 +79,7 @@ class _RunScreenState extends State<RunScreen> {
     for (final c in _cps) {
       if (c['scanned'] == true) _scanned.add(c['id'].toString());
     }
+    _scanned.addAll(ScanQueue.instance.pendingCheckpointIds()); // saved on this phone, not uploaded yet
     // Re-check the shift banner once a minute.
     _clock = Timer.periodic(const Duration(seconds: 60), (_) {
       if (mounted) setState(() {});
@@ -349,10 +352,11 @@ class _RunScreenState extends State<RunScreen> {
     final siteStamped = await _stampShot(siteBytes, 'Site photo', cpName);
 
     // Step 3: Complete QR verification only after both photos are captured
+    var savedOffline = false;
     setState(() => _busy = true);
     try {
       final pos = await _position();
-      await Api.submitScan(
+      savedOffline = await ScanQueue.instance.submitOrQueue(
         checkpointId: cpId,
         qrLat: qr['lat']!,
         qrLng: qr['lng']!,
@@ -362,6 +366,7 @@ class _RunScreenState extends State<RunScreen> {
         clientScanId: const Uuid().v4(),
         selfieBase64: base64Encode(selfieStamped),
         locationPhotoBase64: base64Encode(siteStamped),
+        checkpointName: cpName,
       );
       if (!mounted) return;
       setState(() {
@@ -381,13 +386,25 @@ class _RunScreenState extends State<RunScreen> {
       return;
     }
 
-    await showScanSuccess(context, name: cpName, photo: siteStamped);
+    await showScanSuccess(context, name: cpName, photo: siteStamped, savedOffline: savedOffline);
 
     if (!mounted) return;
-    if (_scanned.length >= _cps.length) await _finish();
+    if (_scanned.length >= _cps.length) {
+      if (savedOffline) {
+        _snack('All checkpoints are saved on this phone. Tap Finish when you are online to complete the route.');
+      } else {
+        await _finish();
+      }
+    }
   }
 
   Future<void> _finish() async {
+    // Scans saved offline must reach the server first, or the route cannot be completed.
+    await ScanQueue.instance.flush();
+    if (ScanQueue.instance.pendingCount > 0) {
+      _snack('${ScanQueue.instance.pendingCount} scan(s) still waiting to upload. Connect to the internet and tap Finish again.');
+      return;
+    }
     setState(() => _busy = true);
     try {
       try {
@@ -597,6 +614,7 @@ class _RunScreenState extends State<RunScreen> {
                 )
               : Column(
                   children: [
+                    const QueueBanner(),
                     if (notice != null)
                       Container(
                         width: double.infinity,
