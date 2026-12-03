@@ -6,7 +6,7 @@ import {
   Search, Layers, ShieldCheck, X
 } from 'lucide-react';
 
-const API = `${(import.meta as any).env?.VITE_API_URL || 'https://rakshak-api.spandangrasim.workers.dev'}/api/v1`;
+import { API_V1 as API } from '../lib/api';
 const MAX_LOGO_BYTES = 5 * 1024 * 1024; // 5MB
 const VALID_LOGO_TYPES = ['image/png', 'image/jpeg', 'image/jpg', 'image/svg+xml'];
 
@@ -19,9 +19,10 @@ const CATALOG: ModuleDef[] = [
     children: [
       { path: 'module_patrol.allow_route_assignment', label: 'Route assignment to guards' },
       { path: 'module_patrol.allow_live_gps_trail', label: 'Live GPS trail' },
-      { path: 'module_patrol.allow_geofence_audit', label: 'Geofence audit' },
       { path: 'module_patrol.allow_guest_enrollment', label: 'Field app: no-login guest enrolment' },
       { path: 'module_patrol.allow_daily_reports', label: 'Daily shift reports by email' },
+      { path: 'module_patrol.allow_plant_management', label: 'Manage plants & sites' },
+      { path: 'module_patrol.allow_shift_timing', label: 'Shift for each person (Morning / Evening / Night)' },
     ],
   },
   {
@@ -29,6 +30,8 @@ const CATALOG: ModuleDef[] = [
     children: [
       { path: 'module_incidents.allow_web_ticket_queue', label: 'Web ticket queue' },
       { path: 'module_incidents.allow_mobile_incident_creation', label: 'Mobile incident creation' },
+      { path: 'module_incidents.allow_assignment_groups', label: 'Alerts & assignment by Assignment Group' },
+      { path: 'module_incidents.allow_plant_routing', label: 'Alerts & assignment by Plant (location)' },
       { path: 'module_incidents.allowed_creation_options.option_1_severity', label: 'Form field: Severity' },
       { path: 'module_incidents.allowed_creation_options.option_2_category', label: 'Form field: Category' },
       { path: 'module_incidents.allowed_creation_options.option_4_title', label: 'Form field: Title' },
@@ -40,6 +43,7 @@ const CATALOG: ModuleDef[] = [
     path: 'module_integrations', label: 'Integrations',
     children: [
       { path: 'module_integrations.channels.gmail_oauth', label: 'Gmail alerts' },
+      { path: 'module_integrations.channels.smtp_email', label: 'Office 365 / SMTP email' },
       { path: 'module_integrations.channels.whatsapp_api', label: 'WhatsApp alerts' },
       { path: 'module_integrations.channels.telegram_bot', label: 'Telegram bot' },
     ],
@@ -47,6 +51,7 @@ const CATALOG: ModuleDef[] = [
   { path: 'module_qr_generator', label: 'QR Generator', children: [{ path: 'module_qr_generator.allow_pdf_export', label: 'PDF export' }] },
   { path: 'module_activity_logs', label: 'Activity Log', children: [] },
   { path: 'module_sync_queue', label: 'Sync Queue', children: [] },
+  { path: 'module_geofencing', label: 'Geofencing (work-zone lock for guards)', children: [] },
 ];
 
 const getPath = (obj: any, path: string): boolean => {
@@ -255,6 +260,9 @@ const TenantsPage: React.FC = () => {
 
   const toggle = (path: string, isModule: boolean) => {
     let next = setPath(draft, path, !getPath(draft, path));
+    if (isModule && path === 'module_incidents.enabled' && getPath(next, path) && !getPath(draft, 'module_incidents.allow_assignment_groups')) {
+      next = setPath(next, 'module_incidents.allow_assignment_groups', true);   // PHASE12_INCIDENT_GROUPS: new incident modules start with groups ON
+    }
     if (isModule && !getPath(next, path)) {
       const mod = CATALOG.find((m) => `${m.path}.enabled` === path);
       mod?.children.forEach((c) => (next = setPath(next, c.path, false)));

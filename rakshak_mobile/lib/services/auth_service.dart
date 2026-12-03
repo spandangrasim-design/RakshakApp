@@ -8,7 +8,7 @@ import '../config/api_config.dart';
 class AuthService {
   static const String apiUrl = ApiConfig.loginUrl;
 
-  Future> login(String employeeCode, String password) async {
+  Future<Map<String, dynamic>> login(String employeeCode, String password) async {
     try {
       final response = await http.post(
         Uri.parse(apiUrl),

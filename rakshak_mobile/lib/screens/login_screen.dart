@@ -90,7 +90,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       controller: _code,
                       textInputAction: TextInputAction.next,
                       autocorrect: false,
-                      textCapitalization: TextCapitalization.characters,
+                      textCapitalization: TextCapitalization.none,
                       autofillHints: const [AutofillHints.username],
                       decoration: const InputDecoration(labelText: 'Employee code', hintText: 'e.g. G-101', prefixIcon: Icon(Icons.badge_outlined)),
                     ),

@@ -15,7 +15,7 @@ import {
 import { getSecureMediaUrl } from '../utils/secureMedia';
 import { PlantRecord } from '../components/PlantManagementPanel';
 
-const API_BASE_URL = 'https://rakshak-api.spandangrasim.workers.dev/api/v1';
+import { API_V1 as API_BASE_URL } from '../lib/api';
 
 interface GuardUser {
   guard_id: string;
@@ -41,6 +41,8 @@ interface Incident {
   reported_at: string;
   category?: string;
   assigned_to?: string | null;
+  assignment_group_id?: string | null; // PHASE12_INCIDENT_GROUPS_WEB
+  assignment_group?: string | null;
   resolution_code?: string;
   resolution_notes?: string;
   resolved_by?: string;
@@ -74,7 +76,11 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
   const [shortDescription, setShortDescription] = useState('');
   const [category, setCategory] = useState('Security / Patrol');
   const [categories, setCategories] = useState<{ id: string; name: string }[]>([]);
-  const [plantName, setPlantName] = useState('Test Plant');
+  const [plantName, setPlantName] = useState('');
+  const [routing, setRouting] = useState<{ groups: boolean; plants: boolean }>({ groups: false, plants: true });
+  const [showCategory, setShowCategory] = useState(true);
+  const [groups, setGroups] = useState<{ id: string; name: string; member_ids?: string[]; is_active?: boolean }[]>([]);
+  const [groupId, setGroupId] = useState('');
   const [state, setState] = useState('Active');
   const [assignedTo, setAssignedTo] = useState('');
 
@@ -108,20 +114,25 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
   );
 
   const plantDisplayLabel = useMemo(() => {
+    if (!plantName) return '';
     const code = selectedPlantObj?.plant_code || incident?.plant_code || '';
     return code ? `${plantName} (${code})` : plantName;
   }, [plantName, selectedPlantObj, incident]);
+  const selectedGroup = useMemo(() => groups.find((g) => g.id === groupId) || null, [groups, groupId]);
+  const routeLabel = [plantDisplayLabel, selectedGroup ? `group ${selectedGroup.name}` : ''].filter(Boolean).join(' + ') || 'the queue';
 
+  // responders = members of the chosen group and / or people assigned to the chosen plant
   const eligibleGuardsForPlant = useMemo(() => {
-    if (!selectedPlantObj) return [];
+    if (!routing.plants && !routing.groups) return guards.filter((g) => g.is_active !== false);
     return guards.filter((g) => {
       if (g.is_active === false) return false;
+      if (routing.groups && selectedGroup && (selectedGroup.member_ids || []).includes(g.guard_id)) return true;
       // Personnel assignments are authoritative; ignore stale plant-side IDs.
-      return Array.isArray(g.assigned_plants) && g.assigned_plants.some(
+      return routing.plants && !!selectedPlantObj && Array.isArray(g.assigned_plants) && g.assigned_plants.some(
         (p) => p.trim().toLowerCase() === selectedPlantObj.name.trim().toLowerCase()
       );
     });
-  }, [guards, selectedPlantObj]);
+  }, [guards, selectedPlantObj, selectedGroup, routing]);
 
   const fetchAllDetails = async () => {
     if (!id) return;
@@ -134,6 +145,28 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
         fetch(`${API_BASE_URL}/plants`, { headers: authHeaders }),
         fetch(`${API_BASE_URL}/incident-categories`, { headers: authHeaders }),
       ]);
+
+      // which switches the Super Admin gave this industry
+      let rt = { groups: false, plants: true };
+      let showCat = true;
+      try {
+        const pr = await (await fetch(`${API_BASE_URL}/guards/my-permissions`, { headers: authHeaders })).json();
+        if (pr?.success) {
+          const vm = pr.visible_modules || {};
+          rt = { groups: vm.incident_groups === true, plants: vm.incident_plant_routing === true };
+          if (Array.isArray(pr.incident_form_fields)) showCat = pr.incident_form_fields.includes('category');
+        }
+      } catch (_) {}
+      setRouting(rt);
+      setShowCategory(showCat);
+      if (rt.groups) {
+        try {
+          const gr = await (await fetch(`${API_BASE_URL}/assignment-groups`, { headers: authHeaders })).json();
+          setGroups(Array.isArray(gr.groups) ? gr.groups : []);
+        } catch (_) { setGroups([]); }
+      } else {
+        setGroups([]);
+      }
 
       const data = await incRes.json();
       const guardsData = await guardsRes.json();
@@ -153,11 +186,8 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
         setShortDescription(currentInc.description || currentInc.title || 'Security Patrol Incident');
         setCategory(currentInc.category || 'Security / Patrol');
 
-        const resolvedPlant =
-          (currentInc.plant_name || '').trim() ||
-          loadedPlants.find((p) => p.is_active !== false)?.name ||
-          'Test Plant';
-        setPlantName(resolvedPlant);
+        setPlantName((currentInc.plant_name || '').trim());
+        setGroupId(currentInc.assignment_group_id || '');
 
         setState(
           currentInc.status === 'RESOLVED'
@@ -199,10 +229,9 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
     try {
       const payload = {
         description: shortDescription,
-        category,
-        plant_id: selectedPlantObj?.id || null,
-        plant_name: plantName,
-        plant_code: selectedPlantObj?.plant_code || '',
+        ...(showCategory ? { category } : {}),
+        ...(routing.plants ? { plant_id: selectedPlantObj?.id || null, plant_name: plantName, plant_code: selectedPlantObj?.plant_code || '' } : {}),
+        ...(routing.groups ? { assignment_group_id: groupId || null } : {}),
         status: state === 'Resolved' ? 'RESOLVED' : state === 'Closed' ? 'CLOSED' : 'OPEN',
         assigned_to: assignedTo.trim() || null,
         guard_id: callerGuardId,
@@ -226,7 +255,7 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
           if (data.email_dispatched) {
             setStatusBanner({
               type: 'ok',
-              text: `Case updated. Dispatch email sent for ${plantDisplayLabel} (${(
+              text: `Case updated. Dispatch email sent for ${routeLabel} (${(
                 data.email_recipients || []
               ).join(', ')}).`,
             });
@@ -402,10 +431,18 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
                 <span className="px-2.5 py-0.5 rounded-md bg-blue-600 font-mono font-black text-xs">
                   {caseDisplayCode}
                 </span>
+                {routing.plants && plantDisplayLabel && (
                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 font-bold text-[11px]">
                   <Building2 className="w-3 h-3" />
                   {plantDisplayLabel}
                 </span>
+                )}
+                {routing.groups && selectedGroup && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-sky-500/20 border border-sky-400/40 text-sky-200 font-bold text-[11px]">
+                  <Users className="w-3 h-3" />
+                  {selectedGroup.name}
+                </span>
+                )}
                 <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold text-[11px]">
                   {state}
                 </span>
@@ -519,6 +556,7 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
               </select>
             </div>
 
+            {showCategory && (
             <div>
               <div className="mb-1 flex items-center justify-between gap-2">
                 <label className="block text-[11px] font-bold uppercase text-slate-500">Category</label>
@@ -535,6 +573,7 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
                 {!categories.some(item => item.name === category) && <option value={category}>{category}</option>}
               </select>
             </div>
+            )}
           </div>
 
           {/* Card 2: Plant Routing & Bound Responder */}
@@ -543,11 +582,11 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
               <div className="flex items-center gap-2">
                 <Users className="w-4 h-4 text-emerald-600" />
                 <h2 className="text-sm font-black uppercase tracking-wider text-slate-800">
-                  2. Plant Routing &amp; Assigned User
+                  2. {routing.groups && routing.plants ? 'Group, Plant' : routing.groups ? 'Group' : 'Plant'} Routing &amp; Assigned User
                 </h2>
               </div>
               <span className="text-[11px] font-bold text-slate-500">
-                {eligibleGuardsForPlant.length} staff assigned
+                {eligibleGuardsForPlant.length} eligible responder(s)
               </span>
             </div>
 
@@ -567,6 +606,7 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
               </select>
             </div>
 
+            {routing.plants && (
             <div>
               <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
                 Plant
@@ -579,27 +619,50 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
                 }}
                 className="w-full border border-indigo-300 bg-indigo-50/50 rounded-xl px-3 py-2 font-bold text-indigo-950 outline-none"
               >
+                {(routing.groups || !plantName) && <option value="">No plant</option>}
                 {plants.map((p) => (
                   <option key={p.id} value={p.name}>
                     {p.name}{p.plant_code ? ` (${p.plant_code})` : ''}{p.is_active === false ? ' · Inactive' : ''}
                   </option>
                 ))}
-                {!plants.some((p) => p.name === plantName) && (
+                {plantName && !plants.some((p) => p.name === plantName) && (
                   <option value={plantName}>{plantDisplayLabel}</option>
                 )}
               </select>
             </div>
+            )}
+
+            {routing.groups && (
+            <div>
+              <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                Assignment Group
+              </label>
+              <select
+                value={groupId}
+                onChange={(e) => {
+                  setGroupId(e.target.value);
+                  setAssignedTo('');
+                }}
+                className="w-full border border-sky-300 bg-sky-50/50 rounded-xl px-3 py-2 font-bold text-sky-950 outline-none"
+              >
+                <option value="">No group (waiting for assignment)</option>
+                {groups.filter((g) => g.is_active !== false || g.id === groupId).map((g) => (
+                  <option key={g.id} value={g.id}>{g.name}{g.is_active === false ? ' · Off' : ''}</option>
+                ))}
+              </select>
+            </div>
+            )}
 
             <div>
               <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
-                Assigned Responder ({plantDisplayLabel})
+                Assigned Responder{routeLabel !== 'the queue' ? ` (${routeLabel})` : ''}
               </label>
               <select
                 value={assignedTo}
                 onChange={(e) => setAssignedTo(e.target.value)}
                 className="w-full border border-emerald-300 bg-emerald-50/40 rounded-xl px-3 py-2 font-bold text-emerald-950 outline-none"
               >
-                <option value="">-- All Assigned Plant Users --</option>
+                <option value="">-- Unassigned (waiting for assignment) --</option>
                 {eligibleGuardsForPlant.map((g) => (
                   <option key={g.guard_id} value={g.full_name}>
                     {g.full_name} ({g.employee_code}) — {g.role || 'Guard'}

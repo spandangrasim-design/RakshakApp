@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import '../services/incident_service.dart';
+import '../theme/app_theme.dart';
 
 class IncidentThreadScreen extends StatefulWidget {
   final String incidentId;
@@ -180,7 +181,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
       child: const Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.lock_outline, color: Colors.red),
+          Icon(Icons.lock_outline, color: AppColors.danger),
           SizedBox(width: 8),
           Text(
             "Unable to load full-size protected photo.",
@@ -222,7 +223,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
                     if (progress == null) return child;
                     return Container(
                       height: 160,
-                      color: Colors.grey.shade100,
+                      color: AppColors.surfaceAlt,
                       child: const Center(
                         child: CircularProgressIndicator(strokeWidth: 2),
                       ),
@@ -232,19 +233,19 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
                     return Container(
                       height: 80,
                       decoration: BoxDecoration(
-                        color: Colors.grey.shade100,
+                        color: AppColors.surfaceAlt,
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.grey.shade300),
+                        border: Border.all(color: AppColors.lineStrong),
                       ),
                       alignment: Alignment.center,
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          Icon(Icons.lock_outline, color: Colors.grey.shade400, size: 18),
+                          Icon(Icons.lock_outline, color: AppColors.inkMute, size: 18),
                           const SizedBox(width: 8),
                           Text(
                             "Protected photo evidence unavailable",
-                            style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+                            style: TextStyle(color: AppColors.inkSoft, fontSize: 12),
                           ),
                         ],
                       ),
@@ -271,13 +272,13 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
     final isResolved = (incident!['status'] ?? '').toString().toUpperCase() == 'RESOLVED';
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF1F5F9),
+      backgroundColor: AppColors.surfaceAlt,
       appBar: AppBar(
         title: Text(
           incident!['title'] ?? 'Incident Thread',
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
         ),
-        backgroundColor: const Color(0xFF1E3A8A),
+        backgroundColor: AppColors.brandDark,
         foregroundColor: Colors.white,
       ),
       body: Column(
@@ -310,16 +311,16 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
           if (isResolved)
             Container(
               padding: const EdgeInsets.all(16),
-              color: Colors.green.shade50,
+              color: AppColors.okSoft,
               width: double.infinity,
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(Icons.check_circle, color: Colors.green.shade700, size: 20),
+                  Icon(Icons.check_circle, color: AppColors.ok, size: 20),
                   const SizedBox(width: 8),
                   Text(
                     "This ticket has been marked as RESOLVED by an Admin.",
-                    style: TextStyle(color: Colors.green.shade800, fontWeight: FontWeight.bold),
+                    style: TextStyle(color: AppColors.okDark, fontWeight: FontWeight.bold),
                   ),
                 ],
               ),
@@ -342,10 +343,10 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
         margin: EdgeInsets.only(bottom: 14, left: isMe ? 48 : 0, right: isMe ? 0 : 48),
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: isMe ? const Color(0xFFDBEAFE) : Colors.white,
+          color: isMe ? AppColors.brandSoft : Colors.white,
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: isMe ? const Color(0xFFBFDBFE) : const Color(0xFFE2E8F0),
+            color: isMe ? AppColors.brandSoft : AppColors.line,
           ),
         ),
         child: Column(
@@ -357,21 +358,21 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
                 Text(
                   sender,
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: 12,
                     fontWeight: FontWeight.bold,
-                    color: isMe ? const Color(0xFF1E40AF) : Colors.grey.shade700,
+                    color: isMe ? AppColors.brandDark : AppColors.inkSoft,
                   ),
                 ),
                 Text(
                   timestamp.length >= 16 ? timestamp.substring(11, 16) : '',
-                  style: TextStyle(fontSize: 10, color: Colors.grey.shade400),
+                  style: TextStyle(fontSize: 12, color: AppColors.inkMute),
                 ),
               ],
             ),
             const SizedBox(height: 6),
             Text(
               message,
-              style: const TextStyle(fontSize: 14, color: Color(0xFF0F172A)),
+              style: const TextStyle(fontSize: 14, color: AppColors.ink),
             ),
             _buildNetworkImage(photoUrl),
           ],
@@ -385,7 +386,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         color: Colors.white,
-        border: Border(top: BorderSide(color: Colors.grey.shade200)),
+        border: Border(top: BorderSide(color: AppColors.line)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -406,7 +407,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
                   right: -8,
                   top: -8,
                   child: IconButton(
-                    icon: const Icon(Icons.cancel, color: Colors.red),
+                    icon: const Icon(Icons.cancel, color: AppColors.danger),
                     onPressed: () => setState(() => _selectedImage = null),
                   ),
                 )
@@ -415,7 +416,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
           Row(
             children: [
               IconButton(
-                icon: const Icon(Icons.camera_alt, color: Color(0xFF1E3A8A)),
+                icon: const Icon(Icons.camera_alt, color: AppColors.brandDark),
                 onPressed: _pickImage,
               ),
               Expanded(
@@ -428,7 +429,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
                       borderSide: BorderSide.none,
                     ),
                     filled: true,
-                    fillColor: const Color(0xFFF1F5F9),
+                    fillColor: AppColors.surfaceAlt,
                     contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                   ),
                   maxLines: null,
@@ -442,7 +443,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : CircleAvatar(
-                      backgroundColor: const Color(0xFF1E3A8A),
+                      backgroundColor: AppColors.brandDark,
                       radius: 20,
                       child: IconButton(
                         icon: const Icon(Icons.send, color: Colors.white, size: 18),

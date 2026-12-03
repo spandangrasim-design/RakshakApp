@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../util.dart';
+import '../theme/app_theme.dart';
 
 class CompletedScreen extends StatelessWidget {
   final String routeName;
@@ -19,7 +20,7 @@ class CompletedScreen extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.check_circle, size: 96, color: Colors.green.shade600),
+                Icon(Icons.check_circle, size: 96, color: AppColors.ok),
                 const SizedBox(height: 16),
                 const Text('Route completed',
                     style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),

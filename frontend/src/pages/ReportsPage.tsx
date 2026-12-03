@@ -20,7 +20,7 @@ import {
   Search
 } from 'lucide-react';
 
-const API_BASE_URL = 'https://rakshak-api.spandangrasim.workers.dev/api/v1';
+import { API_V1 as API_BASE_URL } from '../lib/api';
 
 interface Checkpoint {
   id: string;
@@ -41,6 +41,16 @@ interface Round {
   created_at?: string;
   assigned_guards?: AssignedGuard[];
   checkpoints: Checkpoint[];
+  completed_sessions?: {
+    id: string;
+    guard_id: string;
+    guard_name: string;
+    guard_code: string;
+    status: string;
+    start_time: string;
+    end_time: string;
+    completed_route: boolean;
+  }[];
   active_session?: {
     id: string;
     round_id: string;
@@ -93,6 +103,7 @@ interface PatrolRun {
   handoverNote?: string;
   verifiedStopsCount: number;
   scans: ScanRecord[];
+  endReason?: string;
 }
 
 interface LiveTrailData {
@@ -169,6 +180,22 @@ function resolveGuardCaptureCoords(scan: ScanRecord): { lat: number; lng: number
   return { lat: 0, lng: 0, isEstimated: false };
 }
 
+const ENDED_REASON_LABELS: Record<string, string> = {
+  SHIFT_ENDING: 'Shift ending',
+  OTHER_WORK: 'Other work',
+  EMERGENCY: 'Emergency',
+  ROUTE_BLOCKED: 'Route blocked',
+  AUTO_CLOSED: 'Auto-closed after timeout',
+  OTHER: 'Other reason',
+};
+
+function formatEndedReasonText(reason?: string | null, note?: string | null): string {
+  const label = reason ? (ENDED_REASON_LABELS[reason] || reason.replace(/_/g, ' ')) : '';
+  const cleanNote = (note || '').trim();
+  if (label && cleanNote) return `${label}: ${cleanNote}`;
+  return label || cleanNote;
+}
+
 function formatDuration(startIso: string, endIso: string, stopCount: number): string {
   if (!startIso || !endIso) return '—';
   const diffMs = new Date(endIso).getTime() - new Date(startIso).getTime();
@@ -202,28 +229,52 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
   const defaultCode = round.assigned_guards?.[0]?.employee_code || '';
 
   if (!rawScans || rawScans.length === 0) {
+    const fallbackRuns: PatrolRun[] = [];
+    const doneSessions = (round.completed_sessions || []).slice().reverse();
+    doneSessions.forEach((cs, idx) => {
+      const st = new Date(cs.start_time);
+      const isDone = cs.completed_route || cs.status === 'COMPLETED';
+      fallbackRuns.push({
+        runId: cs.id,
+        runNumber: idx + 1,
+        roundId: round.id,
+        roundName: round.name,
+        totalRouteStops: round.checkpoints?.length || 0,
+        dateKey: st.toISOString().split('T')[0],
+        displayDate: st.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }),
+        guardName: cs.guard_name || defaultGuard,
+        guardCode: cs.guard_code || defaultCode,
+        startTime: cs.start_time,
+        endTime: cs.end_time || cs.start_time,
+        durationText: formatDuration(cs.start_time, cs.end_time || cs.start_time, isDone ? totalStops : 0),
+        status: isDone ? 'COMPLETED' : 'PARTIAL',
+        verifiedStopsCount: isDone ? totalStops : 0,
+        scans: [],
+        endReason: isDone ? undefined : (formatEndedReasonText((cs as any).ended_reason, (cs as any).ended_note) || 'Auto-closed after timeout'),
+        handoverNote: isDone ? undefined : `Ended partially (0/${totalStops} stops done)`,
+      });
+    });
     if (round.active_session) {
       const st = new Date(round.active_session.start_time);
-      return [
-        {
-          runId: round.active_session.id,
-          runNumber: 1,
-          roundId: round.id,
-          roundName: round.name,
-          totalRouteStops: round.checkpoints?.length || 0,
-          dateKey: st.toISOString().split('T')[0],
-          displayDate: st.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }),
-          guardName: round.active_session.guard_name || defaultGuard,
-          guardCode: round.active_session.guard_code || defaultCode,
-          startTime: round.active_session.start_time,
-          endTime: '',
-          durationText: 'Live (0 Stops Yet)',
-          status: round.active_session.status === 'PAUSED' ? 'PAUSED' : 'IN_PROGRESS',
-          verifiedStopsCount: 0,
-          scans: [],
-        },
-      ];
+      fallbackRuns.push({
+        runId: round.active_session.id,
+        runNumber: fallbackRuns.length + 1,
+        roundId: round.id,
+        roundName: round.name,
+        totalRouteStops: round.checkpoints?.length || 0,
+        dateKey: st.toISOString().split('T')[0],
+        displayDate: st.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }),
+        guardName: round.active_session.guard_name || defaultGuard,
+        guardCode: round.active_session.guard_code || defaultCode,
+        startTime: round.active_session.start_time,
+        endTime: '',
+        durationText: 'Live (0 Stops Yet)',
+        status: round.active_session.status === 'PAUSED' ? 'PAUSED' : 'IN_PROGRESS',
+        verifiedStopsCount: 0,
+        scans: [],
+      });
     }
+    if (fallbackRuns.length > 0) return fallbackRuns.reverse();
     return [
       {
         runId: `${round.id}-pending`,
@@ -271,18 +322,30 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
     const isHandover = !!nextScan && nextScan.guard_id !== first.guard_id;
 
     let runStatus: 'COMPLETED' | 'IN_PROGRESS' | 'PAUSED' | 'PARTIAL' = 'IN_PROGRESS';
+    let endReason: string | undefined = undefined;
     let handoverNote = '';
 
     if (isCompleted) {
       runStatus = 'COMPLETED';
     } else if (isHandover) {
       runStatus = 'PARTIAL';
+      endReason = 'Handed over to next guard';
       handoverNote = `Handed over (${uniqueCps}/${totalStops} stops completed)`;
     } else {
       const msSinceLast = Date.now() - new Date(last.scan_time).getTime();
-      if (msSinceLast > 30 * 60000) {
+      if (msSinceLast > 60 * 60000) {
         runStatus = 'PARTIAL';
-        handoverNote = `Ended partially (${uniqueCps}/${totalStops} stops done)`;
+        const matchedSession = (round.completed_sessions || []).find((cs: any) => {
+          const csStart = new Date(cs.start_time).getTime();
+          const csEnd = cs.end_time ? new Date(cs.end_time).getTime() : Date.now();
+          const firstMs = new Date(first.scan_time).getTime();
+          return cs.guard_id === first.guard_id && firstMs >= csStart - 300000 && firstMs <= csEnd + 300000;
+        });
+        const sessionReason = matchedSession
+          ? formatEndedReasonText((matchedSession as any).ended_reason, (matchedSession as any).ended_note)
+          : '';
+        endReason = sessionReason || 'Auto-closed after timeout';
+        handoverNote = `No scan activity for 1+ hour (not ended in app) (${uniqueCps}/${totalStops} stops done)`;
       } else {
         runStatus = 'IN_PROGRESS';
       }
@@ -305,6 +368,7 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
       verifiedStopsCount: uniqueCps,
       scans: bucket,
       isHandover,
+      endReason,
       handoverNote,
     });
   };
@@ -318,12 +382,14 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
       : 0;
 
     const isNewGuard = currentBucket.length > 0 && scan.guard_id && prevScan?.guard_id && scan.guard_id !== prevScan.guard_id;
+    // PHASE14_DUP_SCAN: the same checkpoint scanned again within 10 minutes by the same guard is a double scan, not a new run
+    const isQuickRepeat = !!prevScan && prevScan.checkpoint_id === scan.checkpoint_id && prevScan.guard_id === scan.guard_id && gapHours < 10 / 60;
 
     if (
       currentBucket.length > 0 &&
       (scanDate !== currentDateKey ||
         isNewGuard ||
-        seenCheckpoints.has(scan.checkpoint_id) ||
+        (seenCheckpoints.has(scan.checkpoint_id) && !isQuickRepeat) ||
         seenCheckpoints.size >= totalStops ||
         gapHours > 4)
     ) {
@@ -341,9 +407,47 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
     flushBucket(currentBucket, runs.length + 1);
   }
 
+  for (const cs of (round.completed_sessions || [])) {
+    const csStart = new Date(cs.start_time).getTime();
+    const csEnd = new Date(cs.end_time || cs.start_time).getTime();
+    const alreadyCovered = runs.some((r) => {
+      if (!r.startTime) return false;
+      const rs = new Date(r.startTime).getTime();
+      return Math.abs(rs - csStart) < 15 * 60000 || (rs >= csStart - 60000 && rs <= csEnd + 60000);
+    });
+    if (!alreadyCovered) {
+      const st = new Date(cs.start_time);
+      const isDone = cs.completed_route || cs.status === 'COMPLETED';
+      runs.push({
+        runId: cs.id,
+        runNumber: runs.length + 1,
+        roundId: round.id,
+        roundName: round.name,
+        totalRouteStops: round.checkpoints?.length || 0,
+        dateKey: st.toISOString().split('T')[0],
+        displayDate: st.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }),
+        guardName: cs.guard_name || defaultGuard,
+        guardCode: cs.guard_code || defaultCode,
+        startTime: cs.start_time,
+        endTime: cs.end_time || cs.start_time,
+        durationText: formatDuration(cs.start_time, cs.end_time || cs.start_time, isDone ? totalStops : 0),
+        status: isDone ? 'COMPLETED' : 'PARTIAL',
+        verifiedStopsCount: isDone ? totalStops : 0,
+        scans: [],
+      });
+    }
+  }
+
   if (round.active_session) {
     const activeStartMs = new Date(round.active_session.start_time).getTime();
-    const hasRunForActive = runs.some((r) => r.startTime && Math.abs(new Date(r.startTime).getTime() - activeStartMs) < 120000 && r.status !== 'COMPLETED');
+    const activeDateKey = new Date(round.active_session.start_time).toISOString().split('T')[0];
+    const hasRunForActive = runs.some((r) =>
+      r.startTime &&
+      (
+        (r.status !== 'COMPLETED' && new Date(r.startTime).getTime() >= activeStartMs - 120000) ||
+        (r.dateKey === activeDateKey && new Date(r.startTime).getTime() >= activeStartMs - 120000)
+      )
+    );
     if (!hasRunForActive) {
       const st = new Date(round.active_session.start_time);
       runs.push({
@@ -389,12 +493,17 @@ export const ReportsPage: React.FC = () => {
   const [mapZoomFocus, setMapZoomFocus] = useState<'ALL' | 'QR' | 'GUARD'>('ALL');
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const inspectPanelRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<any>(null);
+  const hasInitialFitRef = useRef<boolean>(false);
+  const userMovedMapRef = useRef<boolean>(false);
 
   const fetchAllReportsData = async () => {
     try {
       setLoading(true);
-      const res = await fetch(`${API_BASE_URL}/rounds`);
+      const token = localStorage.getItem('token') || '';
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+      const res = await fetch(`${API_BASE_URL}/rounds`, { headers });
       const data = await res.json();
       const roundList: Round[] = data.rounds || [];
       setRounds(roundList);
@@ -402,7 +511,7 @@ export const ReportsPage: React.FC = () => {
       const scanEntries = await Promise.all(
         roundList.map(async (r) => {
           try {
-            const sRes = await fetch(`${API_BASE_URL}/rounds/${r.id}/scans`);
+            const sRes = await fetch(`${API_BASE_URL}/rounds/${r.id}/scans`, { headers });
             const sData = await sRes.json();
             return [r.id, sData.scans || []] as [string, ScanRecord[]];
           } catch {
@@ -427,10 +536,14 @@ export const ReportsPage: React.FC = () => {
     fetchAllReportsData();
   }, []);
 
-  const fetchLiveTrailForRound = async (roundId: string) => {
+  const fetchLiveTrailForRound = async (roundId: string, sessionId?: string) => {
     try {
       setLoadingTrail(true);
-      const res = await fetch(`${API_BASE_URL}/rounds/${roundId}/live-trail`);
+      const token = localStorage.getItem('token') || '';
+      const qs = sessionId && !sessionId.includes('-run-') && !sessionId.endsWith('-pending') ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+      const res = await fetch(`${API_BASE_URL}/rounds/${roundId}/live-trail${qs}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
       const data = await res.json();
       if (data.success) {
         setLiveTrail(data);
@@ -446,6 +559,8 @@ export const ReportsPage: React.FC = () => {
     if (!mapModalRun) {
       setLiveTrail(null);
       setMapZoomFocus('ALL');
+      hasInitialFitRef.current = false;
+      userMovedMapRef.current = false;
       if (mapInstanceRef.current) {
         mapInstanceRef.current.remove();
         mapInstanceRef.current = null;
@@ -453,12 +568,12 @@ export const ReportsPage: React.FC = () => {
       return;
     }
 
-    fetchLiveTrailForRound(mapModalRun.roundId);
+    fetchLiveTrailForRound(mapModalRun.roundId, mapModalRun.runId);
 
     if (!autoRefreshMap) return;
     const interval = setInterval(() => {
-      fetchLiveTrailForRound(mapModalRun.roundId);
-    }, 10000);
+      fetchLiveTrailForRound(mapModalRun.roundId, mapModalRun.runId);
+    }, 4000);
 
     return () => clearInterval(interval);
   }, [mapModalRun, autoRefreshMap]);
@@ -479,6 +594,9 @@ export const ReportsPage: React.FC = () => {
           attribution: '© OpenStreetMap',
           maxZoom: 19,
         }).addTo(mapInstanceRef.current);
+        mapInstanceRef.current.on('dragstart zoomstart', (e: any) => {
+          if (e?.hard !== true) userMovedMapRef.current = true;
+        });
       }
 
       const map = mapInstanceRef.current;
@@ -519,9 +637,12 @@ export const ReportsPage: React.FC = () => {
 
         const qrIcon = L.divIcon({
           className: '',
-          html: `<div style="background:${bg};color:#fff;padding:2px 6px;min-width:42px;height:26px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:11px;border:2px solid ${border};box-shadow:0 2px 6px rgba(0,0,0,0.35);white-space:nowrap;">QR #${index + 1}</div>`,
-          iconSize: [46, 26],
-          iconAnchor: [23, 13],
+          html: `<div style="position:relative;display:flex;flex-direction:column;align-items:center;">
+            <div style="background:${bg};color:#fff;padding:2px 6px;min-width:42px;height:24px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:10px;border:2px solid ${border};box-shadow:0 2px 6px rgba(0,0,0,0.35);white-space:nowrap;">QR #${index + 1}</div>
+            <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-top:6px solid ${bg};margin-top:-1px;"></div>
+          </div>`,
+          iconSize: [46, 30],
+          iconAnchor: [23, 30],
         });
 
         L.marker([lat, lng], { icon: qrIcon })
@@ -577,11 +698,14 @@ export const ReportsPage: React.FC = () => {
 
         const captureIcon = L.divIcon({
           className: '',
-          html: `<div style="background:${capBg};color:#fff;padding:2px 8px;min-width:54px;height:26px;border-radius:999px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:10px;border:2px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,0.45);white-space:nowrap;">${
-            isFarAway ? '⚠️' : '📸'
-          } Cap #${stopLabelNum}</div>`,
-          iconSize: [62, 26],
-          iconAnchor: [31, 13],
+          html: `<div style="position:relative;display:flex;flex-direction:column;align-items:center;">
+            <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:6px solid ${capBg};margin-bottom:-1px;"></div>
+            <div style="background:${capBg};color:#fff;padding:2px 8px;min-width:54px;height:24px;border-radius:999px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:10px;border:2px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,0.45);white-space:nowrap;">${
+              isFarAway ? '⚠️' : '📸'
+            } Cap #${stopLabelNum}</div>
+          </div>`,
+          iconSize: [62, 30],
+          iconAnchor: [31, 0],
         });
 
         const selfieImg = scan.selfie_url || '';
@@ -658,8 +782,9 @@ export const ReportsPage: React.FC = () => {
       // 5. Plot Live Guard Marker ("G")
       const lastScan = mapModalRun.scans[mapModalRun.scans.length - 1];
       const lastScanResolved = lastScan ? resolveGuardCaptureCoords(lastScan) : { lat: 0, lng: 0 };
-      const liveLat = liveTrail?.session?.last_lat || lastScanResolved.lat;
-      const liveLng = liveTrail?.session?.last_lng || lastScanResolved.lng;
+      const latestCrumb = rawCrumbs.length > 0 ? rawCrumbs[rawCrumbs.length - 1] : null;
+      const liveLat = liveTrail?.session?.last_lat || latestCrumb?.[0] || lastScanResolved.lat;
+      const liveLng = liveTrail?.session?.last_lng || latestCrumb?.[1] || lastScanResolved.lng;
 
       if (liveLat && liveLng && !isNaN(Number(liveLat)) && !isNaN(Number(liveLng)) && Number(liveLat) !== 0) {
         const gLat = Number(liveLat);
@@ -693,8 +818,9 @@ export const ReportsPage: React.FC = () => {
           ? guardBounds
           : allBounds;
 
-      if (activeBounds.length > 0) {
+      if (activeBounds.length > 0 && !hasInitialFitRef.current && !userMovedMapRef.current) {
         map.fitBounds(activeBounds, { padding: [55, 55], maxZoom: 18 });
+        hasInitialFitRef.current = true;
       }
     });
 
@@ -1094,7 +1220,7 @@ export const ReportsPage: React.FC = () => {
                   <th className="w-[130px] px-3 py-3.5">Duration</th>
                   <th className="w-[125px] px-3 py-3.5">Stops</th>
                   <th className="w-[130px] px-3 py-3.5">Status</th>
-                  <th className="w-[180px] py-3.5 pl-3 pr-5 text-right">Actions</th>
+                  
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1118,7 +1244,12 @@ export const ReportsPage: React.FC = () => {
                     return (
                       <tr
                         key={run.runId}
-                        onClick={() => setSelectedRunId(run.runId)}
+                        onClick={() => {
+                          setSelectedRunId(run.runId);
+                          requestAnimationFrame(() => {
+                            inspectPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                          });
+                        }}
                         className={`cursor-pointer transition ${
                           isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50/90'
                         }`}
@@ -1197,12 +1328,17 @@ export const ReportsPage: React.FC = () => {
                             </span>
                           )}
                           {run.status === 'PARTIAL' && (
-                            <div className="flex flex-col gap-0.5">
+                            <div className="flex flex-col gap-0.5 whitespace-normal break-words max-w-xs">
                               <span className="inline-flex items-center rounded-full border border-orange-200 bg-orange-50 px-2.5 py-0.5 text-[10px] font-extrabold text-orange-700">
                                 PARTIALLY ENDED
                               </span>
+                              {run.endReason && (
+                                <span className="text-[10px] font-semibold leading-snug text-orange-800 whitespace-normal break-words">
+                                  Reason: {run.endReason}
+                                </span>
+                              )}
                               {run.handoverNote && (
-                                <span className="text-[9px] font-medium text-orange-600">
+                                <span className="text-[9px] font-medium leading-snug text-orange-600 whitespace-normal break-words">
                                   {run.handoverNote}
                                 </span>
                               )}
@@ -1220,34 +1356,7 @@ export const ReportsPage: React.FC = () => {
                           )}
                         </td>
 
-                        <td className="whitespace-nowrap py-3.5 pl-3 pr-5 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setMapModalRun(run);
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700 transition hover:bg-emerald-100"
-                            >
-                              <Navigation className="h-3 w-3" /> Live Map
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedRunId(run.runId);
-                              }}
-                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-bold transition ${
-                                isSelected
-                                  ? 'border-slate-900 bg-slate-900 text-white shadow-xs'
-                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
-                              }`}
-                            >
-                              Inspect <ChevronRight className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </td>
+                        
                       </tr>
                     );
                   })
@@ -1328,7 +1437,7 @@ export const ReportsPage: React.FC = () => {
 
         {/* Selected Patrol Run Inspection Panel */}
         {inspectedRun && (
-          <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-6">
+          <div ref={inspectPanelRef} className="scroll-mt-4 bg-white border border-slate-200 rounded-2xl shadow-sm p-6 space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-100 pb-4">
               <div>
                 <div className="flex items-center gap-2.5">
@@ -1521,7 +1630,7 @@ export const ReportsPage: React.FC = () => {
                 {/* Quick Zoom Switcher for Far-Away Captures */}
                 <div className="flex items-center bg-slate-800 rounded-lg p-0.5 border border-slate-700 text-[11px]">
                   <button
-                    onClick={() => setMapZoomFocus('ALL')}
+                    onClick={() => { userMovedMapRef.current = false; hasInitialFitRef.current = false; setMapZoomFocus('ALL'); }}
                     className={`px-2.5 py-1 rounded-md font-bold transition ${
                       mapZoomFocus === 'ALL' ? 'bg-blue-600 text-white' : 'text-slate-300 hover:text-white'
                     }`}
@@ -1529,7 +1638,7 @@ export const ReportsPage: React.FC = () => {
                     Fit Both
                   </button>
                   <button
-                    onClick={() => setMapZoomFocus('QR')}
+                    onClick={() => { userMovedMapRef.current = false; hasInitialFitRef.current = false; setMapZoomFocus('QR'); }}
                     className={`px-2.5 py-1 rounded-md font-bold transition ${
                       mapZoomFocus === 'QR' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
                     }`}
@@ -1537,7 +1646,7 @@ export const ReportsPage: React.FC = () => {
                     Zoom QR Route
                   </button>
                   <button
-                    onClick={() => setMapZoomFocus('GUARD')}
+                    onClick={() => { userMovedMapRef.current = false; hasInitialFitRef.current = false; setMapZoomFocus('GUARD'); }}
                     className={`px-2.5 py-1 rounded-md font-bold transition ${
                       mapZoomFocus === 'GUARD' ? 'bg-rose-600 text-white' : 'text-slate-300 hover:text-white'
                     }`}

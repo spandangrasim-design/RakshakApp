@@ -1,17 +1,17 @@
+import { API_ROOT } from '../lib/api';
 import React, { useState, useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import QRCode from 'qrcode';
-import { pdf } from '@react-pdf/renderer';
 import {
   Shield, Download, Plus, Loader2, MapPin, X,
   Layers, Trash2, Edit2, Eye, CheckCircle2, Save, RefreshCw,
   ChevronLeft, ChevronRight, Search, Clock
 } from 'lucide-react';
-import { QRSheetPDF, QRData } from '../components/QRSheetPDF';
+import type { QRData } from '../components/QRSheetPDF';
 
 // Point this to your backend domain (leave empty string '' if same origin)
-const API_BASE = (import.meta as any).env?.VITE_API_URL || '';
+const API_BASE = API_ROOT;
 
 interface Checkpoint {
   id: string;
@@ -106,6 +106,10 @@ const QRGenerator: React.FC = () => {
   const [cpId, setCpId] = useState('');
   const [cpLat, setCpLat] = useState('');
   const [cpLng, setCpLng] = useState('');
+  const [coordMode, setCoordMode] = useState<'gps' | 'manual' | null>(null);
+  const [isFetchingGps, setIsFetchingGps] = useState(false);
+  const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
+  const [gpsError, setGpsError] = useState<string | null>(null);
 
   const [savedRounds, setSavedRounds] = useState<PatrolRound[]>([]);
   const [isLoadingRounds, setIsLoadingRounds] = useState(false);
@@ -186,12 +190,17 @@ const QRGenerator: React.FC = () => {
 
   // Initialize Map
   useEffect(() => {
-    if (!isMapLoaded || !mapContainerRef.current || mapInstanceRef.current || !window.L) return;
+    if (!isMapLoaded || coordMode !== 'manual' || !mapContainerRef.current || mapInstanceRef.current || !window.L) return;
 
     const leaflet = window.L;
-    const initialCenter = [22.2751, 73.1560];
+    const existingCp = currentCheckpoints[0] || savedRounds.find((r) => r.checkpoints && r.checkpoints.length > 0)?.checkpoints?.[0];
+    const initialCenter: [number, number] = existingCp
+      ? [parseFloat(existingCp.lat), parseFloat(existingCp.lng)]
+      : [22.2751, 73.1560];
 
     const map = leaflet.map(mapContainerRef.current).setView(initialCenter, 16);
+
+
 
     streetLayerRef.current = leaflet.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap',
@@ -217,9 +226,71 @@ const QRGenerator: React.FC = () => {
       markerInstanceRef.current = null;
       stopMarkersRef.current = [];
     };
-  }, [isMapLoaded]);
+  }, [isMapLoaded, coordMode]);
 
-  // Render numbered stop markers for all checkpoints currently in the circuit
+  // Check existing QR checkpoints first once rounds finish loading; only auto-request GPS if none exist
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    const leaflet = window.L || L;
+    if (!map || !leaflet || !isMapLoaded || isLoadingRounds) return;
+    if (currentCheckpoints.length > 0 || markerInstanceRef.current || cpLat || cpLng) return;
+
+    const allSiteCps = savedRounds.flatMap((r) => r.checkpoints || []).filter((cp) => {
+      const la = parseFloat(cp.lat);
+      const ln = parseFloat(cp.lng);
+      return Number.isFinite(la) && Number.isFinite(ln) && (la !== 0 || ln !== 0);
+    });
+
+    if (allSiteCps.length === 1) {
+      map.setView([parseFloat(allSiteCps[0].lat), parseFloat(allSiteCps[0].lng)], 17);
+    } else if (allSiteCps.length > 1) {
+      const bounds = leaflet.latLngBounds(allSiteCps.map((cp) => [parseFloat(cp.lat), parseFloat(cp.lng)]));
+      map.fitBounds(bounds, { padding: [40, 40], maxZoom: 18 });
+    } else if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (mapInstanceRef.current && currentCheckpoints.length === 0 && !markerInstanceRef.current) {
+            mapInstanceRef.current.setView([pos.coords.latitude, pos.coords.longitude], 17);
+          }
+        },
+        () => {},
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
+      );
+    }
+  }, [savedRounds, isLoadingRounds, isMapLoaded]);
+
+  // Check existing QR checkpoints first; only auto-request GPS if none exist
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    const leaflet = window.L || L;
+    if (!map || !leaflet || !isMapLoaded || coordMode !== 'manual' || isLoadingRounds) return;
+    if (currentCheckpoints.length > 0 || markerInstanceRef.current || cpLat || cpLng) return;
+
+    const allSiteCps = savedRounds.flatMap((r) => r.checkpoints || []).filter((cp) => {
+      const la = parseFloat(cp.lat);
+      const ln = parseFloat(cp.lng);
+      return Number.isFinite(la) && Number.isFinite(ln) && (la !== 0 || ln !== 0);
+    });
+
+    if (allSiteCps.length === 1) {
+      map.setView([parseFloat(allSiteCps[0].lat), parseFloat(allSiteCps[0].lng)], 17);
+    } else if (allSiteCps.length > 1) {
+      const bounds = leaflet.latLngBounds(allSiteCps.map((cp) => [parseFloat(cp.lat), parseFloat(cp.lng)]));
+      map.fitBounds(bounds, { padding: [40, 40], maxZoom: 18 });
+    } else if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (mapInstanceRef.current && currentCheckpoints.length === 0 && !markerInstanceRef.current) {
+            mapInstanceRef.current.setView([pos.coords.latitude, pos.coords.longitude], 17);
+          }
+        },
+        () => {},
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
+      );
+    }
+  }, [savedRounds, isLoadingRounds, isMapLoaded, coordMode]);
+
+  // Render markers for current circuit stops, plus existing saved site checkpoints
   useEffect(() => {
     const map = mapInstanceRef.current;
     const leaflet = window.L || L;
@@ -228,18 +299,40 @@ const QRGenerator: React.FC = () => {
     stopMarkersRef.current.forEach((m) => map.removeLayer(m));
     stopMarkersRef.current = [];
 
-    currentCheckpoints.forEach((cp, idx) => {
-      const lat = parseFloat(cp.lat);
-      const lng = parseFloat(cp.lng);
-      if (Number.isFinite(lat) && Number.isFinite(lng)) {
-        const m = leaflet
-          .marker([lat, lng], { icon: createNumberedStopIcon(leaflet, idx + 1) })
-          .bindTooltip(`${idx + 1}. ${cp.name}`, { direction: 'top', offset: [0, -14] })
-          .addTo(map);
-        stopMarkersRef.current.push(m);
-      }
-    });
-  }, [currentCheckpoints, isMapLoaded]);
+    if (currentCheckpoints.length > 0) {
+      currentCheckpoints.forEach((cp, idx) => {
+        const lat = parseFloat(cp.lat);
+        const lng = parseFloat(cp.lng);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          const m = leaflet
+            .marker([lat, lng], { icon: createNumberedStopIcon(leaflet, idx + 1) })
+            .bindTooltip(`${idx + 1}. ${cp.name}`, { direction: 'top', offset: [0, -14] })
+            .addTo(map);
+          stopMarkersRef.current.push(m);
+        }
+      });
+    } else {
+      const existingIcon = leaflet.divIcon({
+        className: 'rakshak-existing-qr-pin',
+        html: `<div style="padding:2px 6px;border-radius:9999px;background:#059669;color:#ffffff;border:2px solid #ffffff;box-shadow:0 2px 6px rgba(0,0,0,0.35);font-size:10px;font-weight:800;white-space:nowrap;">QR</div>`,
+        iconSize: [30, 22],
+        iconAnchor: [15, 11],
+      });
+      savedRounds.forEach((r) => {
+        (r.checkpoints || []).forEach((cp) => {
+          const lat = parseFloat(cp.lat);
+          const lng = parseFloat(cp.lng);
+          if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
+            const m = leaflet
+              .marker([lat, lng], { icon: existingIcon })
+              .bindTooltip(`${r.name} • ${cp.name}`, { direction: 'top', offset: [0, -10] })
+              .addTo(map);
+            stopMarkersRef.current.push(m);
+          }
+        });
+      });
+    }
+  }, [currentCheckpoints, savedRounds, isMapLoaded]);
 
   // Location search: bias results towards Gujarat, India. Explicit state/country
   // terms supplied by the user are preserved.
@@ -377,6 +470,42 @@ const QRGenerator: React.FC = () => {
     }
   };
 
+  const handleFetchCurrentLocation = () => {
+    if (!navigator.geolocation) {
+      setGpsError('GPS is not supported by this browser/device.');
+      return;
+    }
+    setIsFetchingGps(true);
+    setGpsError(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const { latitude, longitude, accuracy } = pos.coords;
+        setGpsAccuracy(Math.round(accuracy));
+        setCpLat(latitude.toFixed(6));
+        setCpLng(longitude.toFixed(6));
+        const generatedId = `CP-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+        setCpId((prev) => (prev ? prev : generatedId));
+        if (mapInstanceRef.current) {
+          mapInstanceRef.current.invalidateSize();
+          placeSelectionMarker(latitude, longitude, true);
+          mapInstanceRef.current.setView([latitude, longitude], 19);
+        }
+        setIsFetchingGps(false);
+      },
+      (err) => {
+        setIsFetchingGps(false);
+        if (err.code === err.PERMISSION_DENIED) {
+          setGpsError('Location permission denied. Allow GPS access in browser settings.');
+        } else if (err.code === err.TIMEOUT) {
+          setGpsError('GPS signal timed out. Step outdoors or near a window and retry.');
+        } else {
+          setGpsError('Unable to read GPS location. Try again or switch to Manual mode.');
+        }
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+    );
+  };
+
   const handleAddCheckpoint = (e: React.FormEvent) => {
     e.preventDefault();
     if (!roundName.trim()) {
@@ -389,6 +518,8 @@ const QRGenerator: React.FC = () => {
       setCpId('');
       setCpLat('');
       setCpLng('');
+      setGpsAccuracy(null);
+      setGpsError(null);
 
       if (markerInstanceRef.current && mapInstanceRef.current) {
         mapInstanceRef.current.removeLayer(markerInstanceRef.current);
@@ -444,6 +575,7 @@ const QRGenerator: React.FC = () => {
 
   const handleEditRound = (round: PatrolRound) => {
     setEditingRoundId(round.id);
+    setCoordMode('manual');
     setRoundName(round.name);
     setCurrentCheckpoints(round.checkpoints || []);
     setRouteWorkspace('builder');
@@ -581,6 +713,7 @@ const QRGenerator: React.FC = () => {
       const defaultSpandanLogo = window.location.origin + '/branding/spandan-it-logo.png';
       const spandanLogo = customBrand?.spandan_logo_url || defaultSpandanLogo;
 
+      const [{ pdf }, { QRSheetPDF }] = await Promise.all([import('@react-pdf/renderer'), import('../components/QRSheetPDF')]);
       const blob = await pdf(
         <QRSheetPDF
           checkpoints={generatedList}
@@ -819,7 +952,45 @@ const QRGenerator: React.FC = () => {
             />
           </div>
 
-          {/* Map Section with Location Search Bar */}
+          <div className="space-y-2">
+            <label className="block text-xs font-bold text-slate-700">
+              Checkpoint Location Method
+            </label>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setCoordMode('gps');
+                  setGpsError(null);
+                  handleFetchCurrentLocation();
+                }}
+                className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-bold transition ${
+                  coordMode === 'gps'
+                    ? 'border-emerald-600 bg-emerald-600 text-white shadow-sm'
+                    : 'border-slate-200 bg-white text-slate-800 hover:border-emerald-500 hover:bg-emerald-50/50'
+                }`}
+              >
+                📍 On-Site GPS
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setCoordMode('manual');
+                  setGpsError(null);
+                }}
+                className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-bold transition ${
+                  coordMode === 'manual'
+                    ? 'border-slate-900 bg-slate-900 text-white shadow-sm'
+                    : 'border-slate-200 bg-white text-slate-800 hover:border-slate-400 hover:bg-slate-50'
+                }`}
+              >
+                ✏️ Manually
+              </button>
+            </div>
+          </div>
+
+          {coordMode === 'manual' && (
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
@@ -927,6 +1098,36 @@ const QRGenerator: React.FC = () => {
               <div ref={mapContainerRef} style={{ width: '100%', height: '360px', display: isMapLoaded ? 'block' : 'none', zIndex: 0 }} />
             </div>
           </div>
+          )}
+
+          {coordMode !== null && (
+            <div className="space-y-3">
+              {coordMode === 'gps' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 px-3.5 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-emerald-900">On-Site GPS Capture</span>
+                    {gpsAccuracy !== null && (
+                      <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${gpsAccuracy <= 20 ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                        GPS Accuracy: ±{gpsAccuracy}m {gpsAccuracy > 20 ? '(Move outdoors for better lock)' : '(Locked)'}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleFetchCurrentLocation}
+                    disabled={isFetchingGps}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-60"
+                  >
+                    {isFetchingGps ? 'Fetching GPS...' : 'Refresh Current Location'}
+                  </button>
+                </div>
+              )}
+
+              {gpsError && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+                  {gpsError}
+                </div>
+              )}
 
           {/* Checkpoint Input Form */}
           <form onSubmit={handleAddCheckpoint} className="flex flex-wrap items-end gap-3">
@@ -954,25 +1155,29 @@ const QRGenerator: React.FC = () => {
             </div>
 
             <div className="min-w-[150px] flex-1">
-              <label className="mb-1 block text-xs font-bold text-slate-600">Latitude</label>
+              <label className="mb-1 block text-xs font-bold text-slate-600">Latitude {coordMode === 'gps' ? '(GPS)' : ''}</label>
               <input
                 type="number"
                 step="any"
                 value={cpLat}
+                readOnly={coordMode === 'gps'}
+                placeholder={coordMode === 'gps' ? 'Tap Fetch Location' : '22.307200'}
                 onChange={(e) => setCpLat(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-xs outline-none"
+                className={`w-full rounded-xl border px-3.5 py-2 font-mono text-xs outline-none ${coordMode === 'gps' ? 'border-emerald-200 bg-emerald-50/50 text-slate-700' : 'border-slate-200 bg-slate-50'}`}
                 required
               />
             </div>
 
             <div className="min-w-[150px] flex-1">
-              <label className="mb-1 block text-xs font-bold text-slate-600">Longitude</label>
+              <label className="mb-1 block text-xs font-bold text-slate-600">Longitude {coordMode === 'gps' ? '(GPS)' : ''}</label>
               <input
                 type="number"
                 step="any"
                 value={cpLng}
+                readOnly={coordMode === 'gps'}
+                placeholder={coordMode === 'gps' ? 'Tap Fetch Location' : '73.181200'}
                 onChange={(e) => setCpLng(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-xs outline-none"
+                className={`w-full rounded-xl border px-3.5 py-2 font-mono text-xs outline-none ${coordMode === 'gps' ? 'border-emerald-200 bg-emerald-50/50 text-slate-700' : 'border-slate-200 bg-slate-50'}`}
                 required
               />
             </div>
@@ -984,6 +1189,8 @@ const QRGenerator: React.FC = () => {
               <Plus className="h-3.5 w-3.5 text-emerald-400" /> Add Stop
             </button>
           </form>
+            </div>
+          )}
 
           {/* Current Round Checkpoints List */}
           {currentCheckpoints.length > 0 && (

@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 
 import 'api.dart';
+import 'config.dart';
+import 'geofence/geofence_core.dart';
 import 'screens/onboarding_screen.dart';
 import 'screens/routes_screen.dart';
 import 'session.dart';
@@ -10,18 +14,34 @@ import 'widgets/responsive.dart';
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
 Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  await Session.load();
+  // Every request to our server now carries the guard's location, so the SERVER can enforce the work zone.
+  await http.runWithClient(() async {
+    WidgetsFlutterBinding.ensureInitialized();
+    await Session.load();
 
-  // If the server ends this guard's access, drop back to the join screen from anywhere in the app.
-  Api.onUnauthorized = () {
-    navigatorKey.currentState?.pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const OnboardingScreen()),
-      (route) => false,
-    );
-  };
+    Api.onUnauthorized = () {
+      GeofenceService.instance.stop();
+      navigatorKey.currentState?.pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const OnboardingScreen()),
+        (route) => false,
+      );
+    };
 
-  runApp(const RakshakFieldApp());
+    // The server refused an action because the guard is outside the work zone: lock the whole app now.
+    Api.onGeofenceLocked = (message, code) {
+      GeofenceService.instance.forceLock(message, code);
+    };
+
+    if (Session.signedIn) {
+      GeofenceService.instance.start(
+        apiBase: AppConfig.apiBase,
+        tokenProvider: () async => Session.token,
+        appBuild: 'field',
+      );
+    }
+
+    runApp(const RakshakFieldApp());
+  }, () => GeoHeaderClient(IOClient()));
 }
 
 class RakshakFieldApp extends StatelessWidget {
@@ -34,7 +54,7 @@ class RakshakFieldApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       navigatorKey: navigatorKey,
       theme: AppTheme.light(),
-      builder: clampTextScale,
+      builder: (context, child) => GeofenceGate(child: clampTextScale(context, child)),
       home: Session.signedIn ? const RoutesScreen() : const OnboardingScreen(),
     );
   }

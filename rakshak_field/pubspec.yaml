@@ -14,9 +14,11 @@ dependencies:
   flutter_secure_storage: ^9.2.4
   mobile_scanner: ^5.1.1
   camera: ^0.11.0
+  image: ^4.1.7
   geolocator: ^11.0.0
   image_picker: ^1.0.4
   uuid: ^4.3.3
+  path_provider: ^2.1.0
 
 flutter:
   uses-material-design: true

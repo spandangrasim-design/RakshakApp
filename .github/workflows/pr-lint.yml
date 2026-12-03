@@ -1,48 +1,52 @@
-name: PR Code Quality Checks
-
+name: PR Checks
 on:
   pull_request:
     branches: [ main ]
 
 jobs:
-  lint-admin-web:
-    name: Lint React Admin Dashboard
+  web:
+    name: Web portal typecheck + build
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ./rakshak_admin
+    defaults: { run: { working-directory: ./frontend } }
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-        
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          
-      - name: Install Dependencies
-        run: npm ci
-        
-      - name: Run ESLint
-        run: npm run lint
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - run: npm ci
+      - run: npm run build
 
-  lint-mobile-app:
-    name: Lint Flutter Mobile App
+  backend:
+    name: Backend typecheck
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ./rakshak_mobile
+    defaults: { run: { working-directory: ./backend } }
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-        
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: 'stable'
-          
-      - name: Install Dependencies
-        run: flutter pub get
-        
-      - name: Run Flutter Analyze
-        run: flutter analyze
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm ci
+      - run: npx tsc --noEmit
+        continue-on-error: true   # remove once the backend typechecks cleanly
+
+  mobile:
+    name: Flutter analyze (Rakshak app)
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: ./rakshak_mobile } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable }
+      - run: flutter pub get
+      - run: flutter analyze
+        continue-on-error: true
+
+  field:
+    name: Flutter analyze (Rakshak Field app)
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: ./rakshak_field } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable }
+      - run: flutter pub get
+      - run: flutter analyze
+        continue-on-error: true

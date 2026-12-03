@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import 'config.dart';
 import 'session.dart';
+import 'geofence/geofence_core.dart';
 
 class ApiException implements Exception {
   final String message;
@@ -13,7 +14,16 @@ class ApiException implements Exception {
 
   ApiException(this.message, {this.status, this.body = const {}});
 
-  @override
+  @override  bool get isGeofenceLock {
+    if (status != 403) return false;
+    final code = (body?['code'] ?? body?['error_code'] ?? '').toString().toUpperCase();
+    if (code == 'OUTSIDE_GEOFENCE' || code == 'GEOFENCE_MISSING_GPS' || code.contains('GEOFENCE')) {
+      return true;
+    }
+    final m = message.toLowerCase();
+    return m.contains('geofence') || m.contains('boundary') || m.contains('gps coordinates are required');
+  }
+
   String toString() => message;
 }
 
@@ -22,7 +32,7 @@ class Api {
   static Map<String, dynamic>? shift;
 
   /// Configured Plant Names for the current industry (populated from /field/routes).
-  static List<String> plants = ['Test - P1', 'Test2 - P2'];
+  static List<String> plants = [];   // PHASE12_INCIDENT_APPS: real plants only; empty when the industry does not route by plant
   static List<String> incidentCategories = ['Security / Patrol', 'Safety Hazard', 'Fire', 'Medical', 'Theft / Intrusion', 'Equipment Fault', 'Other'];
 
   static Future<void> loadIncidentCategories() async {
@@ -36,6 +46,7 @@ class Api {
 
   /// Set by main.dart: send the guard back to the join screen.
   static void Function()? onUnauthorized;
+  static void Function(String message, String? code)? onGeofenceLocked;
 
   static Future<Map<String, dynamic>> _request(
     String method,
@@ -80,7 +91,18 @@ class Api {
       throw ApiException('Your session has ended. Please join again.', status: res.statusCode);
     }
 
-    if (res.statusCode >= 400) {
+        if (res.statusCode == 403) {
+      final code = (data['code'] ?? data['error_code'])?.toString();
+      final isFence = code == 'OUTSIDE_GEOFENCE' ||
+          code == 'GEOFENCE_MISSING_GPS' ||
+          (code ?? '').toUpperCase().contains('GEOFENCE') ||
+          message.toLowerCase().contains('geofence') ||
+          message.toLowerCase().contains('boundary');
+      if (isFence) {
+        onGeofenceLocked?.call(message, code);
+      }
+    }
+if (res.statusCode >= 400) {
       throw ApiException(
         message.isNotEmpty ? message : 'Something went wrong (${res.statusCode}).',
         status: res.statusCode,
@@ -124,6 +146,11 @@ class Api {
       perms: Map<String, dynamic>.from((d['app_permissions'] as Map?) ?? {}),
       fields: ((d['incident_form_fields'] as List?) ?? []).map((e) => e.toString()).toList(),
     );
+    GeofenceService.instance.start(
+      apiBase: AppConfig.apiBase,
+      tokenProvider: () async => Session.token,
+      appBuild: 'field',
+    );
   }
 
   // ---------- routes ----------
@@ -134,9 +161,7 @@ class Api {
         ?.map((e) => e.toString())
         .where((e) => e.isNotEmpty)
         .toList();
-    if (pList != null && pList.isNotEmpty) {
-      plants = pList;
-    }
+    plants = pList ?? [];
     await Session.updateAccess(
       Map<String, dynamic>.from((d['app_permissions'] as Map?) ?? {}),
       ((d['incident_form_fields'] as List?) ?? []).map((e) => e.toString()).toList(),
@@ -192,6 +217,7 @@ class Api {
     required String clientScanId,
     required String selfieBase64,
     required String locationPhotoBase64,
+    int queuedForSeconds = 0,
   }) async {
     await _request(
       'POST',
@@ -208,6 +234,7 @@ class Api {
         'uptime_seconds': 0,
         'selfie_url': selfieBase64,
         'location_photo_url': locationPhotoBase64,
+        if (queuedForSeconds > 30) 'queued_for_seconds': queuedForSeconds,
       },
     );
   }

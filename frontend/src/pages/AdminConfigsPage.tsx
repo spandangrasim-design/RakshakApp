@@ -15,12 +15,19 @@ import {
   Layers,
   Building2,
   Plus,
-  Trash2
+  Trash2,
+  ChevronDown,
+  ChevronUp,
+  UserPlus,
+  Users,
+  X,
+  CheckSquare,
+  Square
 } from 'lucide-react';
 
-const API_BASE_URL = "https://rakshak-api.spandangrasim.workers.dev";
+import { API_ROOT as API_BASE_URL } from '../lib/api';
 const MASK = "********";
-const DEFAULT_PLANTS = ['Test - P1', 'Test2 - P2'];
+// PHASE10_PLANT_SYNC: plants are managed on People & access (one place)
 
 export default function AdminConfigsPage() {
   const [configs, setConfigs] = useState<Record<string, string>>({});
@@ -30,12 +37,6 @@ export default function AdminConfigsPage() {
   const [message, setMessage] = useState<{ text: string; type: string }>({ text: '', type: '' });
   const [showTokens, setShowTokens] = useState<Record<string, boolean>>({});
   const [showOAuthGuide, setShowOAuthGuide] = useState<boolean>(false);
-
-  // Plant Name & User Assignment State
-  const [plants, setPlants] = useState<string[]>(DEFAULT_PLANTS);
-  const [newPlantInput, setNewPlantInput] = useState<string>('');
-  const [guards, setGuards] = useState<any[]>([]);
-  const [savingPlantUser, setSavingPlantUser] = useState<string | null>(null);
 
   const visibleModules = React.useMemo(() => {
     try {
@@ -47,9 +48,9 @@ export default function AdminConfigsPage() {
   }, []);
 
   const allowGmail = visibleModules.integration_gmail !== false;
+  const allowSmtp = visibleModules.integration_smtp === true;
   const allowWhatsapp = visibleModules.integration_whatsapp === true;
   const allowTelegram = visibleModules.integration_telegram === true;
-
   useEffect(() => {
     fetchConfigs();
   }, []);
@@ -65,29 +66,15 @@ export default function AdminConfigsPage() {
   const fetchConfigs = async () => {
     try {
       setLoading(true);
-      const [cfgRes, guardsRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/api/v1/admin/configs`, { headers: getAuthHeaders() }),
-        fetch(`${API_BASE_URL}/api/v1/guards`, { headers: getAuthHeaders() }),
-      ]);
-      const data = await cfgRes.json();
-      const gData = await guardsRes.json().catch(() => ({ guards: [] }));
 
-      if (gData.success && Array.isArray(gData.guards)) {
-        setGuards(gData.guards);
-      }
+      const cfgRes = await fetch(`${API_BASE_URL}/api/v1/admin/configs`, { headers: getAuthHeaders() });
+      const data = await cfgRes.json();
 
       if (data.success) {
         const configMap: Record<string, string> = {};
         (data.configs || []).forEach((item: { key_name: string; key_value: string }) => {
           configMap[item.key_name] = item.key_value;
         });
-
-        if (configMap['CUSTOM_PLANTS']) {
-          try {
-            const parsed = JSON.parse(configMap['CUSTOM_PLANTS']);
-            if (Array.isArray(parsed) && parsed.length > 0) setPlants(parsed);
-          } catch {}
-        }
 
         if (allowGmail && configMap['ENABLE_GMAIL'] === undefined) {
           configMap['ENABLE_GMAIL'] =
@@ -120,44 +107,6 @@ export default function AdminConfigsPage() {
     setConfigs(prev => ({ ...prev, [key]: value }));
   };
 
-  const handleAddPlant = () => {
-    const trimmed = newPlantInput.trim();
-    if (!trimmed || plants.includes(trimmed)) return;
-    const next = [...plants, trimmed];
-    setPlants(next);
-    handleChange('CUSTOM_PLANTS', JSON.stringify(next));
-    setNewPlantInput('');
-  };
-
-  const handleRemovePlant = (plant: string) => {
-    if (plants.length <= 1) return;
-    const next = plants.filter((p) => p !== plant);
-    setPlants(next);
-    handleChange('CUSTOM_PLANTS', JSON.stringify(next));
-  };
-
-  const handleToggleGuardPlant = async (guard: any, plant: string) => {
-    setSavingPlantUser(guard.guard_id);
-    const current: string[] = Array.isArray(guard.assigned_plants) ? guard.assigned_plants : [];
-    const next = current.includes(plant)
-      ? current.filter((p) => p !== plant)
-      : [...current, plant];
-
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/guards/${guard.guard_id}`, {
-        method: 'PATCH',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ assigned_plants: next }),
-      });
-      if (res.ok) {
-        setGuards((prev) =>
-          prev.map((g) => (g.guard_id === guard.guard_id ? { ...g, assigned_plants: next } : g))
-        );
-      }
-    } finally {
-      setSavingPlantUser(null);
-    }
-  };
 
   const handleToggleIntegration = (enableKey: string) => {
     setConfigs(prev => ({
@@ -174,7 +123,7 @@ export default function AdminConfigsPage() {
     return Object.keys(configs)
       .filter((key) => {
         if (configs[key] === MASK) return false;
-        if (key.startsWith('GMAIL_') || key === 'ENABLE_GMAIL' || key === 'MANAGER_EMAIL') return allowGmail;
+        if (key.startsWith('GMAIL_') || key.startsWith('SMTP_') || key === 'EMAIL_PROVIDER' || key === 'ENABLE_GMAIL' || key === 'MANAGER_EMAIL') return allowGmail;
         if (key.startsWith('WHATSAPP_') || key === 'ENABLE_WHATSAPP' || key === 'MANAGER_PHONE') return allowWhatsapp;
         if (key.startsWith('TELEGRAM_') || key === 'ENABLE_TELEGRAM') return allowTelegram;
         return true;
@@ -249,7 +198,7 @@ export default function AdminConfigsPage() {
     }
   };
 
-  const [channelFilter, setChannelFilter] = useState<'ALL' | 'GMAIL' | 'WHATSAPP' | 'TELEGRAM'>('ALL');
+  const [channelFilter, setChannelFilter] = useState<'ALL' | 'GMAIL' | 'SMTP' | 'WHATSAPP' | 'TELEGRAM'>('ALL');
 
   if (loading) {
     return (
@@ -262,12 +211,14 @@ export default function AdminConfigsPage() {
   }
 
   const isGmailEnabled = configs['ENABLE_GMAIL'] === 'true';
+  const isSmtpEnabled = configs['ENABLE_SMTP'] === 'true' || (!configs['ENABLE_SMTP'] && Boolean(configs['SMTP_HOST']));
   const isWhatsappEnabled = configs['ENABLE_WHATSAPP'] === 'true';
   const isTelegramEnabled = configs['ENABLE_TELEGRAM'] === 'true';
 
-  const licensedCount = [allowGmail, allowWhatsapp, allowTelegram].filter(Boolean).length;
+  const licensedCount = [allowGmail, allowSmtp, allowWhatsapp, allowTelegram].filter(Boolean).length;
   const activeCount = [
     allowGmail && isGmailEnabled,
+    allowSmtp && isSmtpEnabled,
     allowWhatsapp && isWhatsappEnabled,
     allowTelegram && isTelegramEnabled,
   ].filter(Boolean).length;
@@ -279,10 +230,10 @@ export default function AdminConfigsPage() {
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
           <div>
             <h1 className="text-xl font-extrabold tracking-tight text-slate-900">
-              Plant Routing, Notification Channels &amp; API Integrations
+              Notification Channels &amp; API Integrations
             </h1>
             <p className="mt-0.5 text-xs text-slate-500">
-              Manage Plant Names and user alert assignments, plus configure enterprise email, WhatsApp, and Telegram gateways.
+              Configure enterprise email, WhatsApp, and Telegram gateways. Plants and their users are managed on People & access.
             </p>
           </div>
 
@@ -298,6 +249,7 @@ export default function AdminConfigsPage() {
                 >
                   <option value="ALL">All Licensed Channels ({licensedCount})</option>
                   {allowGmail && <option value="GMAIL">Google Gmail OAuth2</option>}
+                  {allowSmtp && <option value="SMTP">Office 365 / SMTP</option>}
                   {allowWhatsapp && <option value="WHATSAPP">Meta WhatsApp API</option>}
                   {allowTelegram && <option value="TELEGRAM">Telegram Bot API</option>}
                 </select>
@@ -325,7 +277,7 @@ export default function AdminConfigsPage() {
         </div>
 
         {/* Channel Status KPI Strip */}
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <button
             type="button"
             onClick={() => setChannelFilter('ALL')}
@@ -363,6 +315,26 @@ export default function AdminConfigsPage() {
                 </div>
               </div>
               <Mail className={`h-5 w-5 ${isGmailEnabled ? 'text-blue-600' : 'text-slate-400'}`} />
+            </button>
+          )}
+
+          {allowSmtp && (
+            <button
+              type="button"
+              onClick={() => setChannelFilter('SMTP')}
+              className={`flex items-center justify-between rounded-2xl border p-4 text-left transition ${
+                channelFilter === 'SMTP'
+                  ? 'border-violet-500 bg-violet-50/70 ring-2 ring-violet-500/20'
+                  : 'border-slate-200 bg-white hover:border-slate-300'
+              }`}
+            >
+              <div>
+                <div className="text-[11px] font-bold uppercase text-violet-700">Office 365 / SMTP</div>
+                <div className="mt-1 text-base font-extrabold text-slate-900">
+                  {isSmtpEnabled ? 'Connected' : 'Paused'}
+                </div>
+              </div>
+              <Mail className={`h-5 w-5 ${isSmtpEnabled ? 'text-violet-600' : 'text-slate-400'}`} />
             </button>
           )}
 
@@ -405,6 +377,7 @@ export default function AdminConfigsPage() {
               <Send className={`h-5 w-5 ${isTelegramEnabled ? 'text-sky-600' : 'text-slate-400'}`} />
             </button>
           )}
+
         </div>
 
         {message.text && (
@@ -421,104 +394,6 @@ export default function AdminConfigsPage() {
             <span>{message.text}</span>
           </div>
         )}
-
-        {/* Plant Names & Automated Email Alert Assignments */}
-        <div className="rounded-2xl border border-indigo-200 bg-white p-5 shadow-xs space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
-            <div className="flex items-center gap-2.5">
-              <Building2 className="h-5 w-5 text-indigo-600" />
-              <div>
-                <h2 className="text-sm font-extrabold text-slate-900">
-                  Plant Names &amp; Incident Email Alert Assignments
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Add plants (e.g., Test - P1, Test2 - P2) and assign users below. When an incident is created for a plant, all assigned users receive an automatic email alert.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={newPlantInput}
-                onChange={(e) => setNewPlantInput(e.target.value)}
-                placeholder="e.g. Test3 - P3"
-                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold outline-none focus:border-indigo-500 focus:bg-white"
-              />
-              <button
-                type="button"
-                onClick={handleAddPlant}
-                className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
-              >
-                <Plus className="h-3.5 w-3.5" /> Add Plant
-              </button>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {plants.map((plant) => (
-              <span
-                key={plant}
-                className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-bold text-indigo-800"
-              >
-                {plant}
-                {plants.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => handleRemovePlant(plant)}
-                    className="text-indigo-400 hover:text-rose-600"
-                    title="Remove plant"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                )}
-              </span>
-            ))}
-          </div>
-
-          {guards.length > 0 && (
-            <div className="overflow-x-auto rounded-xl border border-slate-200">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
-                    <th className="px-3 py-2.5">User / Guard</th>
-                    <th className="px-3 py-2.5">Email</th>
-                    {plants.map((p) => (
-                      <th key={p} className="px-3 py-2.5 text-center">
-                        {p}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {guards.map((g) => {
-                    const assigned: string[] = Array.isArray(g.assigned_plants) ? g.assigned_plants : [];
-                    return (
-                      <tr key={g.guard_id} className="hover:bg-slate-50/70">
-                        <td className="px-3 py-2 font-bold text-slate-800">
-                          {g.full_name}{' '}
-                          <span className="font-mono text-[10px] text-slate-400">({g.employee_code})</span>
-                        </td>
-                        <td className="px-3 py-2 text-slate-500">{g.email || 'No email set'}</td>
-                        {plants.map((p) => (
-                          <td key={p} className="px-3 py-2 text-center">
-                            <input
-                              type="checkbox"
-                              checked={assigned.includes(p)}
-                              disabled={savingPlantUser === g.guard_id}
-                              onChange={() => handleToggleGuardPlant(g, p)}
-                              className="h-4 w-4 cursor-pointer accent-indigo-600"
-                            />
-                          </td>
-                        ))}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
 
         <div className="space-y-5">
           {/* 1. Google Gmail OAuth2 Refresh Token Settings */}
@@ -569,7 +444,7 @@ export default function AdminConfigsPage() {
                         type="email"
                         value={configs['MANAGER_EMAIL'] || ''}
                         onChange={(e) => handleChange('MANAGER_EMAIL', e.target.value)}
-                        placeholder="spandangrasim@gmail.com"
+                        placeholder="alerts@example.com"
                         className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold outline-none focus:border-brand-500"
                       />
                     </div>
@@ -593,7 +468,7 @@ export default function AdminConfigsPage() {
                         type="email"
                         value={configs['GMAIL_SENDER_EMAIL'] || ''}
                         onChange={(e) => handleChange('GMAIL_SENDER_EMAIL', e.target.value)}
-                        placeholder="spandangrasim@gmail.com"
+                        placeholder="alerts@example.com"
                         className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold outline-none focus:border-brand-500"
                       />
                     </div>
@@ -715,6 +590,177 @@ export default function AdminConfigsPage() {
                       <Send className="h-3.5 w-3.5" />
                       {testingEmail ? 'Saving & Sending Test Email...' : 'Save & Send Test Email'}
                     </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Office 365 / Custom SMTP Settings */}
+          {allowSmtp && (channelFilter === 'ALL' || channelFilter === 'SMTP') && (
+            <div className={`rounded-2xl border transition-all ${
+              isSmtpEnabled ? 'border-violet-200 bg-white shadow-xs' : 'border-slate-200 bg-white/80'
+            }`}>
+              <div className="flex flex-wrap items-center justify-between gap-4 p-5">
+                <div className="flex items-center gap-3">
+                  <span className={`h-2.5 w-2.5 rounded-full ${isSmtpEnabled ? 'bg-violet-600' : 'bg-slate-400'}`}></span>
+                  <div>
+                    <h2 className="flex items-center gap-2 text-sm font-extrabold text-slate-900">
+                      Office 365 / SMTP Settings
+                      <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${
+                        isSmtpEnabled ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-slate-100 text-slate-600 border border-slate-200'
+                      }`}>
+                        {isSmtpEnabled ? 'Enabled' : 'Disabled'}
+                      </span>
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      Send incident email alerts via Microsoft Office 365 or a custom SMTP relay with explicit sender display name control.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {isSmtpEnabled && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleChange('EMAIL_PROVIDER', 'SMTP');
+                          handleChange('SMTP_HOST', 'smtp.office365.com');
+                          handleChange('SMTP_PORT', '587');
+                          handleChange('SMTP_SECURE', 'starttls');
+                        }}
+                        className="rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-bold text-violet-800 hover:bg-violet-100"
+                      >
+                        Office 365 Preset
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleChange('EMAIL_PROVIDER', 'SMTP');
+                          handleChange('SMTP_HOST', 'smtp.gmail.com');
+                          handleChange('SMTP_PORT', '465');
+                          handleChange('SMTP_SECURE', 'ssl');
+                        }}
+                        className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                      >
+                        Gmail SMTP Preset
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextEnabled = !isSmtpEnabled;
+                      handleChange('ENABLE_SMTP', nextEnabled ? 'true' : 'false');
+                      if (nextEnabled) handleChange('EMAIL_PROVIDER', 'SMTP');
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition shadow-xs ${
+                      isSmtpEnabled
+                        ? 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                        : 'bg-slate-900 text-white hover:bg-slate-800'
+                    }`}
+                  >
+                    <Power className="h-3.5 w-3.5" />
+                    {isSmtpEnabled ? 'Disable' : 'Enable'}
+                  </button>
+                </div>
+              </div>
+
+              {isSmtpEnabled && (
+                <div className="space-y-4 border-t border-slate-100 px-5 pb-5 pt-4">
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                    <div>
+                      <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                        SMTP Host
+                      </label>
+                      <input
+                        type="text"
+                        value={configs['SMTP_HOST'] || ''}
+                        onChange={(e) => handleChange('SMTP_HOST', e.target.value)}
+                        placeholder="smtp.office365.com"
+                        className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold outline-none focus:border-brand-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                        SMTP Port &amp; Security
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={configs['SMTP_PORT'] || '587'}
+                          onChange={(e) => handleChange('SMTP_PORT', e.target.value)}
+                          placeholder="587"
+                          className="w-24 rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-xs font-semibold outline-none focus:border-brand-500"
+                        />
+                        <select
+                          value={configs['SMTP_SECURE'] || 'starttls'}
+                          onChange={(e) => handleChange('SMTP_SECURE', e.target.value)}
+                          className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold outline-none focus:border-brand-500"
+                        >
+                          <option value="starttls">STARTTLS (587)</option>
+                          <option value="ssl">SSL/TLS (465)</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                        From / Sender Email
+                      </label>
+                      <input
+                        type="email"
+                        value={configs['SMTP_FROM_EMAIL'] || configs['SMTP_USER'] || ''}
+                        onChange={(e) => handleChange('SMTP_FROM_EMAIL', e.target.value)}
+                        placeholder="alerts@yourdomain.com"
+                        className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold outline-none focus:border-brand-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                        SMTP Username
+                      </label>
+                      <input
+                        type="text"
+                        value={configs['SMTP_USER'] || ''}
+                        onChange={(e) => handleChange('SMTP_USER', e.target.value)}
+                        placeholder="user@yourdomain.com"
+                        className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold outline-none focus:border-brand-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                        Sender Display Name
+                      </label>
+                      <input
+                        type="text"
+                        value={configs['GMAIL_SENDER_NAME'] || ''}
+                        onChange={(e) => handleChange('GMAIL_SENDER_NAME', e.target.value)}
+                        placeholder="e.g. Rakshak Alert"
+                        className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold outline-none focus:border-brand-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                        SMTP Password / App Password
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showTokens['SMTP_PASS'] ? 'text' : 'password'}
+                          value={configs['SMTP_PASS'] || ''}
+                          onChange={(e) => handleChange('SMTP_PASS', e.target.value)}
+                          placeholder="Enter SMTP password or app password"
+                          className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-3.5 pr-9 font-mono text-xs outline-none focus:border-brand-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => toggleTokenVisibility('SMTP_PASS')}
+                          className="absolute right-3 top-2 text-slate-400 hover:text-slate-600"
+                        >
+                          {showTokens['SMTP_PASS'] ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </div>
               )}

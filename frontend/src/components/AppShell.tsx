@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useAuth } from '../context/AuthContext';
 import { Link, useLocation } from 'react-router-dom';
+import ChangePasswordModal from './ChangePasswordModal'; // PHASE15_CHANGE_PASSWORD
 import {
   LayoutDashboard, FileText, AlertTriangle, Users, QrCode, Sliders, Building2,
-  LogOut, ChevronsLeft, ChevronsRight, Shield, Mail, MoreHorizontal, X,
+  LogOut, Lock, ChevronsLeft, ChevronsRight, Shield, Mail, MapPin, MoreHorizontal, X,
 } from 'lucide-react';
 
 /**
@@ -11,14 +13,6 @@ import {
  *   tablets (768-1023) : slim icon rail
  *   desktop (≥1024)    : full sidebar, collapsible to the rail
  */
-interface VisibleModules {
-  module_patrol?: boolean;
-  module_incidents?: boolean;
-  module_qr_generator?: boolean;
-  module_integrations?: boolean;
-  daily_reports?: boolean;
-}
-
 interface NavItem {
   to: string;
   label: string;
@@ -36,6 +30,8 @@ const TITLES: [RegExp, string][] = [
   [/^\/incidents/, 'Incident queue'],
   [/^\/guards/, 'People & access'],
   [/^\/qr-generator/, 'Routes & QR codes'],
+  [/^\/geofencing/, 'Geofencing'],
+  [/^\/geofence-alerts/, 'Geofence alerts'],
   [/^\/daily-reports/, 'Daily shift reports'],
   [/^\/admin\/configs/, 'Integrations'],
 ];
@@ -50,18 +46,15 @@ const tierLabel = (user: any) =>
 
 const ic = 'h-[20px] w-[20px]';
 
-export const AppShell: React.FC<{
-  user: any;
-  modules: VisibleModules;
-  onLogout: () => void;
-  children: React.ReactNode;
-}> = ({ user, modules, onLogout, children }) => {
+export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user, modules, isSuper, logout: onLogout } = useAuth();
   const location = useLocation();
   const path = location.pathname;
 
   const [collapsed, setCollapsed] = useState<boolean>(() => localStorage.getItem('sidebar_collapsed') === '1');
   const [more, setMore] = useState(false);
   const [menu, setMenu] = useState(false);
+  const [pwOpen, setPwOpen] = useState(false);
   const [now, setNow] = useState(new Date());
 
   const [brandInfo, setBrandInfo] = useState<{ name: string; logoUrl: string | null; address?: string | null }>({
@@ -93,7 +86,6 @@ export const AppShell: React.FC<{
     return () => clearInterval(t);
   }, []);
 
-  const isSuper = user?.tier === 'SUPER_ADMIN';
 
   const groups: { title: string; items: NavItem[] }[] = [
     {
@@ -110,6 +102,8 @@ export const AppShell: React.FC<{
         { to: '/guards', label: 'People & access', short: 'People', icon: <Users className={ic} />, show: true, match: (p) => p.startsWith('/guards') },
         { to: '/daily-reports', label: 'Daily reports', short: 'Daily', icon: <Mail className={ic} />, show: !isSuper && modules.module_patrol === true && modules.daily_reports === true, match: (p) => p.startsWith('/daily-reports') },
         { to: '/qr-generator', label: 'Routes & QR codes', short: 'QR', icon: <QrCode className={ic} />, show: modules.module_qr_generator === true, match: (p) => p.startsWith('/qr-generator') },
+        { to: '/geofencing', label: 'Geofencing', short: 'Zones', icon: <MapPin className={ic} />, show: !isSuper && modules.module_geofencing === true, match: (p) => p.startsWith('/geofencing') },
+        { to: '/geofence-alerts', label: 'Geofence alerts', short: 'Alerts', icon: <AlertTriangle className={ic} />, show: !isSuper && modules.module_geofencing === true, match: (p) => p.startsWith('/geofence-alerts') },
         { to: '/admin/configs', label: 'Integrations', short: 'Setup', icon: <Sliders className={ic} />, show: modules.module_integrations === true, match: (p) => p.startsWith('/admin/configs') },
       ],
     },
@@ -120,6 +114,9 @@ export const AppShell: React.FC<{
       ],
     },
   ];
+
+  // PHASE13_SUPERVISOR_WEB: a supervisor on the web sees the Incidents page only
+  if (user?.tier === 'USER') groups.forEach((g) => g.items.forEach((i) => { i.show = i.show && i.to === '/incidents'; }));
 
   const flat = useMemo(() => groups.flatMap((g) => g.items).filter((i) => i.show), [modules, isSuper]); // eslint-disable-line
   const needMore = flat.length > 5;
@@ -199,6 +196,9 @@ export const AppShell: React.FC<{
               <div className="truncate text-sm font-bold text-slate-900">{user?.full_name || 'Admin'}</div>
               <div className="truncate text-xs text-slate-500">{tierLabel(user)}</div>
             </div>
+            <button onClick={() => { setMenu(false); setPwOpen(true); }} className="flex w-full items-center gap-2 px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50" role="menuitem">
+              <Lock className="h-4 w-4" /> Change password
+            </button>
             <button onClick={onLogout} className="flex w-full items-center gap-2 px-4 py-3 text-sm font-semibold text-rose-600 transition hover:bg-rose-50" role="menuitem">
               <LogOut className="h-4 w-4" /> Sign out
             </button>
@@ -287,6 +287,9 @@ export const AppShell: React.FC<{
                   {i.icon}{i.label}
                 </Link>
               ))}
+              <button onClick={() => { setMore(false); setPwOpen(true); }} className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 text-sm font-semibold text-slate-700 hover:bg-slate-100">
+                <Lock className={ic} /> Change password
+              </button>
               <button onClick={onLogout} className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 text-sm font-semibold text-rose-600 hover:bg-rose-50">
                 <LogOut className={ic} /> Sign out
               </button>
@@ -294,6 +297,7 @@ export const AppShell: React.FC<{
           </div>
         </div>
       )}
+      {pwOpen && <ChangePasswordModal onClose={() => setPwOpen(false)} />}
     </div>
   );
 };

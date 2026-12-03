@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+// PHASE12_PLANT_UI: same look as Assignment Groups (list + pop-up with searchable member picker)
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   Building2,
   Plus,
@@ -7,14 +8,14 @@ import {
   Power,
   CheckCircle2,
   AlertCircle,
-  Users,
   X,
   Save,
   Bell,
-  BellOff
+  BellOff,
+  Search
 } from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://rakshak-api.spandangrasim.workers.dev/api/v1';
+import { API_V1 as API_BASE } from '../lib/api';
 
 export interface PlantRecord {
   id: string;
@@ -22,6 +23,8 @@ export interface PlantRecord {
   plant_code?: string | null;
   assigned_guard_ids?: string[];
   email_notifications_enabled?: boolean;
+  to_emails?: string | null; // PHASE10_MAIL_GROUPS
+  cc_emails?: string | null;
   is_active: boolean;
 }
 
@@ -51,21 +54,36 @@ export const PlantManagementPanel: React.FC<Props> = ({
 
   // Add / Edit Form State
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [showForm, setShowForm] = useState(false);
+  const [memberSearch, setMemberSearch] = useState('');
   const [name, setName] = useState('');
   const [plantCode, setPlantCode] = useState('');
   const [emailNotificationsEnabled, setEmailNotificationsEnabled] = useState(true);
   const [selectedGuardIds, setSelectedGuardIds] = useState<string[]>([]);
+  const [toEmails, setToEmails] = useState('');
+  const [ccEmails, setCcEmails] = useState('');
 
   // Keep callback ref stable to prevent infinite re-fetch loops
   const onPlantsChangedRef = useRef(onPlantsChanged);
   onPlantsChangedRef.current = onPlantsChanged;
 
   const activeGuards = guards.filter((g) => g.is_active !== false);
+  const visibleGuards = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase();
+    return activeGuards.filter((g) => !q || g.full_name.toLowerCase().includes(q) || String(g.employee_code || '').toLowerCase().includes(q));
+  }, [activeGuards, memberSearch]);
 
+  const authKey = JSON.stringify(authHeaders || {});
   const loadPlants = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/plants`, { headers: authHeaders });
+      const parsedHeaders = JSON.parse(authKey) as Record<string, string>;
+      const storedToken = typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null;
+      const headers: Record<string, string> = {
+        ...(storedToken && !parsedHeaders.Authorization ? { Authorization: `Bearer ${storedToken}` } : {}),
+        ...parsedHeaders,
+      };
+      const res = await fetch(`${API_BASE}/plants`, { headers });
       const data = await res.json();
       if (data.success && Array.isArray(data.plants)) {
         setPlants(data.plants);
@@ -78,7 +96,7 @@ export const PlantManagementPanel: React.FC<Props> = ({
     } finally {
       setLoading(false);
     }
-  }, [authHeaders]);
+  }, [authKey]);
 
   useEffect(() => {
     loadPlants();
@@ -90,6 +108,23 @@ export const PlantManagementPanel: React.FC<Props> = ({
     setPlantCode('');
     setEmailNotificationsEnabled(true);
     setSelectedGuardIds([]);
+    setToEmails('');
+    setCcEmails('');
+    setMemberSearch('');
+    setShowForm(false);
+  };
+
+  const startNew = () => {
+    setEditingId(null);
+    setName('');
+    setPlantCode('');
+    setEmailNotificationsEnabled(true);
+    setSelectedGuardIds([]);
+    setToEmails('');
+    setCcEmails('');
+    setMemberSearch('');
+    setBanner(null);
+    setShowForm(true);
   };
 
   const startEdit = (plant: PlantRecord) => {
@@ -98,7 +133,11 @@ export const PlantManagementPanel: React.FC<Props> = ({
     setPlantCode(plant.plant_code || '');
     setEmailNotificationsEnabled(plant.email_notifications_enabled !== false);
     setSelectedGuardIds(Array.isArray(plant.assigned_guard_ids) ? plant.assigned_guard_ids : []);
+    setToEmails(plant.to_emails || '');
+    setCcEmails(plant.cc_emails || '');
+    setMemberSearch('');
     setBanner(null);
+    setShowForm(true);
   };
 
   const toggleGuard = (guardId: string) => {
@@ -125,6 +164,8 @@ export const PlantManagementPanel: React.FC<Props> = ({
           plant_code: plantCode.trim(),
           assigned_guard_ids: selectedGuardIds,
           email_notifications_enabled: emailNotificationsEnabled,
+          to_emails: toEmails,
+          cc_emails: ccEmails,
         }),
       });
       const data = await res.json();
@@ -211,8 +252,10 @@ export const PlantManagementPanel: React.FC<Props> = ({
     }
   };
 
+  const inputCls = 'w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold outline-none focus:border-indigo-500 focus:bg-white';
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {banner && (
         <div
           className={`flex items-center justify-between rounded-2xl border px-4 py-3 text-xs font-bold ${
@@ -235,244 +278,128 @@ export const PlantManagementPanel: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Add / Edit Plant Form */}
-      <form
-        onSubmit={handleSubmit}
-        className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-4"
-      >
-        <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-          <div className="flex items-center gap-2">
-            <Building2 className="h-4 w-4 text-indigo-600" />
-            <h2 className="text-sm font-extrabold text-slate-900">
-              {editingId ? `Edit Plant: ${name}` : 'Add New Plant'}
+      <div className="rounded-2xl border border-slate-200 bg-white shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
+          <div>
+            <h2 className="flex items-center gap-2 text-sm font-extrabold text-slate-900">
+              <Building2 className="h-4 w-4 text-indigo-600" /> Plants
             </h2>
+            <p className="text-[11px] text-slate-500">A plant is a site with its own users and mail IDs. Incidents sent to a plant alert its users and its To / CC mail IDs.</p>
           </div>
-          {editingId && (
-            <button
-              type="button"
-              onClick={resetForm}
-              className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-bold text-slate-600 hover:bg-slate-50"
-            >
-              Cancel Edit
-            </button>
-          )}
+          <button type="button" onClick={startNew} className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800">
+            <Plus className="h-4 w-4 text-emerald-400" /> New plant
+          </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-          <div>
-            <label className="mb-1 block text-[11px] font-bold uppercase text-slate-600">
-              Plant Name *
-            </label>
-            <input
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. Test Plant, Warehouse, Factory"
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold outline-none focus:border-indigo-500 focus:bg-white"
-            />
+        {loading ? (
+          <div className="m-5 h-16 animate-pulse rounded-xl bg-slate-100" />
+        ) : plants.length === 0 ? (
+          <div className="m-5 rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
+            No plants yet. Create one, for example "Plant 1".
           </div>
-
-          <div>
-            <label className="mb-1 block text-[11px] font-bold uppercase text-slate-600">
-              Plant Code *
-            </label>
-            <input
-              type="text"
-              required
-              value={plantCode}
-              onChange={(e) => setPlantCode(e.target.value)}
-              placeholder="e.g. P1, P2, Q1, WH-01, SITE-A"
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-xs font-bold outline-none focus:border-indigo-500 focus:bg-white"
-            />
-          </div>
-
-          <div className="flex items-end">
-            <label className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-bold text-slate-700">
-              <span className="inline-flex items-center gap-1.5">
-                <Bell className="h-3.5 w-3.5 text-indigo-600" />
-                Auto Email Alerts
-              </span>
-              <input
-                type="checkbox"
-                checked={emailNotificationsEnabled}
-                onChange={(e) => setEmailNotificationsEnabled(e.target.checked)}
-                className="h-4 w-4 accent-indigo-600"
-              />
-            </label>
-          </div>
-        </div>
-
-        <div>
-          <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-bold uppercase text-slate-600">
-            <Users className="h-3.5 w-3.5 text-indigo-600" />
-            Assigned Users ({selectedGuardIds.length} selected)
-          </label>
-          <div className="grid max-h-44 grid-cols-1 gap-2 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50/70 p-3 sm:grid-cols-2 lg:grid-cols-3">
-            {activeGuards.map((g) => {
-              const checked = selectedGuardIds.includes(g.guard_id);
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {plants.map((plant) => {
+              const ids = Array.isArray(plant.assigned_guard_ids) ? plant.assigned_guard_ids : [];
+              const assignedNames = ids
+                .map((id) => guards.find((g) => g.guard_id === id)?.full_name)
+                .filter(Boolean) as string[];
+              const notifOn = plant.email_notifications_enabled !== false;
               return (
-                <label
-                  key={g.guard_id}
-                  className={`flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition ${
-                    checked
-                      ? 'border-indigo-300 bg-indigo-50 text-indigo-950 font-bold'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleGuard(g.guard_id)}
-                    className="h-3.5 w-3.5 accent-indigo-600"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate">{g.full_name}</div>
-                    <div className="truncate text-[10px] font-normal text-slate-400">
-                      {g.email || 'No email configured'}
+                <div key={plant.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-sm font-extrabold text-slate-900">
+                      {plant.name}
+                      <span className="rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-extrabold text-indigo-800">{plant.plant_code || '—'}</span>
+                      {!plant.is_active && <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold uppercase text-slate-500">Off</span>}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500">
+                      {assignedNames.length > 0 ? `${assignedNames.length} user(s): ${assignedNames.slice(0, 4).join(', ')}${assignedNames.length > 4 ? '…' : ''}` : <span className="font-semibold text-amber-600">No users assigned</span>}
+                      {plant.to_emails ? ` · To: ${plant.to_emails}` : ''}{plant.cc_emails ? ` · CC: ${plant.cc_emails}` : ''}
                     </div>
                   </div>
-                </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      title={notifOn ? 'Email alerts on (click to mute)' : 'Muted (click to turn on)'}
+                      onClick={() => handleToggleNotifications(plant)}
+                      className={`rounded-lg border p-2 ${notifOn ? 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100' : 'border-slate-200 bg-slate-100 text-slate-500 hover:bg-slate-200'}`}
+                    >
+                      {notifOn ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
+                    </button>
+                    <button type="button" title={plant.is_active ? 'Switch off' : 'Switch on'} onClick={() => handleToggleActive(plant)} className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50"><Power className="h-3.5 w-3.5" /></button>
+                    <button type="button" title="Edit" onClick={() => startEdit(plant)} className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-50"><Edit2 className="h-3.5 w-3.5" /></button>
+                    <button type="button" title="Delete" onClick={() => handleDelete(plant)} className="rounded-lg border border-rose-200 p-2 text-rose-600 hover:bg-rose-50"><Trash2 className="h-3.5 w-3.5" /></button>
+                  </div>
+                </div>
               );
             })}
           </div>
-        </div>
-
-        <div className="flex justify-end">
-          <button
-            type="submit"
-            disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-slate-800 disabled:opacity-50"
-          >
-            {editingId ? <Save className="h-3.5 w-3.5 text-emerald-400" /> : <Plus className="h-3.5 w-3.5 text-emerald-400" />}
-            {saving ? 'Saving...' : editingId ? 'Save Plant Changes' : 'Add Plant'}
-          </button>
-        </div>
-      </form>
-
-      {/* Existing Plants Table */}
-      <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[820px] border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/90 text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
-                <th className="py-3 pl-5 pr-3">Plant Name</th>
-                <th className="w-[130px] px-3 py-3">Plant Code</th>
-                <th className="px-3 py-3">Assigned Users</th>
-                <th className="w-[130px] px-3 py-3">Notifications</th>
-                <th className="w-[100px] px-3 py-3">Status</th>
-                <th className="w-[220px] py-3 pl-3 pr-5 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
-                <tr>
-                  <td colSpan={6} className="px-5 py-8 text-center text-slate-400">
-                    Loading plants...
-                  </td>
-                </tr>
-              ) : plants.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-5 py-8 text-center text-slate-400">
-                    No plants configured yet. Add one above.
-                  </td>
-                </tr>
-              ) : (
-                plants.map((plant) => {
-                  const ids = Array.isArray(plant.assigned_guard_ids) ? plant.assigned_guard_ids : [];
-                  const assignedNames = ids
-                    .map((id) => guards.find((g) => g.guard_id === id)?.full_name)
-                    .filter(Boolean);
-                  const notifOn = plant.email_notifications_enabled !== false;
-
-                  return (
-                    <tr key={plant.id} className="hover:bg-slate-50/80">
-                      <td className="py-3 pl-5 pr-3 font-bold text-slate-900">
-                        <span className="inline-flex items-center gap-1.5">
-                          <Building2 className="h-3.5 w-3.5 text-indigo-600" />
-                          {plant.name}
-                        </span>
-                      </td>
-                      <td className="px-3 py-3">
-                        <span className="inline-flex rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-extrabold text-indigo-800">
-                          {plant.plant_code || '—'}
-                        </span>
-                      </td>
-                      <td className="px-3 py-3 text-slate-600">
-                        {assignedNames.length > 0 ? (
-                          <div className="flex flex-wrap gap-1">
-                            {assignedNames.map((n, i) => (
-                              <span
-                                key={i}
-                                className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium"
-                              >
-                                {n}
-                              </span>
-                            ))}
-                          </div>
-                        ) : (
-                          <span className="text-amber-600 font-semibold">No users assigned</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-3">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleNotifications(plant)}
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-extrabold uppercase transition ${
-                            notifOn
-                              ? 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
-                              : 'border-slate-200 bg-slate-100 text-slate-500 hover:bg-slate-200'
-                          }`}
-                        >
-                          {notifOn ? <Bell className="h-3 w-3" /> : <BellOff className="h-3 w-3" />}
-                          {notifOn ? 'Email On' : 'Muted'}
-                        </button>
-                      </td>
-                      <td className="px-3 py-3">
-                        <span
-                          className={`inline-flex rounded-full border px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${
-                            plant.is_active
-                              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                              : 'border-slate-200 bg-slate-100 text-slate-500'
-                          }`}
-                        >
-                          {plant.is_active ? 'Active' : 'Inactive'}
-                        </span>
-                      </td>
-                      <td className="whitespace-nowrap py-3 pl-3 pr-5 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => startEdit(plant)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-800 hover:bg-amber-100"
-                          >
-                            <Edit2 className="h-3 w-3" /> Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleToggleActive(plant)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100"
-                          >
-                            <Power className="h-3 w-3" /> {plant.is_active ? 'Deactivate' : 'Activate'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(plant)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100"
-                            title="Delete plant"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+        )}
       </div>
+
+      {showForm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+          <form onSubmit={handleSubmit} className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-extrabold text-slate-900"><Building2 className="h-4 w-4 text-indigo-600" /> {editingId ? `Edit plant: ${name}` : 'New plant'}</h2>
+                <p className="text-[11px] text-slate-500">Users here get this plant's incident alerts and can be made responder.</p>
+              </div>
+              <button type="button" onClick={resetForm} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><X className="h-5 w-5" /></button>
+            </div>
+
+            <div className="space-y-3.5 p-5">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">Plant name *</label>
+                  <input className={inputCls} required value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Plant 1, Warehouse, Factory" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">Plant code *</label>
+                  <input className={`${inputCls} font-mono`} required value={plantCode} onChange={(e) => setPlantCode(e.target.value)} placeholder="e.g. P1, WH-01, SITE-A" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">To mail IDs (no login needed)</label>
+                  <input className={inputCls} value={toEmails} onChange={(e) => setToEmails(e.target.value)} placeholder="manager@site.com, security@site.com" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">CC mail IDs</label>
+                  <input className={inputCls} value={ccEmails} onChange={(e) => setCcEmails(e.target.value)} placeholder="head@site.com" />
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-[11px] font-bold text-slate-700">Users ({selectedGuardIds.length} selected) — they get the alert and can be made responder</label>
+                  <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1"><Search className="h-3 w-3 text-slate-400" /><input value={memberSearch} onChange={(e) => setMemberSearch(e.target.value)} placeholder="Search" className="w-28 bg-transparent text-[11px] outline-none" /></div>
+                </div>
+                <div className="max-h-52 divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
+                  {visibleGuards.length === 0 ? <div className="p-3 text-center text-[11px] text-slate-400">No users found.</div> : visibleGuards.map((g) => (
+                    <label key={g.guard_id} className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-xs hover:bg-slate-50">
+                      <input type="checkbox" className="h-3.5 w-3.5 accent-indigo-600" checked={selectedGuardIds.includes(g.guard_id)} onChange={() => toggleGuard(g.guard_id)} />
+                      <span className="font-semibold text-slate-800">{g.full_name}</span>
+                      <span className="text-slate-400">{g.employee_code}</span>
+                      {!g.email && <span className="ml-auto text-[10px] text-amber-600">no email</span>}
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs font-bold text-slate-700">
+                <input type="checkbox" className="h-3.5 w-3.5 accent-indigo-600" checked={emailNotificationsEnabled} onChange={(e) => setEmailNotificationsEnabled(e.target.checked)} /> Auto email alerts for this plant
+              </label>
+
+              <div className="flex items-center justify-end gap-2 border-t border-slate-100 pt-3">
+                <button type="button" onClick={resetForm} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50">Back</button>
+                <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-5 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50">
+                  <Save className="h-3.5 w-3.5" /> {saving ? 'Saving...' : editingId ? 'Save plant' : 'Add plant'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

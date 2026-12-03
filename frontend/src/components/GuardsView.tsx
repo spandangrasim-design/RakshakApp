@@ -1,3 +1,5 @@
+import { useAuth } from '../context/AuthContext';
+import { PlantManagementPanel, PlantRecord } from './PlantManagementPanel';
 import React, { useState, useEffect } from 'react';
 import {
   Plus,
@@ -20,7 +22,7 @@ import {
   UserCheck
 } from 'lucide-react';
 
-const API_BASE_URL = 'https://rakshak-api.spandangrasim.workers.dev/api/v1';
+import { API_V1 as API_BASE_URL } from '../lib/api';
 
 
 export interface AppPermissions {
@@ -98,15 +100,23 @@ interface Guard {
   app_permissions?: Partial<AppPermissions>;
   is_custom_override?: boolean;
   assigned_plants?: string[];
+  limit_to_plants?: boolean;
+  web_console?: boolean;
 }
 
 export const GuardsView: React.FC = () => {
   const [guards, setGuards] = useState<Guard[]>([]);
   const [rounds, setRounds] = useState<RoundItem[]>([]);
   const [plants, setPlants] = useState<PlantItem[]>([]);
+  // PHASE13_SHIFT_SWITCH: shift names come from Daily Reports settings; box only shows when the industry has it switched on
+  const [shiftDefs, setShiftDefs] = useState<{ name: string; start: string; end: string }[]>([]); // PHASE13_SHIFT_DEFINE
+  const [showShiftModal, setShowShiftModal] = useState(false);
+  const [shiftDraft, setShiftDraft] = useState<{ name: string; start: string; end: string }[]>([]);
+  const [savingShifts, setSavingShifts] = useState(false);
   const [plantAssignmentGuard, setPlantAssignmentGuard] = useState<Guard | null>(null);
   const [selectedPlantNames, setSelectedPlantNames] = useState<string[]>([]);
   const [savingPlantAssignment, setSavingPlantAssignment] = useState(false);
+  const [showPlantsPanel, setShowPlantsPanel] = useState(false);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -127,8 +137,9 @@ export const GuardsView: React.FC = () => {
   const [savingPerms, setSavingPerms] = useState(false);
 
   // Who is looking at this page? Only the platform Super Admin can change access level / industry.
-  const me = (() => { try { return JSON.parse(localStorage.getItem('user') || '{}'); } catch { return {}; } })();
-  const isSuper = me?.tier === 'SUPER_ADMIN';
+  const { user: me, isSuper, token: authToken, modules: authModules } = useAuth();
+  const plantsAuthHeaders: Record<string, string> = (authToken || localStorage.getItem("token")) ? { Authorization: `Bearer ${authToken || localStorage.getItem("token")}` } : {};
+
   const [tenants, setTenants] = useState<{ id: string; name: string; code?: string }[]>([]);
   const [selectedTenantFilter, setSelectedTenantFilter] = useState<string>('ALL');
   const ADMIN_ROLES = ['Chief Security Officer', 'Admin', 'Security Manager'];
@@ -146,6 +157,9 @@ export const GuardsView: React.FC = () => {
     site_location: 'Main Plant & Gate 1',
     shift_timing: 'Morning (06:00 - 14:00)',
     assigned_round_ids: [] as string[],
+    assigned_plants: [] as string[], // PHASE13_PEOPLE_PLANTS
+    limit_to_plants: false,
+    web_console: false,
     tier: 'USER' as string,
     tenant_id: '' as string,
   });
@@ -159,6 +173,9 @@ export const GuardsView: React.FC = () => {
     site_location: 'Main Plant & Gate 1',
     shift_timing: 'Morning (06:00 - 14:00)',
     assigned_round_ids: [] as string[],
+    assigned_plants: [] as string[],
+    limit_to_plants: false,
+    web_console: false,
     tier: 'USER' as string,
     tenant_id: '' as string,
     reporting_to: '' as string,
@@ -188,12 +205,15 @@ export const GuardsView: React.FC = () => {
   const fetchData = async () => {
     try {
       setLoading(true);
-      const token = localStorage.getItem('token') || '';
+      const token = authToken || localStorage.getItem('token') || '';
       const requestHeaders: HeadersInit = token ? { Authorization: `Bearer ${token}` } : {};
+      const plantsQuery = isSuper && selectedTenantFilter && selectedTenantFilter !== 'ALL'
+        ? `?tenant_id=${encodeURIComponent(selectedTenantFilter)}`
+        : '';
       const [guardsRes, roundsRes, plantsRes] = await Promise.all([
         fetch(`${API_BASE_URL}/guards`, { headers: requestHeaders }),
         fetch(`${API_BASE_URL}/rounds`, { headers: requestHeaders }),
-        fetch(`${API_BASE_URL}/plants`, { headers: requestHeaders }),
+        fetch(`${API_BASE_URL}/plants${plantsQuery}`, { headers: requestHeaders }),
       ]);
 
       const guardsData = await guardsRes.json();
@@ -206,6 +226,17 @@ export const GuardsView: React.FC = () => {
       setTenants(guardsData.tenants || []);
       if (roundsData.success) setRounds(roundsData.rounds || []);
       if (plantsData.success) setPlants((plantsData.plants || []).filter((p: PlantItem) => p.is_active !== false));
+      try {
+        const cfgRes = await fetch(`${API_BASE_URL}/admin/configs`, { headers: requestHeaders });
+        const cfgData = await cfgRes.json();
+        const row = (cfgData.configs || []).find((r: any) => r.key_name === 'DAILY_REPORT_SHIFTS');
+        const list = row ? JSON.parse(row.key_value || '[]') : [];
+        setShiftDefs(
+          (Array.isArray(list) ? list : [])
+            .filter((x: any) => x && x.name && x.start && x.end)
+            .map((x: any) => ({ name: String(x.name), start: String(x.start), end: String(x.end) }))
+        );
+      } catch { /* falls back to Morning / Evening / Night */ }
 
     } catch (err) {
       console.error('Failed to load guard records:', err);
@@ -216,7 +247,7 @@ export const GuardsView: React.FC = () => {
 
   useEffect(() => {
     fetchData();
-  }, []);
+  }, [selectedTenantFilter]);
 
   // Force every key the plant did NOT buy to false so it can never be sent to the server as true.
   const maskToLicensed = (p: AppPermissions, keepLicensedOnly = false): AppPermissions => {
@@ -313,11 +344,13 @@ export const GuardsView: React.FC = () => {
         phone: newGuard.phone.trim() || null,
         password: newGuard.password,
         role: newGuard.role,
-        site_location: newGuard.site_location,
-        shift_timing: newGuard.shift_timing,
+        site_location: newGuard.assigned_plants.length ? newGuard.assigned_plants.join(', ') : newGuard.site_location,
+        ...(shiftsOn ? { shift_timing: (() => { const defs = shiftDefs.length ? shiftDefs : DEFAULT_SHIFTS; const nm = shiftNameOf(newGuard.shift_timing); return defs.some((d) => d.name === nm) ? nm : defs[0].name; })() } : {}),
         assigned_round_ids: newGuard.assigned_round_ids,
         assigned_round_id: newGuard.assigned_round_ids[0] || null,
         tenant_id: resolvedTenantId,
+        limit_to_plants: newGuard.limit_to_plants,
+        web_console: newGuard.web_console,
         ...(isSuper ? { tier: newGuard.tier } : {}),
       };
 
@@ -328,6 +361,16 @@ export const GuardsView: React.FC = () => {
       });
       const data = await res.json();
       if (data.success) {
+        const createdId = data.guard?.guard_id;
+        if (createdId && newGuard.assigned_plants.length) {
+          try {
+            await fetch(`${API_BASE_URL}/guards/${createdId}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ assigned_plants: newGuard.assigned_plants }),
+            });
+          } catch { /* person is created; plants can be set from Edit */ }
+        }
         setShowAddModal(false);
         setNewGuard({
           full_name: '',
@@ -339,6 +382,9 @@ export const GuardsView: React.FC = () => {
           site_location: 'Main Plant & Gate 1',
           shift_timing: 'Morning (06:00 - 14:00)',
           assigned_round_ids: [],
+          assigned_plants: [],
+          limit_to_plants: false,
+          web_console: false,
           tier: 'USER',
           tenant_id: newGuard.tenant_id,
         });
@@ -351,6 +397,86 @@ export const GuardsView: React.FC = () => {
     }
   };
 
+  // PHASE13_SHIFT_FLAG_FIX
+  const shiftsOn = isSuper || (authModules as any)?.shift_timing === true;
+  const DEFAULT_SHIFTS = [
+    { name: 'Morning', start: '06:00', end: '14:00' },
+    { name: 'Evening', start: '14:00', end: '22:00' },
+    { name: 'Night', start: '22:00', end: '06:00' },
+  ];
+  // a person stores just the shift name; older values like "Morning (06:00 - 14:00)" are reduced to "Morning"
+  const shiftNameOf = (v: string) => String(v || '').replace(/\s*\(.*\)\s*$/, '').trim();
+  const shiftOptions = (current: string): { value: string; label: string }[] => {
+    const defs = shiftDefs.length ? shiftDefs : DEFAULT_SHIFTS;
+    const opts = defs.map((d) => ({ value: d.name, label: `${d.name} (${d.start} - ${d.end})` }));
+    const cur = shiftNameOf(current);
+    return cur && !opts.some((o) => o.value === cur) ? [{ value: cur, label: `${cur} (not in the list now)` }, ...opts] : opts;
+  };
+  const openShiftModal = () => {
+    setShiftDraft((shiftDefs.length ? shiftDefs : DEFAULT_SHIFTS).map((d) => ({ ...d })));
+    setShowShiftModal(true);
+  };
+  const saveShifts = async () => {
+    const clean = shiftDraft.map((d) => ({ name: d.name.trim(), start: d.start, end: d.end }));
+    if (clean.some((d) => !d.name || !/^\d{2}:\d{2}$/.test(d.start) || !/^\d{2}:\d{2}$/.test(d.end))) {
+      alert('Every shift needs a name, a start time and an end time.');
+      return;
+    }
+    if (new Set(clean.map((d) => d.name.toLowerCase())).size !== clean.length) {
+      alert('Two shifts have the same name.');
+      return;
+    }
+    setSavingShifts(true);
+    try {
+      const token = authToken || localStorage.getItem('token') || '';
+      const res = await fetch(`${API_BASE_URL}/admin/configs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify([{ key_name: 'DAILY_REPORT_SHIFTS', key_value: JSON.stringify(clean) }]),
+      });
+      const data = await res.json();
+      if (!data.success) throw new Error(data.message || 'Could not save shifts.');
+      setShiftDefs(clean);
+      setShowShiftModal(false);
+    } catch (err: any) {
+      alert(err?.message || 'Could not save shifts.');
+    } finally {
+      setSavingShifts(false);
+    }
+  };
+
+  const renderPlantPicker = (selected: string[], onChange: (names: string[]) => void) => (
+    <div>
+      {plants.length === 0 ? (
+        <p className="rounded-lg border border-dashed border-slate-300 p-3 text-center text-[11px] text-slate-500">
+          No plants yet. Add plants under Manage Plants first.
+        </p>
+      ) : (
+        <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100">
+          {plants.map((pl) => {
+            const on = selected.some((n) => n.trim().toLowerCase() === pl.name.trim().toLowerCase());
+            return (
+              <label key={pl.id} className="flex cursor-pointer items-center gap-2 px-3 py-2 hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={on}
+                  onChange={() =>
+                    onChange(
+                      on
+                        ? selected.filter((n) => n.trim().toLowerCase() !== pl.name.trim().toLowerCase())
+                        : [...selected, pl.name]
+                    )
+                  }
+                />
+                <span className="font-semibold text-slate-800">{pl.name}</span>
+              </label>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
   const openEditModal = (guard: Guard) => {
     setEditingGuard(guard);
     setEditForm({
@@ -361,6 +487,9 @@ export const GuardsView: React.FC = () => {
       site_location: guard.site_location || 'Main Plant & Gate 1',
       shift_timing: guard.shift_timing || 'Morning (06:00 - 14:00)',
       assigned_round_ids: getGuardRoundIds(guard),
+      assigned_plants: Array.isArray(guard.assigned_plants) ? [...guard.assigned_plants] : [],
+      limit_to_plants: guard.limit_to_plants === true,
+      web_console: guard.web_console === true,
       tier: guard.tier === 'INDUSTRY_ADMIN' ? 'INDUSTRY_ADMIN' : 'USER',
       tenant_id: guard.tenant_id || '',
       reporting_to: guard.reporting_to || '',
@@ -377,8 +506,11 @@ export const GuardsView: React.FC = () => {
         email: editForm.email.trim() || null,
         phone: editForm.phone.trim() || null,
         role: editForm.role,
-        site_location: editForm.site_location,
-        shift_timing: editForm.shift_timing,
+        site_location: editForm.assigned_plants.length ? editForm.assigned_plants.join(', ') : editForm.site_location,
+        assigned_plants: editForm.assigned_plants,
+        limit_to_plants: editForm.limit_to_plants,
+        web_console: editForm.web_console,
+        ...(shiftsOn ? { shift_timing: shiftNameOf(editForm.shift_timing) } : {}),
         assigned_round_ids: editForm.assigned_round_ids,
         assigned_round_id: editForm.assigned_round_ids[0] || null,
         reporting_to: editForm.reporting_to || null,
@@ -590,6 +722,29 @@ export const GuardsView: React.FC = () => {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
+            {(isSuper || (me as any)?.visible_modules?.manage_plants !== false) && (
+              <button
+                type="button"
+                onClick={() => setShowPlantsPanel((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition ${
+                  showPlantsPanel
+                    ? 'border-indigo-600 bg-indigo-600 text-white shadow-xs'
+                    : 'border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                }`}
+              >
+                <Building2 className="h-3.5 w-3.5" />
+                {showPlantsPanel ? '← Back to Personnel' : `Manage Plants (${plants.length})`}
+              </button>
+            )}
+            {shiftsOn && !isSuper && (
+              <button
+                type="button"
+                onClick={openShiftModal}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-bold text-indigo-800 transition hover:bg-indigo-100"
+              >
+                Manage shifts ({shiftDefs.length || 3})
+              </button>
+            )}
             <button
               type="button"
               onClick={fetchData}
@@ -609,6 +764,14 @@ export const GuardsView: React.FC = () => {
           </div>
         </div>
 
+        {showPlantsPanel && (isSuper || (me as any)?.visible_modules?.manage_plants !== false) ? (
+          <PlantManagementPanel
+            guards={guards}
+            authHeaders={plantsAuthHeaders}
+            onPlantsChanged={(updated: PlantRecord[]) => setPlants(updated)}
+          />
+        ) : (
+          <>
         {/* Clickable Summary KPI Strip */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <button
@@ -748,7 +911,6 @@ export const GuardsView: React.FC = () => {
                   <th className="w-[250px] py-3.5 pl-5 pr-3">Staff Member &amp; Contact</th>
                   <th className="w-[195px] px-3 py-3.5">Role &amp; Access</th>
                   <th className="w-[190px] px-3 py-3.5">Assigned Plants</th>
-                  <th className="w-[175px] px-3 py-3.5">Site &amp; Shift</th>
                   <th className="px-3 py-3.5">Assigned Patrol Routes</th>
                   <th className="w-[105px] px-3 py-3.5">Status</th>
                   <th className="w-[265px] py-3.5 pl-3 pr-5 text-right">Actions</th>
@@ -881,17 +1043,6 @@ export const GuardsView: React.FC = () => {
                             <button type="button" onClick={() => openPlantAssignment(guard)} className="ml-1 inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[10px] font-bold text-indigo-700 hover:bg-indigo-50">
                               <Building2 className="h-3 w-3" /> Assign
                             </button>
-                          </div>
-                        </td>
-
-                        <td className="px-3 py-3.5 text-slate-700">
-                          <div className="flex items-center gap-1 font-semibold">
-                            <Building2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                            <span className="truncate">{guard.site_location || 'Main Plant & Gate 1'}</span>
-                          </div>
-                          <div className="mt-0.5 flex items-center gap-1 font-mono text-[11px] text-slate-500">
-                            <Clock className="h-3 w-3 shrink-0 text-slate-400" />
-                            {guard.shift_timing || 'Morning'}
                           </div>
                         </td>
 
@@ -1052,6 +1203,8 @@ export const GuardsView: React.FC = () => {
             </div>
           </div>
         </div>
+          </>
+        )}
       </div>
 
       {/* SUPER ADMIN MODAL: Mobile App Access Control */}
@@ -1364,35 +1517,61 @@ export const GuardsView: React.FC = () => {
                     }}
                     className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
                   >
-                    <option value="Guard">Guard / Patrol Staff</option>
-                    <option value="Shift Supervisor">Shift Supervisor</option>
-                    <option value="Security Manager">Security Manager</option>
-                    <option value="Chief Security Officer">Chief Security Officer / Admin</option>
+                    <option value="Guard">Guard</option>
+                    <option value="Shift Supervisor">Supervisor</option>
+                    {editForm.role === 'Security Manager' && <option value="Security Manager">Security Manager (older role)</option>}
+                    <option value="Chief Security Officer">Industry Admin</option>
                   </select>
                 </div>
 
-                <div>
-                  <label className="font-bold text-slate-700 block mb-1">Shift Timing</label>
-                  <select
-                    value={editForm.shift_timing}
-                    onChange={(e) => setEditForm({ ...editForm, shift_timing: e.target.value })}
-                    className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
-                  >
-                    <option>Morning (06:00 - 14:00)</option>
-                    <option>Evening (14:00 - 22:00)</option>
-                    <option>Night (22:00 - 06:00)</option>
-                  </select>
-                </div>
+                {shiftsOn && (
+                  <div>
+                    <label className="font-bold text-slate-700 block mb-1">Shift</label>
+                    <select
+                      value={shiftNameOf(editForm.shift_timing)}
+                      onChange={(e) => setEditForm({ ...editForm, shift_timing: e.target.value })}
+                      className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
+                    >
+                      {shiftOptions(editForm.shift_timing).map((o) => (
+                        <option key={o.value} value={o.value}>{o.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div>
-                <label className="font-bold text-slate-700 block mb-1">Site / Deployment Area</label>
-                <input
-                  type="text"
-                  value={editForm.site_location}
-                  onChange={(e) => setEditForm({ ...editForm, site_location: e.target.value })}
-                  className="w-full border border-slate-300 rounded-lg p-2 outline-none text-slate-800"
-                />
+                <label className="font-bold text-slate-700 block mb-1">
+                  Plants / Sites ({editForm.assigned_plants.length} selected)
+                </label>
+                {renderPlantPicker(editForm.assigned_plants, (names) => setEditForm({ ...editForm, assigned_plants: names }))}
+                <p className="mt-1 text-[11px] text-slate-500">Incident alerts for these plants reach this person. Leave empty for none.</p>
+                {['Shift Supervisor', 'Security Manager'].includes(editForm.role) && (
+                  <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-lg border border-indigo-100 bg-indigo-50/60 p-2.5">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={editForm.limit_to_plants}
+                      onChange={(e) => setEditForm({ ...editForm, limit_to_plants: e.target.checked })}
+                    />
+                    <span className="text-[11px] text-slate-700">
+                      <strong>Limit this supervisor to the plants ticked above.</strong> Unticked (default): sees every incident of the industry. Ticked: sees only incidents of these plants, plus the ones they reported or are assigned to.
+                    </span>
+                  </label>
+                )}
+                {['Shift Supervisor', 'Security Manager'].includes(editForm.role) && (
+                  <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-lg border border-emerald-100 bg-emerald-50/60 p-2.5">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={editForm.web_console}
+                      onChange={(e) => setEditForm({ ...editForm, web_console: e.target.checked })}
+                    />
+                    <span className="text-[11px] text-slate-700">
+                      <strong>Can sign in to the web console.</strong> They see the Incidents page only (open, assign, update, resolve), inside the plants above if limited. They keep using the app as before.
+                    </span>
+                  </label>
+                )}
               </div>
 
 
@@ -1424,6 +1603,78 @@ export const GuardsView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* PHASE13_SHIFT_DEFINE: shift editor */}
+      {showShiftModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex justify-between items-center border-b pb-3">
+              <h3 className="text-base font-bold text-slate-900">Shifts</h3>
+              <button onClick={() => setShowShiftModal(false)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Define the shifts your people work. Changing the times of a shift updates everyone on it. If you rename a shift, people on the old name keep it until you edit them. The same list is used for Daily Reports.
+            </p>
+            <div className="space-y-2">
+              {shiftDraft.map((d, i) => (
+                <div key={i} className="grid grid-cols-[1fr_auto_auto_auto] items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="Shift name"
+                    maxLength={30}
+                    value={d.name}
+                    onChange={(e) => setShiftDraft(shiftDraft.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))}
+                    className="border border-slate-300 rounded-lg p-2 text-xs outline-none focus:border-blue-500 text-slate-800"
+                  />
+                  <input
+                    type="time"
+                    value={d.start}
+                    onChange={(e) => setShiftDraft(shiftDraft.map((x, j) => (j === i ? { ...x, start: e.target.value } : x)))}
+                    className="border border-slate-300 rounded-lg p-2 text-xs outline-none text-slate-800"
+                  />
+                  <input
+                    type="time"
+                    value={d.end}
+                    onChange={(e) => setShiftDraft(shiftDraft.map((x, j) => (j === i ? { ...x, end: e.target.value } : x)))}
+                    className="border border-slate-300 rounded-lg p-2 text-xs outline-none text-slate-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShiftDraft(shiftDraft.filter((_, j) => j !== i))}
+                    className="text-xs font-bold text-red-600 hover:text-red-700 px-1"
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+              {shiftDraft.length === 0 && <p className="text-xs text-slate-500">No shifts. Add one below.</p>}
+            </div>
+            <button
+              type="button"
+              disabled={shiftDraft.length >= 6}
+              onClick={() => setShiftDraft([...shiftDraft, { name: '', start: '09:00', end: '17:00' }])}
+              className="text-xs font-bold text-indigo-700 hover:text-indigo-900 disabled:opacity-40"
+            >
+              + Add shift {shiftDraft.length >= 6 ? '(up to 6)' : ''}
+            </button>
+            <div className="flex justify-end gap-2 pt-3 border-t">
+              <button type="button" onClick={() => setShowShiftModal(false)} className="px-4 py-2 border rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingShifts}
+                onClick={saveShifts}
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 rounded-xl text-xs font-bold text-white shadow disabled:opacity-50"
+              >
+                {savingShifts ? 'Saving…' : 'Save shifts'}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1486,7 +1737,7 @@ export const GuardsView: React.FC = () => {
                 <input
                   type="text"
                   required
-                  placeholder="e.g. Kaushik Vegad"
+                  placeholder="e.g. John Doe"
                   value={newGuard.full_name}
                   onChange={(e) => setNewGuard({ ...newGuard, full_name: e.target.value })}
                   className="w-full border border-slate-300 rounded-lg p-2 outline-none focus:border-blue-500 text-slate-800"
@@ -1499,7 +1750,7 @@ export const GuardsView: React.FC = () => {
                   <input
                     type="text"
                     required
-                    placeholder="e.g. kaushik"
+                    placeholder="e.g. jdoe"
                     value={newGuard.employee_code}
                     onChange={(e) => setNewGuard({ ...newGuard, employee_code: e.target.value })}
                     className="w-full border border-slate-300 rounded-lg p-2 outline-none focus:border-blue-500 font-mono text-slate-800"
@@ -1584,35 +1835,60 @@ export const GuardsView: React.FC = () => {
                     }}
                     className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
                   >
-                    <option value="Guard">Guard / Patrol Staff</option>
-                    <option value="Shift Supervisor">Shift Supervisor</option>
-                    <option value="Security Manager">Security Manager</option>
-                    <option value="Chief Security Officer">Chief Security Officer / Admin</option>
+                    <option value="Guard">Guard</option>
+                    <option value="Shift Supervisor">Supervisor</option>
+                    <option value="Chief Security Officer">Industry Admin</option>
                   </select>
                 </div>
 
-                <div>
-                  <label className="font-bold text-slate-700 block mb-1">Shift Timing</label>
-                  <select
-                    value={newGuard.shift_timing}
-                    onChange={(e) => setNewGuard({ ...newGuard, shift_timing: e.target.value })}
-                    className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
-                  >
-                    <option>Morning (06:00 - 14:00)</option>
-                    <option>Evening (14:00 - 22:00)</option>
-                    <option>Night (22:00 - 06:00)</option>
-                  </select>
-                </div>
+                {shiftsOn && (
+                  <div>
+                    <label className="font-bold text-slate-700 block mb-1">Shift</label>
+                    <select
+                      value={shiftNameOf(newGuard.shift_timing)}
+                      onChange={(e) => setNewGuard({ ...newGuard, shift_timing: e.target.value })}
+                      className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
+                    >
+                      {shiftOptions(newGuard.shift_timing).map((o) => (
+                        <option key={o.value} value={o.value}>{o.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div>
-                <label className="font-bold text-slate-700 block mb-1">Site / Deployment Area</label>
-                <input
-                  type="text"
-                  value={newGuard.site_location}
-                  onChange={(e) => setNewGuard({ ...newGuard, site_location: e.target.value })}
-                  className="w-full border border-slate-300 rounded-lg p-2 outline-none text-slate-800"
-                />
+                <label className="font-bold text-slate-700 block mb-1">
+                  Plants / Sites ({newGuard.assigned_plants.length} selected)
+                </label>
+                {renderPlantPicker(newGuard.assigned_plants, (names) => setNewGuard({ ...newGuard, assigned_plants: names }))}
+                <p className="mt-1 text-[11px] text-slate-500">Incident alerts for these plants reach this person. Leave empty for none.</p>
+                {['Shift Supervisor', 'Security Manager'].includes(newGuard.role) && (
+                  <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-lg border border-indigo-100 bg-indigo-50/60 p-2.5">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={newGuard.limit_to_plants}
+                      onChange={(e) => setNewGuard({ ...newGuard, limit_to_plants: e.target.checked })}
+                    />
+                    <span className="text-[11px] text-slate-700">
+                      <strong>Limit this supervisor to the plants ticked above.</strong> Unticked (default): sees every incident of the industry. Ticked: sees only incidents of these plants, plus the ones they reported or are assigned to.
+                    </span>
+                  </label>
+                )}
+                {['Shift Supervisor', 'Security Manager'].includes(newGuard.role) && (
+                  <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-lg border border-emerald-100 bg-emerald-50/60 p-2.5">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={newGuard.web_console}
+                      onChange={(e) => setNewGuard({ ...newGuard, web_console: e.target.checked })}
+                    />
+                    <span className="text-[11px] text-slate-700">
+                      <strong>Can sign in to the web console.</strong> They see the Incidents page only (open, assign, update, resolve), inside the plants above if limited. They keep using the app as before.
+                    </span>
+                  </label>
+                )}
               </div>
 
 

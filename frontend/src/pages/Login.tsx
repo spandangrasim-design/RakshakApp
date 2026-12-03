@@ -1,3 +1,4 @@
+import { API_ROOT } from '../lib/api';
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
@@ -49,14 +50,14 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
     e.preventDefault();
     setError('');
     setIsLoading(true);
-    const baseUrl = import.meta.env.VITE_API_URL || 'https://rakshak-api.spandangrasim.workers.dev';
+    const baseUrl = API_ROOT;
     try {
       const response = await axios.post(`${baseUrl}/api/v1/auth/login`, { employee_code: adminId, password });
       const token = response.data.access_token;
       const userData = response.data.guard || { full_name: 'Admin', employee_code: adminId };
       const visibleModules = response.data.visible_modules || {};
 
-      if (userData.tier === 'USER') {
+      if (userData.tier === 'USER' && userData.web_console !== true) { // PHASE13_SUPERVISOR_WEB
         setError('This console is for administrators. Please use the Rakshak mobile app.');
         return;
       }
@@ -67,7 +68,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         localStorage.setItem('user', JSON.stringify(userData));
         localStorage.setItem('visible_modules', JSON.stringify(visibleModules));
       }
-      navigate(userData.tier === 'SUPER_ADMIN' ? '/platform' : '/overview');
+      navigate(userData.tier === 'SUPER_ADMIN' ? '/platform' : userData.tier === 'USER' ? '/incidents' : '/overview');
     } catch (err: any) {
       setError(err.response?.data?.message || 'Invalid Employee Code or Password');
     } finally {

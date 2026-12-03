@@ -6,14 +6,15 @@ import {
   ChevronLeft, ChevronRight, Layers, SlidersHorizontal
 } from 'lucide-react';
 
-const API = `${(import.meta as any).env?.VITE_API_URL || 'https://rakshak-api.spandangrasim.workers.dev'}/api/v1`;
+import { API_V1 as API } from '../lib/api';
 
 type ReportCategory = 'route_completion' | 'individual' | 'shift' | 'daily' | 'weekly' | 'monthly' | 'incident';
 
 interface Shift { name: string; start: string; end: string }
 interface GuardOption { guard_id: string; full_name: string; employee_code?: string }
 interface RouteOption { id: string; name: string }
-interface ScheduleRule { enabled: boolean; emails: string }
+interface ScheduleRule { enabled: boolean; emails: string; cc?: string; bcc?: string; plants_to?: string[]; plants_cc?: string[]; plants_bcc?: string[] }
+interface PlantOption { id: string; name: string; plant_code?: string | null }
 interface LogRow {
   guard_id?: string;
   guard_name?: string;
@@ -54,35 +55,35 @@ const REPORT_TYPES: {
     key: 'individual',
     title: 'Individual Guard Dossier Report',
     subtitle: 'All patrol runs, verified QR GPS coordinates, route map, and incidents for the selected guard.',
-    frequency: 'Daily at configured time or On-Demand',
+    frequency: 'Daily at the send time (previous 24 hours) or On-Demand',
     icon: Users,
   },
   {
     key: 'daily',
     title: 'Daily Consolidated Digest',
     subtitle: 'Complete 24-hour site overview with KPIs, route completion, GPS logs, and Excel workbook.',
-    frequency: 'Once daily (Default 8:00 PM)',
+    frequency: 'Once daily at the send time: covers the 24 hours before it',
     icon: Calendar,
   },
   {
     key: 'weekly',
     title: 'Weekly Management Summary',
     subtitle: '7-day or custom date-range compliance and patrol performance summary.',
-    frequency: 'Every Sunday at configured time',
+    frequency: 'Every Sunday at the send time (previous 7 days)',
     icon: FileSpreadsheet,
   },
   {
     key: 'monthly',
     title: 'Monthly Audit & Operations Report',
     subtitle: 'Full 30-day or custom month patrol attendance, GPS verification rate, and audit trail.',
-    frequency: '1st of every month at configured time',
+    frequency: '1st of every month at the send time (previous 30 days)',
     icon: FileSpreadsheet,
   },
   {
     key: 'incident',
     title: 'Incident & Exception Report',
     subtitle: 'All logged P1–P4 security, fire, safety, and equipment incidents in the selected date window.',
-    frequency: 'Daily at configured time',
+    frequency: 'Daily at the send time (previous 24 hours)',
     icon: ShieldAlert,
   },
 ];
@@ -108,6 +109,18 @@ const STATUS: Record<string, string> = {
   FAILED: 'bg-rose-50 text-rose-700 border-rose-200',
   SKIPPED: 'bg-slate-50 text-slate-600 border-slate-200',
   PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
+};
+
+// PHASE11_DAILY_WINDOW: show the report period for a send time, e.g. 09:00 -> "9:00 AM yesterday to 8:59 AM today"
+const clock12 = (t: string): string => {
+  const [h, m] = String(t || '20:00').split(':').map((n) => parseInt(n, 10) || 0);
+  return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+};
+const clockMinusOneMin = (t: string): string => {
+  let [h, m] = String(t || '20:00').split(':').map((n) => parseInt(n, 10) || 0);
+  m -= 1;
+  if (m < 0) { m = 59; h = (h + 23) % 24; }
+  return clock12(`${h}:${m}`);
 };
 
 const todayISO = () => new Date().toISOString().slice(0, 10);
@@ -209,6 +222,53 @@ const EmailTagInput: React.FC<{
   );
 };
 
+// PHASE10_MAIL_GROUPS: To / CC / BCC + plant groups on every report card
+const PlantChips: React.FC<{ plants: PlantOption[]; selected: string[]; onChange: (ids: string[]) => void }> = ({ plants, selected, onChange }) => {
+  if (plants.length === 0) return null;
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+      <span className="text-[11px] font-bold uppercase tracking-wide text-slate-400">Plant groups</span>
+      {plants.map((p) => {
+        const on = selected.includes(p.id);
+        return (
+          <button
+            key={p.id}
+            type="button"
+            aria-pressed={on}
+            onClick={() => onChange(on ? selected.filter((x) => x !== p.id) : [...selected, p.id])}
+            className={`min-h-[28px] rounded-full border px-2.5 py-0.5 text-[11px] font-bold transition ${
+              on ? 'border-brand-300 bg-brand-50 text-brand-700' : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
+            }`}
+          >
+            {on ? '✓ ' : '+ '}
+            {p.plant_code ? `${p.name} (${p.plant_code})` : p.name}
+          </button>
+        );
+      })}
+    </div>
+  );
+};
+
+const MailExtras: React.FC<{ rule: ScheduleRule; plants: PlantOption[]; onChange: (patch: Partial<ScheduleRule>) => void }> = ({ rule, plants, onChange }) => (
+  <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-100 pt-3 lg:grid-cols-3">
+    <div>
+      <div className="mb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">To: add whole plants</div>
+      <PlantChips plants={plants} selected={rule.plants_to || []} onChange={(ids) => onChange({ plants_to: ids })} />
+      {plants.length === 0 && <div className="text-[11px] text-slate-400">Type mail IDs in the box above.</div>}
+    </div>
+    <div>
+      <div className="mb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">CC</div>
+      <EmailTagInput value={rule.cc || ''} onChange={(val) => onChange({ cc: val })} placeholder="CC mail ID & press Enter..." />
+      <PlantChips plants={plants} selected={rule.plants_cc || []} onChange={(ids) => onChange({ plants_cc: ids })} />
+    </div>
+    <div>
+      <div className="mb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">BCC (hidden from others)</div>
+      <EmailTagInput value={rule.bcc || ''} onChange={(val) => onChange({ bcc: val })} placeholder="BCC mail ID & press Enter..." />
+      <PlantChips plants={plants} selected={rule.plants_bcc || []} onChange={(ids) => onChange({ plants_bcc: ids })} />
+    </div>
+  </div>
+);
+
 export const DailyReportsPage: React.FC = () => {
   const modules = (() => {
     try {
@@ -228,6 +288,7 @@ export const DailyReportsPage: React.FC = () => {
   const [delay, setDelay] = useState('15');
   const [emails, setEmails] = useState('');
   const [toSupervisor, setToSupervisor] = useState(true);
+  const [reportFormat, setReportFormat] = useState<'pdf' | 'html'>('pdf'); // PHASE14_REPORT_PDF
   const [schedules, setSchedules] = useState<Record<ReportCategory, ScheduleRule>>(DEFAULT_SCHEDULES);
   const [routeEmailsMap, setRouteEmailsMap] = useState<Record<string, string>>({});
   const [log, setLog] = useState<LogRow[]>([]);
@@ -243,6 +304,9 @@ export const DailyReportsPage: React.FC = () => {
   const [selectedShift, setSelectedShift] = useState<string>('');
   const [guardsList, setGuardsList] = useState<GuardOption[]>([]);
   const [routesList, setRoutesList] = useState<RouteOption[]>([]);
+  const [plantsList, setPlantsList] = useState<PlantOption[]>([]);
+  const [incidentCc, setIncidentCc] = useState('');
+  const [incidentBcc, setIncidentBcc] = useState('');
 
   const token = localStorage.getItem('token');
   const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
@@ -259,8 +323,9 @@ export const DailyReportsPage: React.FC = () => {
       fetch(`${API}/admin/configs`, { headers: authHeaders }).then((r) => r.json()),
       fetch(`${API}/guards`, { headers: authHeaders }).then((r) => r.json()).catch(() => ({ guards: [] })),
       fetch(`${API}/rounds`, { headers: authHeaders }).then((r) => r.json()).catch(() => ({ rounds: [] })),
+      fetch(`${API}/plants?active_only=true`, { headers: authHeaders }).then((r) => r.json()).catch(() => ({ plants: [] })),
     ])
-      .then(([d, gRes, rRes]) => {
+      .then(([d, gRes, rRes, pRes]) => {
         const cfg: Record<string, string> = {};
         for (const row of d.configs || []) cfg[row.key_name] = row.key_value;
         setEnabled(cfg.DAILY_REPORT_ENABLED !== 'false');
@@ -273,6 +338,7 @@ export const DailyReportsPage: React.FC = () => {
         setDelay(cfg.DAILY_REPORT_DELAY_MIN || '15');
         setEmails(cfg.DAILY_REPORT_EMAILS || '');
         setToSupervisor(cfg.DAILY_REPORT_TO_SUPERVISOR !== 'false');
+        setReportFormat(String(cfg.REPORT_EMAIL_FORMAT || '').toLowerCase() === 'html' ? 'html' : 'pdf');
         if (cfg.REPORT_SCHEDULES_JSON) {
           try {
             const parsed = JSON.parse(cfg.REPORT_SCHEDULES_JSON);
@@ -286,6 +352,9 @@ export const DailyReportsPage: React.FC = () => {
         }
         setGuardsList(gRes.guards || gRes.data || []);
         setRoutesList(rRes.rounds || rRes.routes || rRes.data || []);
+        setPlantsList(Array.isArray(pRes?.plants) ? pRes.plants : []);
+        setIncidentCc(cfg.INCIDENT_ALERT_CC || '');
+        setIncidentBcc(cfg.INCIDENT_ALERT_BCC || '');
       })
       .catch(() => alert('Could not load report settings.'))
       .finally(() => setLoading(false));
@@ -328,8 +397,11 @@ export const DailyReportsPage: React.FC = () => {
         { key_name: 'DAILY_REPORT_DELAY_MIN', key_value: String(Math.max(0, Math.min(180, Number(delay) || 15))) },
         { key_name: 'DAILY_REPORT_EMAILS', key_value: emails.trim() },
         { key_name: 'DAILY_REPORT_TO_SUPERVISOR', key_value: toSupervisor ? 'true' : 'false' },
+        { key_name: 'REPORT_EMAIL_FORMAT', key_value: reportFormat },
         { key_name: 'REPORT_SCHEDULES_JSON', key_value: JSON.stringify(schedules) },
         { key_name: 'ROUTE_COMPLETION_EMAILS_JSON', key_value: JSON.stringify(routeEmailsMap) },
+        { key_name: 'INCIDENT_ALERT_CC', key_value: incidentCc.trim() },
+        { key_name: 'INCIDENT_ALERT_BCC', key_value: incidentBcc.trim() },
       ]);
       if (!d.success) throw new Error(d.message);
       setShifts(clean);
@@ -345,8 +417,9 @@ export const DailyReportsPage: React.FC = () => {
     const key = `${reportType}:${mode}`;
     setActionBusy(key);
     try {
-      const recipients = schedules[reportType]?.emails?.trim() || emails.trim();
-      if (mode === 'send' && !recipients) {
+      const rule = schedules[reportType];
+      const recipients = rule?.emails?.trim() || emails.trim();
+      if (mode === 'send' && !recipients && !(rule?.plants_to && rule.plants_to.length > 0)) {
         alert('Enter at least one recipient email address for this report first.');
         return;
       }
@@ -355,6 +428,11 @@ export const DailyReportsPage: React.FC = () => {
         preview: mode === 'preview',
         download: mode === 'download',
         recipients,
+        cc: rule?.cc || '',
+        bcc: rule?.bcc || '',
+        plants_to: rule?.plants_to || [],
+        plants_cc: rule?.plants_cc || [],
+        plants_bcc: rule?.plants_bcc || [],
         date_from: dateFrom || undefined,
         date_to: dateTo || undefined,
         guard_id: selectedGuardId || undefined,
@@ -785,6 +863,8 @@ export const DailyReportsPage: React.FC = () => {
                       </div>
                     </div>
 
+                    <MailExtras rule={rule} plants={plantsList} onChange={(patch) => updateSchedule(rt.key, patch)} />
+
                     {/* Optional Per-Route Override Drawer inside Route Completion Card */}
                     {rt.key === 'route_completion' && routesList.length > 0 && (
                       <div className="mt-3 pt-1">
@@ -816,6 +896,31 @@ export const DailyReportsPage: React.FC = () => {
                   </div>
                 );
               })}
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+              <div className="flex items-start gap-3">
+                <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-600">
+                  <ShieldAlert className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-extrabold text-slate-900">Instant Incident Alert Email</h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    Sent the moment an incident is raised. <strong>To</strong> is automatic: the plant&apos;s assigned users and the plant&apos;s own To mail IDs.
+                    The plant&apos;s CC list goes in CC. Add industry-wide CC / BCC here (Plants page: set each plant&apos;s To / CC).
+                  </p>
+                </div>
+              </div>
+              <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-100 pt-3 sm:grid-cols-2">
+                <div>
+                  <div className="mb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">CC (all incident alerts)</div>
+                  <EmailTagInput value={incidentCc} onChange={(val) => { setIncidentCc(val); setDirty(true); }} placeholder="CC mail ID & press Enter..." />
+                </div>
+                <div>
+                  <div className="mb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500">BCC (hidden from others)</div>
+                  <EmailTagInput value={incidentBcc} onChange={(val) => { setIncidentBcc(val); setDirty(true); }} placeholder="BCC mail ID & press Enter..." />
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -868,6 +973,9 @@ export const DailyReportsPage: React.FC = () => {
                   }}
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-brand-500"
                 />
+                <p className="mt-1 text-xs text-slate-500">
+                  Scheduled reports sent at <strong>{clock12(sendTime)}</strong> cover <strong>{clock12(sendTime)} yesterday</strong> to <strong>{clockMinusOneMin(sendTime)} today</strong>. Shift reports are not affected.
+                </p>
               </div>
               <div>
                 <label className="mb-1 block text-xs font-bold text-slate-700">Post-Shift Buffer Delay (Minutes)</label>
@@ -940,6 +1048,20 @@ export const DailyReportsPage: React.FC = () => {
                 />
                 Also copy each guard&apos;s assigned supervisor on shift &amp; route-completion reports
               </label>
+              <div>
+                <div className="mb-1 text-xs font-bold text-slate-600">Report e-mail format</div>
+                <select
+                  value={reportFormat}
+                  onChange={(e) => {
+                    setReportFormat(e.target.value === 'html' ? 'html' : 'pdf');
+                    setDirty(true);
+                  }}
+                  className="w-full rounded-lg border border-slate-300 bg-white p-2 text-xs text-slate-800 outline-none"
+                >
+                  <option value="pdf">Short message + PDF attached (works in every mail system)</option>
+                  <option value="html">Full report inside the e-mail (HTML)</option>
+                </select>
+              </div>
               <div>
                 <div className="mb-1 text-xs font-bold text-slate-600">Fallback Recipient Email(s)</div>
                 <EmailTagInput

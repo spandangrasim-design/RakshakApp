@@ -7,6 +7,7 @@ import '../services/token_store.dart';
 import '../config/api_config.dart';
 import '../services/local_db_service.dart';
 import '../services/sync_service.dart';
+import '../theme/app_theme.dart';
 
 class ActivityLogScreen extends StatefulWidget {
   const ActivityLogScreen({super.key});
@@ -78,7 +79,7 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Sync cycle complete.'),
-          backgroundColor: Color(0xFF1E3A8A),
+          backgroundColor: AppColors.brandDark,
           duration: Duration(seconds: 2),
         ),
       );
@@ -88,10 +89,10 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFFF8FAFC),
+      backgroundColor: AppColors.bg,
       appBar: AppBar(
         title: const Text('Activity Log', style: TextStyle(fontWeight: FontWeight.bold)),
-        backgroundColor: const Color(0xFF1E3A8A),
+        backgroundColor: AppColors.brandDark,
         foregroundColor: Colors.white,
         actions: [
           IconButton(
@@ -108,10 +109,10 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
         ],
       ),
       body: _isLoading
-          ? const Center(child: CircularProgressIndicator(color: Color(0xFF1E3A8A)))
+          ? const Center(child: CircularProgressIndicator(color: AppColors.brandDark))
           : RefreshIndicator(
               onRefresh: _loadAllLogs,
-              color: const Color(0xFF1E3A8A),
+              color: AppColors.brandDark,
               child: ListView(
                 padding: const EdgeInsets.all(16.0),
                 children: [
@@ -122,11 +123,11 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
                   if (_pendingScans.isNotEmpty) ...[
                     Row(
                       children: [
-                        const Icon(Icons.cloud_off, size: 18, color: Color(0xFFD97706)),
+                        const Icon(Icons.cloud_off, size: 18, color: AppColors.warn),
                         const SizedBox(width: 8),
                         Text(
                           'Pending Sync (${_pendingScans.length})',
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Color(0xFF0F172A)),
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: AppColors.ink),
                         ),
                       ],
                     ),
@@ -138,11 +139,11 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
                   // Section 2: Synced History
                   Row(
                     children: [
-                      const Icon(Icons.cloud_done, size: 18, color: Color(0xFF059669)),
+                      const Icon(Icons.cloud_done, size: 18, color: AppColors.ok),
                       const SizedBox(width: 8),
                       Text(
                         'Synced History (${_syncedScans.length})',
-                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Color(0xFF0F172A)),
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: AppColors.ink),
                       ),
                     ],
                   ),
@@ -154,7 +155,7 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
                       alignment: Alignment.center,
                       child: Text(
                         _pendingScans.isEmpty ? 'No scan activity recorded yet.' : 'No synced logs available while offline.',
-                        style: TextStyle(color: Colors.grey.shade500, fontSize: 13),
+                        style: TextStyle(color: AppColors.inkMute, fontSize: 13),
                       ),
                     )
                   else
@@ -174,7 +175,7 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
             decoration: BoxDecoration(
               color: Colors.white,
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: Colors.grey.shade200),
+              border: Border.all(color: AppColors.line),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -186,7 +187,7 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
                   style: TextStyle(
                     fontSize: 22,
                     fontWeight: FontWeight.bold,
-                    color: _pendingScans.isNotEmpty ? const Color(0xFFD97706) : const Color(0xFF0F172A),
+                    color: _pendingScans.isNotEmpty ? AppColors.warn : AppColors.ink,
                   ),
                 ),
               ],
@@ -200,7 +201,7 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
             decoration: BoxDecoration(
               color: Colors.white,
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: Colors.grey.shade200),
+              border: Border.all(color: AppColors.line),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -209,7 +210,7 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
                 const SizedBox(height: 4),
                 Text(
                   '${_syncedScans.length}',
-                  style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Color(0xFF059669)),
+                  style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: AppColors.ok),
                 ),
               ],
             ),
@@ -228,16 +229,16 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFFFFFBEB),
+        color: AppColors.warnSoft,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFFDE68A)),
+        border: Border.all(color: AppColors.warnSoft),
       ),
       child: Row(
         children: [
           const CircleAvatar(
             radius: 18,
-            backgroundColor: Color(0xFFFEF3C7),
-            child: Icon(Icons.hourglass_top_rounded, color: Color(0xFFD97706), size: 20),
+            backgroundColor: AppColors.warnSoft,
+            child: Icon(Icons.hourglass_top_rounded, color: AppColors.warn, size: 20),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -246,12 +247,12 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
               children: [
                 Text(
                   checkpointId.length > 18 ? '${checkpointId.substring(0, 18)}...' : checkpointId,
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF78350F)),
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.warnDark),
                 ),
                 const SizedBox(height: 2),
                 Text(
                   'GPS: $lat, $lng',
-                  style: const TextStyle(fontSize: 11, color: Color(0xFF92400E), fontFamily: 'monospace'),
+                  style: const TextStyle(fontSize: 12, color: AppColors.warnDark, fontFamily: 'monospace'),
                 ),
               ],
             ),
@@ -259,12 +260,12 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
             decoration: BoxDecoration(
-              color: const Color(0xFFFDE68A),
+              color: AppColors.warnSoft,
               borderRadius: BorderRadius.circular(6),
             ),
             child: const Text(
               'Queued',
-              style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF92400E)),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.warnDark),
             ),
           ),
         ],
@@ -284,16 +285,16 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade200),
+        border: Border.all(color: AppColors.line),
       ),
       child: Row(
         children: [
           CircleAvatar(
             radius: 18,
-            backgroundColor: isFlagged ? const Color(0xFFFEF2F2) : const Color(0xFFECFDF5),
+            backgroundColor: isFlagged ? AppColors.dangerSoft : AppColors.okSoft,
             child: Icon(
               isFlagged ? Icons.warning_amber_rounded : Icons.check_circle_outline,
-              color: isFlagged ? const Color(0xFFDC2626) : const Color(0xFF059669),
+              color: isFlagged ? AppColors.danger : AppColors.ok,
               size: 20,
             ),
           ),
@@ -304,11 +305,11 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
               children: [
                 Text(
                   checkpointId.length > 20 ? '${checkpointId.substring(0, 20)}...' : checkpointId,
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF0F172A)),
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.ink),
                 ),
                 if (timeStr.isNotEmpty) ...[
                   const SizedBox(height: 2),
-                  Text(timeStr, style: const TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                  Text(timeStr, style: const TextStyle(fontSize: 12, color: AppColors.inkMid)),
                 ],
               ],
             ),
@@ -316,15 +317,15 @@ class _ActivityLogScreenState extends State<ActivityLogScreen> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
             decoration: BoxDecoration(
-              color: isFlagged ? const Color(0xFFFEE2E2) : const Color(0xFFDCFCE7),
+              color: isFlagged ? AppColors.dangerSoft : AppColors.okSoft,
               borderRadius: BorderRadius.circular(6),
             ),
             child: Text(
               isFlagged ? 'Flagged' : 'Verified',
               style: TextStyle(
-                fontSize: 11,
+                fontSize: 12,
                 fontWeight: FontWeight.bold,
-                color: isFlagged ? const Color(0xFFB91C1C) : const Color(0xFF15803D),
+                color: isFlagged ? AppColors.dangerDark : AppColors.okDark,
               ),
             ),
           ),

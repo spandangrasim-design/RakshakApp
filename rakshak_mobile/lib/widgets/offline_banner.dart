@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../services/local_db_service.dart';
 import '../services/sync_service.dart';
+import '../theme/app_theme.dart';
 
 /// Shows how many scans / incidents are waiting in the offline queue.
 /// Disappears automatically once everything has been uploaded.
@@ -72,7 +73,7 @@ class _OfflineBannerState extends State<OfflineBanner> {
     if (_total == 0) return const SizedBox.shrink();
 
     return Material(
-      color: Colors.orange.shade800,
+      color: AppColors.warnDark,
       child: InkWell(
         onTap: () async {
           await SyncService().syncNow();

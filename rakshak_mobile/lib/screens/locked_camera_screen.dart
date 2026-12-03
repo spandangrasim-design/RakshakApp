@@ -3,13 +3,13 @@ import 'dart:convert';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:image/image.dart' as img;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/token_store.dart';
 import 'package:system_clock/system_clock.dart';
 import 'package:uuid/uuid.dart';
 
 import '../config/api_config.dart';
+import '../media/photo_stamp.dart';
 import '../services/api_client.dart';
 import '../services/local_db_service.dart';
 import '../services/sync_service.dart';
@@ -19,6 +19,7 @@ class LockedCameraScreen extends StatefulWidget {
   final double expectedLat;
   final double expectedLng;
   final String signature;
+  final String? checkpointName;
 
   const LockedCameraScreen({
     super.key,
@@ -26,6 +27,7 @@ class LockedCameraScreen extends StatefulWidget {
     required this.expectedLat,
     required this.expectedLng,
     required this.signature,
+    this.checkpointName,
   });
 
   @override
@@ -38,6 +40,9 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
   Position? _guardPosition;
   bool _isInitializing = true;
   bool _isSubmitting = false;
+  String? _cameraError;
+  String _guardName = '';
+  String _industry = '';
 
   // 2-Step Protocol:
   // Step 1: Guard Selfie (Front Camera)
@@ -54,6 +59,11 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
 
   Future<void> _initializeHardware() async {
     try {
+      final sp = await SharedPreferences.getInstance();
+      _guardName = sp.getString('guard_name') ?? '';
+      _industry = sp.getString('tenant_name') ?? '';
+    } catch (_) {}
+    try {
       LocationPermission permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
         permission = await Geolocator.requestPermission();
@@ -61,22 +71,34 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
 
       if (permission == LocationPermission.whileInUse ||
           permission == LocationPermission.always) {
-        _guardPosition = await Geolocator.getCurrentPosition(
-          desiredAccuracy: LocationAccuracy.high,
-        );
+        try {
+          _guardPosition = await Geolocator.getCurrentPosition(
+            desiredAccuracy: LocationAccuracy.high,
+            timeLimit: const Duration(seconds: 10),
+          );
+        } catch (e) {
+          debugPrint('GPS wait failed: $e');
+          try {
+            _guardPosition = await Geolocator.getLastKnownPosition();
+          } catch (_) {}
+        }
       }
 
       _availableCameras = await availableCameras();
-      await _setupCameraForStep(_currentStep);
     } catch (e) {
       debugPrint('Hardware Init Error: $e');
-    } finally {
-      if (mounted) setState(() => _isInitializing = false);
     }
+    // The camera is set up separately so a GPS or permission problem can never leave it stuck
+    await _setupCameraForStep(_currentStep);
+    if (mounted) setState(() => _isInitializing = false);
   }
 
   Future<void> _setupCameraForStep(int step) async {
-    if (_availableCameras.isEmpty) return;
+    if (mounted) setState(() => _cameraError = null);
+    if (_availableCameras.isEmpty) {
+      if (mounted) setState(() => _cameraError = 'No camera was found on this phone.');
+      return;
+    }
 
     final targetDirection =
         step == 1 ? CameraLensDirection.front : CameraLensDirection.back;
@@ -86,19 +108,45 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
       orElse: () => _availableCameras.first,
     );
 
-    if (_cameraController != null) {
-      await _cameraController!.dispose();
+    // The QR scanner may still be releasing the camera, so try a few times before giving up
+    for (var attempt = 0; attempt < 4; attempt++) {
+      final old = _cameraController;
       _cameraController = null;
+      if (old != null) {
+        try {
+          await old.dispose();
+        } catch (_) {}
+      }
+      await Future.delayed(Duration(milliseconds: attempt == 0 ? 400 : 700));
+      if (!mounted) return;
+
+      final controller = CameraController(
+        selectedCamera,
+        ResolutionPreset.medium,
+        enableAudio: false,
+      );
+      try {
+        await controller.initialize();
+        if (!mounted) {
+          await controller.dispose();
+          return;
+        }
+        setState(() {
+          _cameraController = controller;
+          _cameraError = null;
+        });
+        return;
+      } catch (e) {
+        debugPrint('Camera start attempt ${attempt + 1} failed: $e');
+        try {
+          await controller.dispose();
+        } catch (_) {}
+      }
     }
-
-    _cameraController = CameraController(
-      selectedCamera,
-      ResolutionPreset.medium,
-      enableAudio: false,
-    );
-
-    await _cameraController!.initialize();
-    if (mounted) setState(() {});
+    if (mounted) {
+      setState(() => _cameraError =
+          'The camera could not start. Allow camera access, close other apps that use the camera, then tap Try again.');
+    }
   }
 
   void _showSnack(String text, Color color, {int seconds = 4}) {
@@ -114,28 +162,17 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
 
   Future<String?> _processAndStampImage(XFile photoFile, String stepLabel) async {
     final bytes = await photoFile.readAsBytes();
-    final img.Image? decodedImage = img.decodeImage(bytes);
-    if (decodedImage == null) return null;
-
-    final String timestamp = DateTime.now().toIso8601String();
-    final String locationStr = _guardPosition != null
-        ? 'Lat: ${_guardPosition!.latitude.toStringAsFixed(6)}, Lng: ${_guardPosition!.longitude.toStringAsFixed(6)}'
-        : 'GPS: Unavailable';
-
-    // Inset 30px from left and bottom to prevent edge cutoffs
-    final textToDraw = 'Rakshak Proof ($stepLabel)\n$locationStr\nTime: $timestamp';
-
-    img.drawString(
-      decodedImage,
-      textToDraw,
-      font: img.arial24,
-      x: 30,
-      y: decodedImage.height - 110,
-      color: img.ColorRgb8(255, 0, 0),
-    );
-
-    final compressedBytes = img.encodeJpg(decodedImage, quality: 60);
-    return 'data:image/jpeg;base64,${base64Encode(compressedBytes)}';
+    final p = _guardPosition;
+    final out = await stampPhoto(bytes, [
+      'RAKSHAK  |  $stepLabel',
+      if (_guardName.isNotEmpty || _industry.isNotEmpty) '$_guardName  |  $_industry',
+      if ((widget.checkpointName ?? '').isNotEmpty) 'Checkpoint: ${widget.checkpointName}',
+      p != null
+          ? 'GPS ${p.latitude.toStringAsFixed(6)}, ${p.longitude.toStringAsFixed(6)}  (accuracy ${p.accuracy.round()} m)'
+          : 'GPS unavailable',
+      stampTime(DateTime.now()),
+    ]);
+    return 'data:image/jpeg;base64,${base64Encode(out)}';
   }
 
   Future<void> _captureAndSubmit() async {
@@ -194,14 +231,30 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
           await TokenStore.read();
       final clientScanId = const Uuid().v4();
 
+      // Never invent the guard's position: without a real GPS fix the scan cannot be proven, so it is not sent.
+      var guardPos = _guardPosition;
+      if (guardPos == null) {
+        try {
+          guardPos = await Geolocator.getCurrentPosition(
+            desiredAccuracy: LocationAccuracy.high,
+            timeLimit: const Duration(seconds: 8),
+          );
+          _guardPosition = guardPos;
+        } catch (_) {}
+      }
+      if (guardPos == null) {
+        _showSnack('Location is not available. Turn on GPS, wait a few seconds and try again.', Colors.red, seconds: 5);
+        return;
+      }
+
       final payload = <String, dynamic>{
         'client_scan_id': clientScanId,
         'checkpoint_id': widget.checkpointId,
         'qr_lat': widget.expectedLat.toString(),
         'qr_lng': widget.expectedLng.toString(),
         'signature': widget.signature,
-        'guard_lat': _guardPosition?.latitude ?? widget.expectedLat,
-        'guard_lng': _guardPosition?.longitude ?? widget.expectedLng,
+        'guard_lat': guardPos.latitude,
+        'guard_lng': guardPos.longitude,
         'uptime_seconds': uptime.inSeconds,
         'selfie_url': _selfieBase64,
         'location_photo_url': _locationBase64,
@@ -332,9 +385,30 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
               child: (_cameraController != null &&
                       _cameraController!.value.isInitialized)
                   ? CameraPreview(_cameraController!)
-                  : const Center(
-                      child: Text('Initializing Camera...',
-                          style: TextStyle(color: Colors.white54)),
+                  : Center(
+                      child: _cameraError == null
+                          ? const Text('Initializing Camera...',
+                              style: TextStyle(color: Colors.white54))
+                          : Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.camera_alt_outlined,
+                                      color: Colors.amber, size: 54),
+                                  const SizedBox(height: 12),
+                                  Text(_cameraError!,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(color: Colors.white)),
+                                  const SizedBox(height: 16),
+                                  ElevatedButton.icon(
+                                    onPressed: () => _setupCameraForStep(_currentStep),
+                                    icon: const Icon(Icons.refresh),
+                                    label: const Text('Try again'),
+                                  ),
+                                ],
+                              ),
+                            ),
                     ),
             ),
           ),

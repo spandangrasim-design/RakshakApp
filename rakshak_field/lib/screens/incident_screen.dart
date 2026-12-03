@@ -24,7 +24,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
   final _title = TextEditingController();
   final _desc = TextEditingController();
   final _location = TextEditingController();
-  late String _plantName = Api.plants.isNotEmpty ? Api.plants.first : 'Test - P1';
+  late String _plantName = Api.plants.isNotEmpty ? Api.plants.first : '';   // PHASE12_INCIDENT_APPS
   String _category = 'Security / Patrol';
   Uint8List? _photo;
   bool _sending = false;
@@ -65,8 +65,8 @@ class _IncidentScreenState extends State<IncidentScreen> {
     final payload = <String, dynamic>{
       'client_incident_id': const Uuid().v4(),
       'reported_at': DateTime.now().toUtc().toIso8601String(),
-      'plant_name': _plantName,
     };
+    if (_plantName.isNotEmpty) payload['plant_name'] = _plantName;
     if (_fields.contains('category')) payload['category'] = _category;
     if (_fields.contains('title') && _title.text.trim().isNotEmpty) {
       payload['title'] = _title.text.trim();
@@ -97,24 +97,26 @@ class _IncidentScreenState extends State<IncidentScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final plants = Api.plants.isNotEmpty ? Api.plants : const ['Test - P1', 'Test2 - P2'];
-    final selectedPlant = plants.contains(_plantName) ? _plantName : plants.first;
+    final plants = Api.plants;
+    final selectedPlant = plants.isEmpty ? '' : (plants.contains(_plantName) ? _plantName : plants.first);
 
     final children = <Widget>[
       if (widget.checkpointName != null && widget.checkpointName!.isNotEmpty) ...[
         Text('At: ${widget.checkpointName}', style: const TextStyle(color: Colors.black54)),
         const SizedBox(height: 16),
       ],
-      DropdownButtonFormField<String>(
-        value: selectedPlant,
-        decoration: const InputDecoration(
-          labelText: '1. Plant Name',
-          border: OutlineInputBorder(),
+      if (plants.isNotEmpty) ...[
+        DropdownButtonFormField<String>(
+          value: selectedPlant,
+          decoration: const InputDecoration(
+            labelText: 'Plant',
+            border: OutlineInputBorder(),
+          ),
+          items: [for (final p in plants) DropdownMenuItem(value: p, child: Text(p))],
+          onChanged: (v) => setState(() => _plantName = v ?? selectedPlant),
         ),
-        items: [for (final p in plants) DropdownMenuItem(value: p, child: Text(p))],
-        onChanged: (v) => setState(() => _plantName = v ?? selectedPlant),
-      ),
-      const SizedBox(height: 16),
+        const SizedBox(height: 16),
+      ],
     ];
 
     for (var i = 0; i < _fields.length; i++) {

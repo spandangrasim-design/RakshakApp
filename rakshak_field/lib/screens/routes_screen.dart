@@ -8,6 +8,9 @@ import '../util.dart';
 import '../theme/app_theme.dart';
 import '../widgets/responsive.dart';
 import '../widgets/ui_kit.dart';
+import '../widgets/zone_chip.dart';
+import '../offline/scan_queue.dart';
+import '../widgets/queue_banner.dart';
 import 'incident_screen.dart';
 import 'onboarding_screen.dart';
 import 'run_screen.dart';
@@ -29,6 +32,7 @@ class _RoutesScreenState extends State<RoutesScreen> {
   @override
   void initState() {
     super.initState();
+    ScanQueue.instance.ensureStarted();
     _load();
     // Keep the board fresh so a route finished by another guard shows as DONE here.
     _timer = Timer.periodic(const Duration(seconds: 30), (_) => _load(silent: true));
@@ -83,7 +87,9 @@ class _RoutesScreenState extends State<RoutesScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Leave this device?'),
-        content: const Text('You will need the site code and a new selfie to join again.'),
+        content: Text(ScanQueue.instance.pendingCount > 0
+            ? '${ScanQueue.instance.pendingCount} scan(s) are still waiting to upload and will be LOST. Connect to the internet first if you can. You will need the site code and a new selfie to join again.'
+            : 'You will need the site code and a new selfie to join again.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Leave')),
@@ -91,6 +97,7 @@ class _RoutesScreenState extends State<RoutesScreen> {
       ),
     );
     if (ok != true) return;
+    await ScanQueue.instance.clearAll();
     await Session.clear();
     if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
@@ -115,7 +122,7 @@ class _RoutesScreenState extends State<RoutesScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(Session.industry.isEmpty ? 'Routes' : Session.industry, maxLines: 1, overflow: TextOverflow.ellipsis),
-            Text(Session.name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: AppColors.inkSoft)),
+            Text(Session.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: AppColors.inkSoft)),
           ],
         ),
         actions: [
@@ -145,6 +152,8 @@ class _RoutesScreenState extends State<RoutesScreen> {
               child: CustomScrollView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: [
+                  const SliverToBoxAdapter(child: QueueBanner()),
+                  SliverToBoxAdapter(child: Padding(padding: EdgeInsets.fromLTRB(pad.left, 0, pad.right, 0), child: const ZoneChip())),
                   if (_routes.isNotEmpty)
                     SliverToBoxAdapter(
                       child: Padding(
@@ -222,7 +231,7 @@ class _RouteCard extends StatelessWidget {
       case 'PAUSED':
         color = AppColors.brand; label = 'Paused'; icon = Icons.pause_circle; break;
       case 'PARTIAL':
-        color = const Color(0xFFEA580C); label = 'Partly done'; icon = Icons.timelapse; break;
+        color = AppColors.warn; label = 'Partly done'; icon = Icons.timelapse; break;
       default:
         color = AppColors.inkSoft; label = 'Not started'; icon = Icons.radio_button_unchecked;
     }
@@ -267,7 +276,7 @@ class _RouteCard extends StatelessWidget {
                     style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
                 const SizedBox(height: 2),
                 Text(detail, maxLines: 1, overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12.5, color: AppColors.inkSoft)),
+                    style: const TextStyle(fontSize: 13, color: AppColors.inkSoft)),
               ]),
             ),
             const SizedBox(width: 8),
@@ -282,7 +291,7 @@ class _RouteCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 10),
-              Text('$done/$total', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5, color: AppColors.inkSoft)),
+              Text('$done/$total', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: AppColors.inkSoft)),
             ]),
         ],
       ),

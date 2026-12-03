@@ -1,8 +1,13 @@
+import { connect } from 'cloudflare:sockets';
 import * as XLSX from 'xlsx';
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { sign, verify } from 'hono/jwt' 
 import { createClient } from '@supabase/supabase-js'
+import { registerGeofenceRoutes } from './geofence/routes'
+import { registerGroupRoutes } from './groups/routes'
+import { reportHtmlToPdfBase64, reportMailSummary, collectReportMaps } from './reports/pdf' // PHASE14_REPORT_PDF
+import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
 import {
@@ -127,7 +132,8 @@ const scanSchema = z.object({
   uptime_seconds: z.number().optional(), 
   selfie_url: z.string().optional(),
   location_photo_url: z.string().optional(),
-  photo_url: z.string().optional()
+  photo_url: z.string().optional(),
+  queued_for_seconds: z.number().min(0).max(172800).optional() // offline scans: how long the phone held it (the phone's own measurement, so its clock cannot fake the time)
 })
 
 const roundSaveSchema = z.object({
@@ -157,6 +163,8 @@ const createGuardSchema = z.object({
   assigned_round_ids: sanitizeUuidArray,
   reporting_to: sanitizeUuid,
   app_permissions: z.record(z.boolean()).optional().nullable(),
+  limit_to_plants: z.boolean().optional(), // PHASE13_SUPERVISOR_SCOPE
+  web_console: z.boolean().optional(), // PHASE13_SUPERVISOR_WEB
   tenant_id: sanitizeUuid,
   tier: z.enum(['INDUSTRY_ADMIN', 'USER']).optional()
 })
@@ -175,6 +183,8 @@ const updateGuardSchema = z.object({
   assigned_round_ids: sanitizeUuidArray,
   reporting_to: sanitizeUuid,
   app_permissions: z.record(z.boolean()).optional().nullable(),
+  limit_to_plants: z.boolean().optional(),
+  web_console: z.boolean().optional(),
   tier: z.enum(['INDUSTRY_ADMIN', 'USER']).optional(),   // Super Admin only
   tenant_id: sanitizeUuid                                // Super Admin only
 })
@@ -187,10 +197,13 @@ const getSupabase = (env: Bindings) =>
 
 // --- HELPER: Extended profile storage ---
 interface GuardExtendedProfile {
+  selfie_url?: string | null;
   email?: string | null;
   phone?: string | null;
   assigned_plants?: string[];
   app_permissions?: Record<string, boolean> | null;
+  limit_to_plants?: boolean;
+  web_console?: boolean;
 }
 
 async function getGuardExtendedProfilesMap(supabase: any): Promise<Record<string, GuardExtendedProfile>> {
@@ -221,6 +234,8 @@ async function saveGuardExtendedProfile(
     ...(updates.phone !== undefined ? { phone: updates.phone } : {}),
     ...(updates.assigned_plants !== undefined ? { assigned_plants: updates.assigned_plants } : {}),
     ...(updates.app_permissions !== undefined ? { app_permissions: updates.app_permissions } : {}),
+    ...(updates.limit_to_plants !== undefined ? { limit_to_plants: updates.limit_to_plants } : {}),
+    ...(updates.web_console !== undefined ? { web_console: updates.web_console } : {}),
   };
 
   await supabase
@@ -417,16 +432,19 @@ async function clearLoginFailures(supabase: any, key: string) {
 
 // ---------- per-tenant configuration (admin_configurations rows are stored as "t:<tenantId>:<KEY>") ----------
 const cfgKey = (tenantId: string, key: string) => `t:${tenantId}:${key}`
-const SECRET_KEYS = new Set(['GMAIL_CLIENT_SECRET', 'GMAIL_REFRESH_TOKEN', 'GMAIL_ACCESS_TOKEN', 'WHATSAPP_API_TOKEN', 'TELEGRAM_BOT_TOKEN'])
+const SECRET_KEYS = new Set(['GMAIL_CLIENT_SECRET', 'GMAIL_REFRESH_TOKEN', 'GMAIL_ACCESS_TOKEN', 'SMTP_PASS', 'WHATSAPP_API_TOKEN', 'TELEGRAM_BOT_TOKEN'])
 const MASK = '********'
 
 /** Which keys may this tenant even see or write? Unpurchased channel keys do not exist for them. */
 function configKeyAllowed(key: string, f: ReturnType<typeof normalizeTenantFeatures>): boolean {
   if (key === 'GUARD_EXTENDED_PROFILES') return false // legacy global blob, never exposed
+  if (key === 'DAILY_REPORT_SHIFTS') return f.module_patrol.allow_daily_reports || f.module_patrol.allow_shift_timing // PHASE13_SHIFT_DEFINE
   if (key.startsWith('DAILY_REPORT_')) return f.module_patrol.allow_daily_reports
   if (key === 'RENEW_ON_NEW_GUARD') return f.module_patrol.allow_guest_enrollment
   const ch = f.module_integrations.channels
-  if (key.startsWith('GMAIL_') || key === 'ENABLE_GMAIL' || key === 'MANAGER_EMAIL') return ch.gmail_oauth
+  if (key.startsWith('GMAIL_') || key === 'ENABLE_GMAIL') return ch.gmail_oauth
+  if (key.startsWith('SMTP_') || key === 'ENABLE_SMTP' || key === 'EMAIL_PROVIDER') return ch.smtp_email || ch.gmail_oauth
+  if (key === 'MANAGER_EMAIL') return ch.gmail_oauth || ch.smtp_email
   if (key.startsWith('WHATSAPP_') || key === 'ENABLE_WHATSAPP' || key === 'MANAGER_PHONE') return ch.whatsapp_api
   if (key.startsWith('TELEGRAM_') || key === 'ENABLE_TELEGRAM') return ch.telegram_bot
   return true // non-integration settings
@@ -448,6 +466,31 @@ async function tenantFeaturesFor(supabase: any, tenantId: string | null | undefi
 const requireAuth = makeRequireAuth(getSupabase, loadUserPerms)
 const adminTiers = requireTier('SUPER_ADMIN', 'INDUSTRY_ADMIN')
 const superOnly = requireTier('SUPER_ADMIN')
+
+// PHASE13_SUPERVISOR_WEB: a supervisor with "web console" ticked may use the Incidents page; everything else stays admin-only.
+async function webSupervisorOk(supabase: any, a: any): Promise<boolean> {
+  if (a.tier !== 'USER') return false
+  const scope = await incidentScopeFor(supabase, a)
+  if (scope.kind === 'own') return false // guards (and anyone who is not a supervisor) never
+  const ext = (await getGuardExtendedProfilesMap(supabase))[a.guard_id] || {}
+  return ext.web_console === true
+}
+async function adminOrWebSupervisor(c: any, next: () => Promise<void>) {
+  const a = c.get('auth')
+  if (a.tier === 'SUPER_ADMIN' || a.tier === 'INDUSTRY_ADMIN') return next()
+  if (await webSupervisorOk(getSupabase(c.env), a)) return next()
+  return c.json({ success: false, message: 'Not Found' }, 404)
+}
+// same, and for a USER the incident itself must be inside their scope
+async function adminOrWebSupervisorOnIncident(c: any, next: () => Promise<void>) {
+  const a = c.get('auth')
+  if (a.tier !== 'USER') return adminOrWebSupervisor(c, next)
+  const supabase = getSupabase(c.env)
+  if (!(await webSupervisorOk(supabase, a))) return c.json({ success: false, message: 'Not Found' }, 404)
+  const inc = await resolveIncidentRecord(supabase, c.req.param('id'), scopeTenant(c))
+  if (!inc || !(await isMyIncident(supabase, a, inc))) return c.json({ success: false, message: 'Not Found' }, 404)
+  await next()
+}
 
 /** Row must belong to the caller's tenant, otherwise it "does not exist" (404). */
 function ownedRow(table: string, column: string, param: string) {
@@ -665,6 +708,13 @@ app.use('/api/v1/*', async (c, next) => {
 
 const incidentsMod = requireModule('module_incidents')
 
+// PHASE1: geofence admin + policy API (must stay AFTER the global requireAuth middleware above)
+registerGeofenceRoutes(app, { getSupabase, adminOnly: adminTiers })
+// PHASE12_INCIDENT_GROUPS: assignment groups (404 unless the Super Admin switched them on for the industry)
+registerGroupRoutes(app, { getSupabase, adminOnly: adminTiers, gate: requireTenantFlag((f) => f.module_incidents.allow_assignment_groups), incidentsMod, splitEmails })
+// PHASE2: server-side geofence enforcement for guard actions (AUDIT = record only, ENFORCE = block). Off unless L1+L2+active fence.
+app.use('/api/v1/*', geofenceGate({ getSupabase }))
+
 app.on('POST',   '/api/v1/scans', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('GET',    '/api/v1/scans', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('GET',    '/api/v1/rounds/:id/scans', adminTiers, requireModule('module_patrol'), ownedRow('rounds', 'id', 'id'))
@@ -692,22 +742,23 @@ app.on('GET',    '/api/v1/field/routes', requireModule('module_patrol'), require
 app.on('POST',   '/api/v1/field/runs/start', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('POST',   '/api/v1/field/runs/:id/complete', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('GET',    '/api/v1/checkpoints/:id/qr', adminTiers, requireModule('module_qr_generator'), ownedRow('checkpoints', 'checkpoint_id', 'id'))
-app.on('GET',    '/api/v1/guards', adminTiers)
+app.on('GET',    '/api/v1/guards', adminOrWebSupervisor)
 app.on('POST',   '/api/v1/guards', adminTiers)
 app.on('PATCH',  '/api/v1/guards/:id', adminTiers)
-app.on('POST',   '/api/v1/plants', adminTiers)
-app.on('PATCH',  '/api/v1/plants/:id', adminTiers, ownedRow('plants', 'id', 'id'))
-app.on('DELETE', '/api/v1/plants/:id', adminTiers, ownedRow('plants', 'id', 'id'))
+app.on('POST',   '/api/v1/plants', adminTiers, requireTenantFlag((f) => f.module_patrol.allow_plant_management))
+app.on('PATCH',  '/api/v1/plants/:id', adminTiers, requireTenantFlag((f) => f.module_patrol.allow_plant_management), ownedRow('plants', 'id', 'id'))
+app.on('DELETE', '/api/v1/plants/:id', adminTiers, requireTenantFlag((f) => f.module_patrol.allow_plant_management), ownedRow('plants', 'id', 'id'))
 
 app.on('POST',   '/api/v1/incidents', incidentsMod, requirePermission('report_incident'))
 app.on('GET',    '/api/v1/incidents', incidentsMod, requirePermission('incident_tickets'))
 app.on('GET',    '/api/v1/incidents/:id', incidentsMod, requirePermission('incident_tickets'))
 app.on('POST',   '/api/v1/incidents/:id/updates', incidentsMod, requirePermission('incident_tickets'))
-app.on('PATCH',  '/api/v1/incidents/:id', adminTiers, incidentsMod)
-app.on('PATCH',  '/api/v1/incidents/:id/resolve', adminTiers, incidentsMod)
+app.on('PATCH',  '/api/v1/incidents/:id', adminOrWebSupervisorOnIncident, incidentsMod)
+app.on('PATCH',  '/api/v1/incidents/:id/resolve', adminOrWebSupervisorOnIncident, incidentsMod)
 app.on('DELETE', '/api/v1/incidents/:id', adminTiers, incidentsMod)
 
 app.on(['GET', 'POST'], '/api/v1/admin/configs', adminTiers)
+
 app.on('POST',   '/api/v1/admin/test-gmail', adminTiers, requireModule('module_integrations'),
        requireTenantFlag((f) => f.module_integrations.channels.gmail_oauth))
 app.on('GET',    '/api/v1/access-control/roles', adminTiers)
@@ -752,6 +803,40 @@ app.get('/api/v1/media/*', async (c) => {
 // ==========================================
 // 1. AUTH ROUTES (WITH DUAL-LAYER FEATURE INJECTION)
 // ==========================================
+// PHASE15_CHANGE_PASSWORD: a signed-in person changes their own password (current password required)
+app.post('/api/v1/auth/change-password', async (c) => {
+  try {
+    const a = c.get('auth');
+    const supabase = getSupabase(c.env);
+    const { current_password, new_password } = z.object({
+      current_password: z.string().min(1),
+      new_password: z.string().min(8, 'The new password must be at least 8 characters.').max(128),
+    }).parse(await c.req.json());
+    if (current_password === new_password) return c.json({ success: false, message: 'The new password must be different from the current one.' }, 400);
+
+    const key = `chg:${a.guard_id}`;
+    const lockedFor = await isLoginLocked(supabase, key);
+    if (lockedFor > 0) {
+      c.header('Retry-After', String(lockedFor));
+      return c.json({ success: false, message: `Too many wrong attempts. Try again in ${Math.ceil(lockedFor / 60)} minute(s).` }, 429);
+    }
+    const { data: g } = await supabase.from('guards').select('guard_id, password_hash, is_guest').eq('guard_id', a.guard_id).maybeSingle();
+    if (!g || g.is_guest === true) return c.json({ success: false, message: 'Not Found' }, 404);
+    const pw = await verifyPassword(current_password, g.password_hash);
+    if (!pw.ok) {
+      await recordLoginFailure(supabase, key, 5);
+      return c.json({ success: false, message: 'The current password is not correct.' }, 400); // 400, not 401: the web app signs out on 401
+    }
+    await clearLoginFailures(supabase, key);
+    const { error } = await supabase.from('guards').update({ password_hash: await hashPassword(new_password) }).eq('guard_id', a.guard_id);
+    if (error) throw error;
+    return c.json({ success: true, message: 'Password changed.' });
+  } catch (error: any) {
+    if (error instanceof z.ZodError) return c.json({ success: false, message: error.errors[0]?.message || 'Invalid request.' }, 400);
+    return c.json({ success: false, message: 'Could not change the password.' }, 500);
+  }
+});
+
 app.post('/api/v1/auth/login', async (c) => {
   try {
     const { employee_code, password, device_id } = loginSchema.parse(await c.req.json())
@@ -765,7 +850,13 @@ app.post('/api/v1/auth/login', async (c) => {
       return c.json({ error_code: 'TOO_MANY_ATTEMPTS', message: `Too many failed attempts. Try again in ${Math.ceil(lockedFor / 60)} minute(s).` }, 429)
     }
 
-    const { data: guard } = await supabase.from('guards').select('*').eq('employee_code', employee_code).maybeSingle()
+    let { data: guard } = await supabase.from('guards').select('*').eq('employee_code', employee_code).maybeSingle()
+    if (!guard) {
+      // Not found exactly: allow a different letter case ("g-101" for "G-101"). Wildcard characters are escaped.
+      const like = employee_code.trim().replace(/[\\%_]/g, (ch) => '\\' + ch)
+      const { data: ci } = await supabase.from('guards').select('*').ilike('employee_code', like).limit(2)
+      if (ci && ci.length === 1) guard = ci[0] // two codes that differ only by case: stay ambiguous, refuse
+    }
     // Always run a hash so response time doesn't reveal whether the account exists.
     const pw = await verifyPassword(password, guard?.password_hash ?? 'pbkdf2$100000$AAAAAAAAAAAAAAAAAAAAAA==$AAAA')
     if (!guard || guard.is_active === false || guard.is_guest === true || !pw.ok) {
@@ -779,6 +870,7 @@ app.post('/api/v1/auth/login', async (c) => {
     }
 
     const ctx = await buildAuthContext(supabase, guard, loadUserPerms)
+    const webConsole = ctx.tier === 'USER' ? await webSupervisorOk(supabase, { tier: 'USER', guard_id: guard.guard_id }) : false // PHASE13_SUPERVISOR_WEB
     if (ctx.tier !== 'SUPER_ADMIN' && !ctx.tenant_active) {
       return c.json({ error_code: 'TENANT_INACTIVE', message: 'Your organization is not active.' }, 403)
     }
@@ -807,6 +899,7 @@ app.post('/api/v1/auth/login', async (c) => {
         tenant_id: ctx.tenant_id,
         is_platform_super_admin: ctx.tier === 'SUPER_ADMIN',
         is_super_admin: ctx.tier !== 'USER', // legacy flag kept for older clients: "can use admin console"
+        web_console: webConsole,
         site_location: guard.site_location || 'Main Plant',
         assigned_round_id: guard.assigned_round_id || null,
         assigned_round_ids: guard.assigned_round_ids || [],
@@ -825,13 +918,13 @@ app.post('/api/v1/auth/login', async (c) => {
 // ==========================================
 // 2. PATROL SCANS API
 // ==========================================
-interface CheckpointRow { checkpoint_id: string; lat: any; lng: any; qr_payload: string | null; tenant_id: string | null }
+interface CheckpointRow { checkpoint_id: string; lat: any; lng: any; qr_payload: string | null; tenant_id: string | null; round_id?: string | null }
 
 /** The checkpoint must exist AND belong to the caller's organization. */
 async function loadCheckpointForScan(supabase: any, auth: AuthContext, checkpointId: string): Promise<CheckpointRow | null> {
   const { data: cp } = await supabase
     .from('checkpoints')
-    .select('checkpoint_id, lat, lng, qr_payload, tenant_id')
+    .select('checkpoint_id, lat, lng, qr_payload, tenant_id, round_id')
     .eq('checkpoint_id', checkpointId)
     .maybeSingle()
   if (!cp) return null
@@ -900,7 +993,7 @@ app.post('/api/v1/scans', async (c) => {
     const body = await c.req.json();
     const {
       client_scan_id, checkpoint_id, qr_lat, qr_lng, signature,
-      guard_lat, guard_lng, uptime_seconds, selfie_url, location_photo_url, photo_url
+      guard_lat, guard_lng, uptime_seconds, selfie_url, location_photo_url, photo_url, queued_for_seconds
     } = scanSchema.parse(body);
 
     const supabase = getSupabase(c.env);
@@ -913,6 +1006,18 @@ app.post('/api/v1/scans', async (c) => {
     }
     if (!isGuardNearCheckpoint(c.env, cp, guard_lat, guard_lng)) {
       return c.json({ success: false, message: 'You are too far from this checkpoint to record a scan.' }, 403);
+    }
+
+    // PHASE14_DUP_SCAN: the same guard scanning the same checkpoint again within 2 minutes is one visit, not two.
+    if (!(queued_for_seconds && queued_for_seconds > 30)) {
+      const { data: recentSame } = await supabase.from('scans').select('*')
+        .eq('guard_id', guard_id).eq('checkpoint_id', cp.checkpoint_id)
+        .gte('scan_time', new Date(Date.now() - 120000).toISOString())
+        .neq('client_scan_id', client_scan_id)
+        .order('scan_time', { ascending: false }).limit(1);
+      if (recentSame && recentSame.length > 0) {
+        return c.json({ success: true, duplicate: true, verification: recentSame[0], route_completed: false });
+      }
     }
 
     const origin = new URL(c.req.url).origin;
@@ -940,16 +1045,20 @@ app.post('/api/v1/scans', async (c) => {
     await supabase
       .from('scans')
       .update({
+        round_id: (cp as any).round_id ?? c.req.param('round_id') ?? null,
         selfie_url: finalSelfieUrl,
         location_photo_url: finalLocationUrl,
         guard_lat: guard_lat,
         guard_lng: guard_lng,
-        tenant_id: cp.tenant_id
+        tenant_id: cp.tenant_id,
+        ...(queued_for_seconds && queued_for_seconds > 30 ? { scan_time: new Date(Date.now() - queued_for_seconds * 1000).toISOString() } : {})
       })
       .eq('client_scan_id', client_scan_id)
       .eq('guard_id', guard_id); // can only touch your own scan
 
     let routeCompleted = false;
+    let autoCompleteError: string | null = null;
+    try {
     if (cp.round_id) {
       const rb = await computeRouteBoard(supabase, c.env, cp.tenant_id || auth.tenant_id, guard_id, cp.round_id);
       const rItem = rb[0];
@@ -970,19 +1079,27 @@ app.post('/api/v1/scans', async (c) => {
             paused_seconds: (s.paused_seconds || 0) + pausedExtraSeconds(s),
           }).eq('id', s.id);
           if (cp.tenant_id || auth.tenant_id) {
-            c.executionCtx.waitUntil(dispatchRouteCompletionReport(c.env, cp.tenant_id || auth.tenant_id, guard_id, s, doneAt));
+            c.executionCtx.waitUntil(dispatchRouteCompletionReport(c.env, (cp.tenant_id || auth.tenant_id) as string, guard_id, s, doneAt));
           }
           routeCompleted = true;
         }
       }
     }
-    return c.json({ success: true, verification: data, route_completed: routeCompleted });
+    } catch (acErr: any) {
+      // The scan is ALREADY saved. A problem in this optional extra step must not turn a good scan into an error.
+      autoCompleteError = String(acErr?.message || acErr?.code || JSON.stringify(acErr) || 'unknown').slice(0, 300);
+      console.error('route auto-complete failed (scan was saved):', autoCompleteError);
+    }
+    const showDetail = (c.env as any).ENVIRONMENT !== 'production';
+    return c.json({ success: true, verification: data, route_completed: routeCompleted, ...(autoCompleteError && showDetail ? { auto_complete_error: autoCompleteError } : {}) });
 
-  } catch (error) {
+  } catch (error: any) {
     if (error instanceof z.ZodError) {
       return c.json({ success: false, message: 'Invalid data format' }, 400);
     }
-    return c.json({ success: false, message: errMsg(error, 'Server error') }, 500);
+    const detail = String(error?.message || error?.code || (typeof error === 'string' ? error : '') || '').slice(0, 200);
+    const showDetail = (c.env as any).ENVIRONMENT !== 'production';
+    return c.json({ success: false, message: errMsg(error, 'Server error') + (showDetail && detail ? ` [${detail}]` : '') }, 500);
   }
 });
 
@@ -1037,12 +1154,18 @@ app.get('/api/v1/rounds/:id/scans', async (c) => {
 
     const checkpointIds = checkpoints.map((cp) => cp.checkpoint_id);
 
+    const targetRoundId = c.req.param('id');
     let scans: any[] = [];
-    if (checkpointIds.length > 0) {
-      const { data: scanRecords, error: scanError } = await supabase
-        .from('scans')
-        .select('*')
-        .in('checkpoint_id', checkpointIds)
+    if (targetRoundId || checkpointIds.length > 0) {
+      let scanQuery = supabase.from('scans').select('*');
+      if (targetRoundId && checkpointIds.length > 0) {
+        scanQuery = scanQuery.or(`round_id.eq.${targetRoundId},checkpoint_id.in.(${checkpointIds.join(',')})`);
+      } else if (targetRoundId) {
+        scanQuery = scanQuery.eq('round_id', targetRoundId);
+      } else {
+        scanQuery = scanQuery.in('checkpoint_id', checkpointIds);
+      }
+      const { data: scanRecords, error: scanError } = await scanQuery
         .order('scan_time', { ascending: true });
 
       if (!scanError && scanRecords) {
@@ -1085,29 +1208,79 @@ app.post('/api/v1/patrols/session/start', async (c) => {
     const { round_id, lat, lng } = await c.req.json();
     const supabase = getSupabase(c.env);
 
-    await supabase
+    const tenantId = c.get('auth').tenant_id;
+
+    // Lock route if another guard currently holds an ACTIVE or PAUSED session
+    const { data: otherActive } = await supabase
       .from('patrol_sessions')
-      .update({ status: 'COMPLETED', end_time: new Date().toISOString() })
+      .select('id, guard_id, status')
+      .eq('round_id', round_id)
+      .in('status', ['ACTIVE', 'PAUSED'])
+      .or('completed_route.is.null,completed_route.eq.false')
+      .neq('guard_id', guard_id)
+      .order('start_time', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (otherActive?.id) {
+      return c.json({
+        success: false,
+        message: 'This route is currently in progress by another guard until completed or ended.'
+      }, 409);
+    }
+
+    // Reuse existing ACTIVE/PAUSED session for this guard + route so back/reopen never creates duplicates
+    const { data: myOpenSessions } = await supabase
+      .from('patrol_sessions')
+      .select('*')
       .eq('guard_id', guard_id)
       .eq('round_id', round_id)
-      .eq('status', 'ACTIVE');
+      .in('status', ['ACTIVE', 'PAUSED'])
+      .or('completed_route.is.null,completed_route.eq.false')
+      .order('start_time', { ascending: false });
 
-    const { data: session, error } = await supabase
-      .from('patrol_sessions')
-      .insert([{
-        round_id,
-        guard_id,
-        tenant_id: c.get('auth').tenant_id,
-        status: 'ACTIVE',
-        start_time: new Date().toISOString(),
-        last_lat: lat,
-        last_lng: lng,
-        last_ping_at: new Date().toISOString()
-      }])
-      .select()
-      .single();
+    let session = myOpenSessions?.[0] || null;
+    if (session?.id) {
+      if ((myOpenSessions?.length || 0) > 1) {
+        const extraIds = (myOpenSessions || []).slice(1).map((s: any) => s.id);
+        await supabase
+          .from('patrol_sessions')
+          .update({ status: 'ENDED_EARLY', end_time: new Date().toISOString(), ended_reason: 'OTHER', ended_note: 'Consolidated duplicate open session' })
+          .in('id', extraIds);
+      }
+      const { data: updatedSession } = await supabase
+        .from('patrol_sessions')
+        .update({
+          status: 'ACTIVE',
+          paused_at: null,
+          last_lat: lat ?? session.last_lat,
+          last_lng: lng ?? session.last_lng,
+          last_ping_at: new Date().toISOString()
+        })
+        .eq('id', session.id)
+        .select()
+        .single();
+      if (updatedSession) session = updatedSession;
+    } else {
+      const { data: insertedSession, error: insertError } = await supabase
+        .from('patrol_sessions')
+        .insert([{
+          round_id,
+          guard_id,
+          tenant_id: tenantId,
+          status: 'ACTIVE',
+          completed_route: false,
+          start_time: new Date().toISOString(),
+          last_lat: lat,
+          last_lng: lng,
+          last_ping_at: new Date().toISOString()
+        }])
+        .select()
+        .single();
+      if (insertError) throw insertError;
+      session = insertedSession;
+    }
 
-    if (error) throw error;
 
     if (lat && lng) {
       await supabase.from('patrol_breadcrumbs').insert([{
@@ -1176,12 +1349,12 @@ app.post('/api/v1/patrols/session/ping', async (c) => {
 app.get('/api/v1/rounds/:id/live-trail', async (c) => {
   try {
     const roundId = c.req.param('id');
+    const sessionId = (c.req.query('session_id') || '').trim();
     const supabase = getSupabase(c.env);
 
-    const { data: session } = await supabase
-      .from('patrol_sessions')
-      .select('*')
-      .eq('round_id', roundId)
+    let sessionQuery = supabase.from('patrol_sessions').select('*').eq('round_id', roundId);
+    if (sessionId) sessionQuery = sessionQuery.eq('id', sessionId);
+    const { data: session } = await sessionQuery
       .order('start_time', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -1246,6 +1419,12 @@ app.post('/api/v1/patrols/sync', async (c) => {
         results.push({ client_scan_id: clientScanId, status: 'failed', reason: 'Outside checkpoint range' });
         continue;
       }
+      // PHASE2: work-zone policy for queued (offline) scans, judged by where the scan was taken.
+      const syncZone = await geofenceDecide(c, supabase, auth, (Number.isFinite(Number(scan.guard_lat)) && Number.isFinite(Number(scan.guard_lng))) ? { lat: Number(scan.guard_lat), lng: Number(scan.guard_lng), is_mocked: scan.is_mocked === true } : null, 'patrols/sync');
+      if (syncZone.block) {
+        results.push({ client_scan_id: clientScanId, status: 'failed', reason: syncZone.decision.message || 'Outside work zone' });
+        continue;
+      }
 
       const selfieUrl = (await storeImage(c.env.R2_BUCKET, origin, 'scans', 'selfie', scan.selfie_url)) || '';
       const locationUrl = (await storeImage(c.env.R2_BUCKET, origin, 'scans', 'location', scan.location_photo_url)) || '';
@@ -1271,6 +1450,7 @@ app.post('/api/v1/patrols/sync', async (c) => {
       await supabase
         .from('scans')
         .update({
+          round_id: (cp as any).round_id ?? c.req.param('round_id') ?? null,
           selfie_url: selfieUrl,
           location_photo_url: locationUrl,
           guard_lat: scan.guard_lat,
@@ -1416,7 +1596,7 @@ app.get('/api/v1/rounds', async (c) => {
       applyTenant(supabase.from('rounds').select('*'), scopeTenant(c)).order('created_at', { ascending: false }),
       applyTenant(supabase.from('checkpoints').select('checkpoint_id, round_id, name, lat, lng, qr_payload, sequence_order'), scopeTenant(c)).order('sequence_order', { ascending: true }).order('name', { ascending: true }),
       applyTenant(supabase.from('guards').select('*'), scopeTenant(c)),
-      applyTenant(supabase.from('patrol_sessions').select('id, round_id, guard_id, status, start_time, last_lat, last_lng, last_ping_at').in('status', ['ACTIVE', 'PAUSED']).order('start_time', { ascending: false }), scopeTenant(c))
+      supabase.from('patrol_sessions').select('id, round_id, guard_id, status, start_time, end_time, completed_route, ended_reason, ended_note, last_lat, last_lng, last_ping_at').or('status.in.(ACTIVE,PAUSED,COMPLETED,ENDED,ENDED_EARLY),completed_route.eq.true').order('start_time', { ascending: false }).limit(500)
     ]);
 
     if (roundsRes.error) return c.json({ success: false, message: errMsg(roundsRes.error) }, 500);
@@ -1425,7 +1605,9 @@ app.get('/api/v1/rounds', async (c) => {
     const rounds = roundsRes.data || [];
     const checkpoints = cpRes.data || [];
     const guards = guardsRes.data || [];
-    const activeSessions = sessionsRes.data || [];
+    const allSessions = sessionsRes.data || [];
+    const activeSessions = allSessions.filter((s: any) => (s.status === 'ACTIVE' || s.status === 'PAUSED') && !s.completed_route);
+    const completedSessions = allSessions.filter((s: any) => s.completed_route === true || s.status === 'COMPLETED' || s.status === 'ENDED' || s.status === 'ENDED_EARLY');
     const guardById = new Map(guards.map((g: any) => [g.guard_id || g.id, g]));
 
     const roundsWithCheckpoints = rounds.map((round) => {
@@ -1460,8 +1642,26 @@ app.get('/api/v1/rounds', async (c) => {
     const enrichedRounds = roundsWithCheckpoints.map((r: any) => {
       const s = activeSessions.find((sess: any) => sess.round_id === r.id);
       const g: any = s ? guardById.get(s.guard_id) : null;
+      const doneList = completedSessions
+        .filter((cs: any) => cs.round_id === r.id)
+        .map((cs: any) => {
+          const cg: any = guardById.get(cs.guard_id);
+          return {
+            id: cs.id,
+            guard_id: cs.guard_id,
+            guard_name: cg?.full_name || cg?.name || 'Assigned Guard',
+            guard_code: cg?.employee_code || '',
+            status: cs.status,
+            start_time: cs.start_time,
+            end_time: cs.end_time || cs.last_ping_at || cs.start_time,
+            completed_route: cs.completed_route === true || cs.status === 'COMPLETED',
+            ended_reason: cs.ended_reason || null,
+            ended_note: cs.ended_note || null,
+          };
+        });
       return {
         ...r,
+        completed_sessions: doneList,
         active_session: s ? {
           ...s,
           guard_name: g?.full_name || g?.name || 'Active Guard',
@@ -1584,6 +1784,18 @@ app.delete('/api/v1/rounds/:id', async (c) => {
 app.get('/api/v1/guards', async (c) => {
   try {
     const supabase = getSupabase(c.env);
+    if (c.get('auth').tier === 'USER') {
+      // PHASE13_SUPERVISOR_WEB: a web supervisor only gets who can be chosen as a responder (no emails, phones, permissions)
+      const [gr, extMap] = await Promise.all([
+        applyTenant(supabase.from('guards').select('guard_id, full_name, role, assigned_plants, is_active, tenant_id'), scopeTenant(c)).eq('tier', 'USER'),
+        getGuardExtendedProfilesMap(supabase),
+      ]);
+      const slim = (gr.data || []).filter((g: any) => g.is_active !== false).map((g: any) => ({
+        guard_id: g.guard_id, full_name: g.full_name, role: g.role, tenant_id: g.tenant_id, is_active: true, tier: 'USER',
+        assigned_plants: Array.isArray(g.assigned_plants) && g.assigned_plants.length > 0 ? g.assigned_plants : (extMap[g.guard_id]?.assigned_plants || []),
+      }));
+      return c.json({ success: true, guards: slim, tenants: [] });
+    }
     
     const [guardsRes, roundsRes, extProfilesMap] = await Promise.all([
       (() => {
@@ -1646,13 +1858,14 @@ app.get('/api/v1/guards', async (c) => {
         created_at: g.created_at,
         reporting_to: g.reporting_to,
         assigned_plants: uniquePlants,
+        limit_to_plants: ext.limit_to_plants === true,
+        web_console: ext.web_console === true,
         assigned_round_id: uniqueRoundIds[0] || null,
         assigned_round_ids: uniqueRoundIds.filter((id) => roundsMap.has(id)), // never report deleted routes
         rounds: assignedRounds[0] || null,
         assigned_rounds: assignedRounds,
         tier: g.tier,
         is_guest: g.is_guest === true,
-        selfie_url: g.selfie_url || ext.selfie_url || null,
         selfie_url: g.selfie_url || ext.selfie_url || null,
         tenant_name: tenantNames.get(g.tenant_id) || null,
         app_permissions: callerAuth.tier === 'SUPER_ADMIN' ? hybrid.permissions : resolveAccess(callerAuth.tenant_features, hybrid.permissions).active_permissions,
@@ -1734,6 +1947,8 @@ app.patch('/api/v1/access-control/guards/:id', async (c) => {
   try {
     const a = c.get('auth')
     const supabase = getSupabase(c.env)
+    // RAKSHAK_DELEGATED_ACCESS_SAVE_V1
+    const rawBody = await c.req.json().catch(() => ({}));
     const { data: target } = await supabase.from('guards').select('guard_id, full_name, role, tier, tenant_id').eq('guard_id', c.req.param('id')).maybeSingle()
     if (!target || (a.tier !== 'SUPER_ADMIN' && (target.tenant_id !== a.tenant_id || target.tier !== 'USER'))) {
       return c.json({ success: false, message: 'Not Found' }, 404)
@@ -1748,6 +1963,16 @@ app.patch('/api/v1/access-control/guards/:id', async (c) => {
 
     const hybrid = await resolveEffectivePermissions(supabase, target.role || 'Guard', overrides)
     const final = resolveAccess(await rawTenantFeatures(supabase, target.tenant_id), hybrid.permissions)
+    const extraGuardUpdates: Record<string, any> = {};
+    if (rawBody && typeof rawBody.module_access === 'object' && rawBody.module_access !== null) {
+      extraGuardUpdates.module_access = rawBody.module_access;
+    }
+    if (a.tier === 'SUPER_ADMIN' && Array.isArray(rawBody?.delegated_admin_modules)) {
+      extraGuardUpdates.delegated_admin_modules = rawBody.delegated_admin_modules.map(String);
+    }
+    if (Object.keys(extraGuardUpdates).length > 0) {
+      await supabase.from('guards').update(extraGuardUpdates).eq('guard_id', target.guard_id);
+    }
     return c.json({
       success: true,
       guard_id: target.guard_id,
@@ -1826,7 +2051,7 @@ app.post('/api/v1/guest/register', async (c) => {
     if ((await isLoginLocked(supabase, codeKey)) > 0) return c.json({ success: false, message: 'Too many wrong codes. Try again later.' }, 429);
     if (!safeEqual(input.join_code.trim().toUpperCase(), String(tenant.guest_join_code).trim().toUpperCase())) {
       await recordLoginFailure(supabase, codeKey, 8);
-      return c.json({ success: false, message: 'Wrong site code.' }, 403);
+      return c.json({ success: false, message: 'Unable to complete registration. Please contact your site administrator.' }, 403);
     }
 
     const origin = new URL(c.req.url).origin;
@@ -1838,7 +2063,7 @@ app.post('/api/v1/guest/register', async (c) => {
     let guard: any = existing.data;
 
     if (guard) {
-      if (guard.is_active === false) return c.json({ success: false, message: 'This number has been blocked by your administrator.' }, 403);
+      if (guard.is_active === false) return c.json({ success: false, message: 'Unable to complete registration. Please contact your site administrator.' }, 403);
       await supabase.from('guards').update({ full_name: input.full_name, selfie_url: selfieUrl, last_device_id: input.device_id || null }).eq('guard_id', guard.guard_id);
     } else {
       const base: Record<string, any> = {
@@ -1955,7 +2180,7 @@ function currentShift(env: Bindings, shifts: ShiftDef[], nowMs = Date.now()): Sh
   return shiftWindows(env, shifts).find((w) => w.startMs <= nowMs && nowMs < w.endMs) || null;
 }
 
-const SESSION_COLS = 'id, round_id, guard_id, status, completed_route, start_time, end_time, ended_reason, paused_at, pause_reason';
+const SESSION_COLS = 'id, round_id, guard_id, status, completed_route, start_time, end_time, ended_reason, paused_at, pause_reason, last_ping_at';
 
 async function computeRouteBoard(supabase: any, env: Bindings, tenant: string | null | undefined, viewerGuardId: string | null, onlyRoundId?: string) {
   const nowMs = Date.now();
@@ -1984,10 +2209,13 @@ async function computeRouteBoard(supabase: any, env: Bindings, tenant: string | 
 
   const cycleStarts = new Map<string, number>(rounds.map((r) => [r.id, cycleStartMs(env, r, nowMs)] as [string, number]));
   const minCycle = Math.min(...cycleStarts.values());
+  // PHASE14_RUN_PINS_CYCLE: a walk that began before the current cycle keeps its own scans, so look back to where open runs began
+  const openStarts = (openRes.data || []).map((x: any) => new Date(x.start_time).getTime()).filter((n: number) => Number.isFinite(n));
+  const scanFrom = Math.min(minCycle, ...openStarts);
   let scans: any[] = [];
   if (cps.length > 0) {
     const { data } = await supabase.from('scans').select('checkpoint_id, guard_id, scan_time')
-      .in('checkpoint_id', cps.map((x) => x.checkpoint_id)).gte('scan_time', new Date(minCycle).toISOString()).limit(5000);
+      .in('checkpoint_id', cps.map((x) => x.checkpoint_id)).gte('scan_time', new Date(scanFrom).toISOString()).limit(5000);
     scans = data || [];
   }
 
@@ -2005,18 +2233,38 @@ async function computeRouteBoard(supabase: any, env: Bindings, tenant: string | 
     const rCps = cps.filter((x) => x.round_id === r.id);
     const cpIds = new Set(rCps.map((x) => x.checkpoint_id));
 
+    const rSess = sessions.filter((s) => s.round_id === r.id);
+
+    // PHASE14_RUN_PINS_CYCLE: where does "this cycle's" counting start?
+    //  1) a walk that began in an earlier cycle and ended inside this one used up the scans up to its end -> start after it
+    //  2) a walk that began in an earlier cycle and is STILL going keeps its own scans -> start where it began
+    let effStart = cStart;
+    for (const s of rSess) {
+      if ((s.completed_route || s.status === 'ENDED_EARLY') && ms(s.start_time) < cStart && ms(s.end_time) >= cStart) effStart = Math.max(effStart, ms(s.end_time));
+    }
+    const RUN_ALIVE_MS = 90 * MIN_MS;
+    for (const s of rSess) {
+      if (s.completed_route || ms(s.start_time) >= effStart) continue;
+      let alive = s.status === 'PAUSED';
+      if (!alive && s.status === 'ACTIVE') {
+        let last = Math.max(ms(s.last_ping_at), ms(s.start_time));
+        for (const x of scans) if (x.guard_id === s.guard_id && cpIds.has(x.checkpoint_id)) { const t = ms(x.scan_time); if (t >= ms(s.start_time) && t > last) last = t; }
+        alive = last >= nowMs - RUN_ALIVE_MS;
+      }
+      if (alive) effStart = Math.min(effStart, ms(s.start_time));
+    }
+
     // Latest scan of each checkpoint inside THIS cycle, by anyone.
     const scanned = new Map<string, { guard_id: string; at: string }>();
     for (const s of scans) {
-      if (!cpIds.has(s.checkpoint_id) || ms(s.scan_time) < cStart) continue;
+      if (!cpIds.has(s.checkpoint_id) || ms(s.scan_time) < effStart) continue;
       const prev = scanned.get(s.checkpoint_id);
       if (!prev || s.scan_time > prev.at) scanned.set(s.checkpoint_id, { guard_id: s.guard_id, at: s.scan_time });
     }
     const total = rCps.length;
     const progress = scanned.size;
 
-    const rSess = sessions.filter((s) => s.round_id === r.id);
-    const doneSession = rSess.filter((s) => s.completed_route && ms(s.end_time) >= cStart).sort((x, y) => String(y.end_time).localeCompare(String(x.end_time)))[0];
+    const doneSession = rSess.filter((s) => s.completed_route && ms(s.end_time) >= cStart && ms(s.start_time) >= cStart).sort((x, y) => String(y.end_time).localeCompare(String(x.end_time)))[0];
     const active = rSess.filter((s) => s.status === 'ACTIVE' && !s.completed_route);
     const paused = rSess.filter((s) => s.status === 'PAUSED');
     const ended = rSess.filter((s) => s.status === 'ENDED_EARLY' && ms(s.end_time) >= cStart).sort((x, y) => String(y.end_time).localeCompare(String(x.end_time)))[0];
@@ -2066,12 +2314,14 @@ app.get('/api/v1/field/routes', async (c) => {
       loadTenantConfig(supabase, a.tenant_id),
     ]);
     const shift = currentShift(c.env, parseShifts(cfg['DAILY_REPORT_SHIFTS']));
-    let plants: string[] = ['Test - P1', 'Test2 - P2'];
-    try {
-      const plantRows = await ensureTenantPlants(supabase, a.tenant_id);
-      const activeNames = plantRows.filter((p: any) => p.is_active !== false).map((p: any) => p.name);
-      if (activeNames.length > 0) plants = activeNames;
-    } catch {}
+    // PHASE12_INCIDENT_APPS: only this industry's real plants, and none at all when plant routing is switched off
+    let plants: string[] = [];
+    if (incidentRouting(a).plants) {
+      try {
+        const plantRows = await ensureTenantPlants(supabase, a.tenant_id);
+        plants = plantRows.filter((p: any) => p.is_active !== false).map((p: any) => p.name);
+      } catch {}
+    }
     return c.json({
       success: true,
       routes: board,
@@ -2099,6 +2349,48 @@ app.post('/api/v1/field/runs/start', async (c) => {
     }
     if (route.my_run) {
       return c.json({ success: true, session_id: route.my_run.session_id, status: route.my_run.status, resumed: true });
+    }
+
+    // Lock route while another guard has an ACTIVE or PAUSED session
+    const { data: otherGuardSession } = await supabase
+      .from('patrol_sessions')
+      .select('id, guard_id, status')
+      .eq('tenant_id', a.tenant_id)
+      .eq('round_id', round_id)
+      .in('status', ['ACTIVE', 'PAUSED'])
+      .or('completed_route.is.null,completed_route.eq.false')
+      .neq('guard_id', a.guard_id)
+      .order('start_time', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (otherGuardSession?.id) {
+      return c.json({
+        success: false,
+        message: 'This route is currently in progress by another guard until completed or ended.'
+      }, 409);
+    }
+
+    const { data: existingSessions } = await supabase
+      .from('patrol_sessions')
+      .select('id, status')
+      .eq('tenant_id', a.tenant_id)
+      .eq('round_id', round_id)
+      .eq('guard_id', a.guard_id)
+      .in('status', ['ACTIVE', 'PAUSED'])
+      .or('completed_route.is.null,completed_route.eq.false')
+      .order('start_time', { ascending: false });
+
+    const existingSession = existingSessions?.[0] || null;
+    if (existingSession?.id) {
+      if ((existingSessions?.length || 0) > 1) {
+        const extraIds = (existingSessions || []).slice(1).map((s: any) => s.id);
+        await supabase
+          .from('patrol_sessions')
+          .update({ status: 'ENDED_EARLY', end_time: new Date().toISOString(), ended_reason: 'OTHER', ended_note: 'Consolidated duplicate open session' })
+          .in('id', extraIds);
+      }
+      return c.json({ success: true, session_id: existingSession.id, status: existingSession.status, resumed: true });
     }
 
     const { data: session, error } = await supabase.from('patrol_sessions').insert([{
@@ -2267,7 +2559,8 @@ async function dispatchRouteCompletionReport(
         if (ok) recipSet.add(ok);
       }
     }
-    const recipients = [...recipSet];
+    const mail = await resolveMailGroups(supabase, tenantId, schedules.route_completion as MailRule, [...recipSet]);
+    const recipients = mail.to;
     if (recipients.length === 0) return;
 
     // Reverse-geocode the route center coordinate via OpenStreetMap Nominatim so the report displays the real street/area name
@@ -2462,7 +2755,7 @@ async function dispatchRouteCompletionReport(
     const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
     const filename = `Route_Completed_${roundName.replace(/[^a-zA-Z0-9]/g, '_')}_${(guard.full_name || 'Guard').replace(/[^a-zA-Z0-9]/g, '_')}_${dateStr}.xlsx`;
 
-    const res = await sendTenantEmail(env, tenantId, recipients, subject, html, {
+    const res = await sendReportEmail(env, tenantId, mail, subject, html, {
       filename,
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       contentBase64: excelBase64,
@@ -2475,7 +2768,7 @@ async function dispatchRouteCompletionReport(
       report_date: dateStr,
       status: res.ok ? 'SENT' : 'FAILED',
       error: res.error || null,
-      recipients: recipients.join(', '),
+      recipients: mailLogText(mail),
       sent_at: res.ok ? new Date().toISOString() : null,
     });
   } catch (err) {
@@ -2552,7 +2845,7 @@ app.post('/api/v1/rounds/renew-all', async (c) => {
 // Runs that were left open for far too long are closed by the scheduler so the board never shows ghosts.
 async function closeStaleRuns(env: Bindings) {
   const supabase = getSupabase(env);
-  const cutoff = new Date(Date.now() - 16 * 3600000).toISOString();
+  const cutoff = new Date(Date.now() - 8 * 3600000).toISOString();
   await supabase.from('patrol_sessions')
     .update({ status: 'ENDED_EARLY', end_time: new Date().toISOString(), ended_reason: 'AUTO_CLOSED', paused_at: null })
     .in('status', ['ACTIVE', 'PAUSED']).lt('start_time', cutoff);
@@ -2678,6 +2971,15 @@ interface EmailAttachment {
   filename: string;
   contentType: string;
   contentBase64: string;
+  also?: EmailAttachment[]; // more files in the same mail (PHASE14_REPORT_PDF)
+}
+
+function attachmentParts(boundary: string, att: EmailAttachment): string[] {
+  const out: string[] = [];
+  for (const a of [att, ...(att.also || [])]) {
+    out.push(`--${boundary}`, `Content-Type: ${a.contentType}; name="${a.filename}"`, 'Content-Transfer-Encoding: base64', `Content-Disposition: attachment; filename="${a.filename}"`, '', chunkBase64(a.contentBase64), '');
+  }
+  return out;
 }
 
 function chunkBase64(str: string, size = 76): string {
@@ -2689,11 +2991,278 @@ function chunkBase64(str: string, size = 76): string {
 }
 
 
+
+function resolveEmailProvider(cfg: Record<string, string>): 'SMTP' | 'GMAIL_OAUTH' {
+  const explicit = String(cfg['EMAIL_PROVIDER'] || '').trim().toUpperCase();
+  if (explicit === 'SMTP' || explicit === 'OFFICE365' || explicit === 'CUSTOM_SMTP') return 'SMTP';
+  if (explicit === 'GMAIL_OAUTH' || explicit === 'OAUTH') return 'GMAIL_OAUTH';
+  if (String(cfg['SMTP_HOST'] || '').trim()) return 'SMTP';
+  return 'GMAIL_OAUTH';
+}
+
+async function sendViaSmtp(
+  cfg: Record<string, string>,
+  params: {
+    to: string[];
+    subject: string;
+    html: string;
+    senderName?: string;
+    senderEmail?: string;
+    attachment?: EmailAttachment;
+    cc?: string[];
+    bcc?: string[];
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  const host = String(cfg['SMTP_HOST'] || '').trim();
+  const port = Number(String(cfg['SMTP_PORT'] || '587').trim()) || 587;
+  const user = String(cfg['SMTP_USER'] || '').trim();
+  const pass = String(cfg['SMTP_PASS'] || '');
+  const modeRaw = String(cfg['SMTP_SECURE'] || (port === 465 ? 'ssl' : 'starttls')).trim().toLowerCase();
+  const useImplicitTls = modeRaw === 'ssl' || modeRaw === 'tls' || modeRaw === 'on' || port === 465;
+  const useStartTls = !useImplicitTls && (modeRaw === 'starttls' || port === 587);
+
+  const envelopeFrom = String(params.senderEmail || cfg['SMTP_FROM_EMAIL'] || user || cfg['GMAIL_SENDER_EMAIL'] || cfg['MANAGER_EMAIL'] || '').trim();
+  if (!host) return { ok: false, error: 'SMTP Host is required.' };
+  if (!envelopeFrom) return { ok: false, error: 'SMTP Sender / From Email is required.' };
+  if (!params.to.length) return { ok: false, error: 'No recipients provided.' };
+
+  const displayName = String(params.senderName || cfg['GMAIL_SENDER_NAME'] || '').trim();
+  const fromHeader = displayName
+    ? `From: =?utf-8?B?${utf8ToBase64(displayName)}?= <${envelopeFrom}>`
+    : `From: <${envelopeFrom}>`;
+
+  let mimeBody = '';
+  if (params.attachment) {
+    const boundary = '----=_Part_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
+    const htmlBase64 = chunkBase64(utf8ToBase64(params.html));
+    mimeBody = [
+      fromHeader,
+      ...mailHeaderLines(params.to, params.cc, params.bcc, false),
+      `Subject: =?utf-8?B?${utf8ToBase64(params.subject)}?=`,
+      'MIME-Version: 1.0',
+      `Content-Type: multipart/mixed; boundary="${boundary}"`,
+      '',
+      `--${boundary}`,
+      'Content-Type: text/html; charset=utf-8',
+      'Content-Transfer-Encoding: base64',
+      '',
+      htmlBase64,
+      '',
+      ...attachmentParts(boundary, params.attachment),
+      `--${boundary}--`,
+    ].join('\r\n');
+  } else {
+    mimeBody = [
+      fromHeader,
+      ...mailHeaderLines(params.to, params.cc, params.bcc, false),
+      `Subject: =?utf-8?B?${utf8ToBase64(params.subject)}?=`,
+      'MIME-Version: 1.0',
+      'Content-Type: text/html; charset=utf-8',
+      'Content-Transfer-Encoding: base64',
+      '',
+      chunkBase64(utf8ToBase64(params.html)),
+    ].join('\r\n');
+  }
+
+  // Dot-stuffing per RFC 5321 Section 4.5.2
+  const dataLines = mimeBody.split('\r\n').map((line) => (line.startsWith('.') ? '.' + line : line));
+  const payloadData = dataLines.join('\r\n') + '\r\n.\r\n';
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  let sock: any = connect(
+    { hostname: host, port },
+    { secureTransport: useImplicitTls ? 'on' : useStartTls ? 'starttls' : 'off', allowHalfOpen: false }
+  );
+
+  let reader = sock.readable.getReader();
+  let writer = sock.writable.getWriter();
+  let buf = '';
+
+  const readReply = async (expectedCodes: string[]): Promise<string> => {
+    while (true) {
+      const lines = buf.split('\r\n');
+      for (let i = 0; i < lines.length - 1; i++) {
+        const line = lines[i];
+        if (/^\d{3} /.test(line)) {
+          const code = line.slice(0, 3);
+          buf = lines.slice(i + 1).join('\r\n');
+          if (!expectedCodes.includes(code)) {
+            throw new Error(`SMTP unexpected response (${code}): ${line}`);
+          }
+          return line;
+        }
+      }
+      const { value, done } = await reader.read();
+      if (done) {
+        throw new Error(`SMTP connection closed prematurely. Last buffer: ${buf}`);
+      }
+      buf += decoder.decode(value, { stream: true });
+    }
+  };
+
+  const sendCmd = async (cmd: string, expectedCodes: string[]): Promise<string> => {
+    await writer.write(encoder.encode(cmd + '\r\n'));
+    return readReply(expectedCodes);
+  };
+
+  try {
+    await readReply(['220']);
+    await sendCmd(`EHLO rakshakapp.local`, ['250']);
+
+    if (useStartTls) {
+      await sendCmd('STARTTLS', ['220']);
+      reader.releaseLock();
+      writer.releaseLock();
+      sock = sock.startTls();
+      reader = sock.readable.getReader();
+      writer = sock.writable.getWriter();
+      buf = '';
+      await sendCmd(`EHLO rakshakapp.local`, ['250']);
+    }
+
+    if (user && pass) {
+      const authPlain = utf8ToBase64(`\0${user}\0${pass}`);
+      await sendCmd(`AUTH PLAIN ${authPlain}`, ['235']);
+    }
+
+    await sendCmd(`MAIL FROM:<${envelopeFrom}>`, ['250']);
+    for (const rcpt of [...params.to, ...(params.cc || []), ...(params.bcc || [])]) {
+      await sendCmd(`RCPT TO:<${rcpt}>`, ['250', '251']);
+    }
+    await sendCmd('DATA', ['354']);
+    await writer.write(encoder.encode(payloadData));
+    await readReply(['250']);
+    try { await sendCmd('QUIT', ['221', '250']); } catch (_) {}
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'SMTP delivery failed' };
+  } finally {
+    try { reader.releaseLock(); } catch (_) {}
+    try { writer.releaseLock(); } catch (_) {}
+    try { sock.close(); } catch (_) {}
+  }
+}
+
 function buildFromHeader(senderName?: string, senderEmail?: string): string[] {
   const name = String(senderName || "").trim();
   const email = String(senderEmail || "").trim();
   if (!name || !email) return [];
   return [`From: =?utf-8?B?${utf8ToBase64(name)}?= <${email}>`];
+}
+
+// ---------- PHASE10_MAIL_GROUPS: To / CC / BCC groups (industry lists + plant groups) ----------
+// One place decides who gets a mail. Same address is sent once only: To wins over CC, CC wins over BCC.
+type MailRule = { enabled?: boolean; emails?: string; cc?: string; bcc?: string; plants_to?: string[]; plants_cc?: string[]; plants_bcc?: string[] }
+type MailGroups = { to: string[]; cc: string[]; bcc: string[] }
+
+function splitEmails(raw: any): string[] {
+  const out: string[] = []
+  for (const e of String(raw || '').split(/[,;\s]+/)) { const ok = safeEmail(e); if (ok) out.push(ok) }
+  return out
+}
+
+function dedupeMailGroups(g: MailGroups): MailGroups {
+  const seen = new Set<string>()
+  const take = (list: string[]) => {
+    const out: string[] = []
+    for (const e of list || []) {
+      const k = String(e).trim().toLowerCase()
+      if (!k || seen.has(k)) continue
+      seen.add(k); out.push(String(e).trim())
+    }
+    return out
+  }
+  let to = take(g.to), cc = take(g.cc), bcc = take(g.bcc)
+  if (to.length === 0 && cc.length > 0) { to = cc; cc = [] }          // a mail needs at least one visible recipient
+  if (to.length === 0 && bcc.length > 0) { to = bcc; bcc = [] }
+  return { to, cc, bcc }
+}
+
+function mailHeaderLines(to: string[], cc?: string[], bcc?: string[], includeBcc = false): string[] {
+  const lines = [`To: ${to.join(', ')}`]
+  if (cc && cc.length) lines.push(`Cc: ${cc.join(', ')}`)
+  if (includeBcc && bcc && bcc.length) lines.push(`Bcc: ${bcc.join(', ')}`)   // SMTP never writes Bcc into the header
+  return lines
+}
+
+function mailLogText(m: MailGroups): string {
+  return [...m.to, ...m.cc.map((e) => `cc:${e}`), ...m.bcc.map((e) => `bcc:${e}`)].join(', ')
+}
+
+type PlantPeople = { name: string; users: string[]; to: string[]; cc: string[] }
+
+/** Everyone who belongs to a plant: assigned users that have an email address + the plant's own To/CC mail IDs. */
+async function loadPlantPeople(supabase: any, tenantId: string, plantIds: string[]): Promise<Map<string, PlantPeople>> {
+  const out = new Map<string, PlantPeople>()
+  const ids = [...new Set((plantIds || []).map((x) => String(x)).filter(Boolean))]
+  if (ids.length === 0) return out
+  let plantsRes: any = await supabase.from('plants').select('id, name, assigned_guard_ids, to_emails, cc_emails').eq('tenant_id', tenantId).in('id', ids)
+  if (plantsRes.error) plantsRes = await supabase.from('plants').select('id, name, assigned_guard_ids').eq('tenant_id', tenantId).in('id', ids)   // mail columns not created yet
+  const [guardsRes, blobRes] = await Promise.all([
+    supabase.from('guards').select('guard_id, email, assigned_plants, is_active').eq('tenant_id', tenantId),
+    supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
+  ])
+  let ext: Record<string, any> = {}
+  try { if (blobRes?.data?.key_value) ext = JSON.parse(blobRes.data.key_value) } catch (_) {}
+  for (const p of plantsRes.data || []) {
+    const wantedName = String(p.name || '').trim().toLowerCase()
+    const members = new Set((Array.isArray(p.assigned_guard_ids) ? p.assigned_guard_ids : []).map((x: any) => String(x)))
+    const users: string[] = []
+    for (const g of guardsRes.data || []) {
+      if (g.is_active === false) continue
+      const e = ext[g.guard_id] || {}
+      const names: string[] = Array.isArray(g.assigned_plants) && g.assigned_plants.length > 0 ? g.assigned_plants : (Array.isArray(e.assigned_plants) ? e.assigned_plants : [])
+      const inPlant = members.has(String(g.guard_id)) || names.some((n) => String(n || '').trim().toLowerCase() === wantedName)
+      const mail = safeEmail(g.email || e.email || '')
+      if (inPlant && mail) users.push(mail)
+    }
+    out.set(String(p.id), { name: String(p.name || ''), users, to: splitEmails(p.to_emails), cc: splitEmails(p.cc_emails) })
+  }
+  return out
+}
+
+/** Final To / CC / BCC for one report: typed mail IDs + whole plant groups, duplicates removed. */
+async function resolveMailGroups(supabase: any, tenantId: string, rule: MailRule | undefined | null, extraTo: string[] = []): Promise<MailGroups> {
+  const r: MailRule = rule || {}
+  const wanted = [...(r.plants_to || []), ...(r.plants_cc || []), ...(r.plants_bcc || [])]
+  const people = await loadPlantPeople(supabase, tenantId, wanted)
+  const fromPlants = (ids?: string[]) => (ids || []).flatMap((id) => { const p = people.get(String(id)); return p ? [...p.users, ...p.to, ...p.cc] : [] })
+  return dedupeMailGroups({
+    to: [...extraTo, ...splitEmails(r.emails), ...fromPlants(r.plants_to)],
+    cc: [...splitEmails(r.cc), ...fromPlants(r.plants_cc)],
+    bcc: [...splitEmails(r.bcc), ...fromPlants(r.plants_bcc)],
+  })
+}
+
+async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment) {
+  return sendTenantEmail(env, tenantId, m.to, subject, html, attachment, { cc: m.cc, bcc: m.bcc })
+}
+
+// PHASE14_REPORT_PDF: report mails = short message + PDF (+ the Excel that used to be attached). Falls back to the old HTML mail on any problem.
+async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment) {
+  try {
+    const cfg = await loadTenantConfig(getSupabase(env), tenantId);
+    if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
+    const sum = reportMailSummary(html);
+    const maps = await collectReportMaps(html); // the patrol route map picture, drawn into the PDF
+    const e = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const body = `<p>Hello,</p><p>${e(sum.title || subject)}${sum.sub ? '<br>' + e(sum.sub) : ''}</p>` +
+      (sum.kpis.length ? `<p>${sum.kpis.map(e).join('<br>')}</p>` : '') +
+      `<p>The full report is attached as a PDF${attachment ? ' (and as an Excel file)' : ''}.</p><p>Rakshak Security Patrol</p>`;
+    const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
+    const pdf: EmailAttachment = {
+      filename: fname + '.pdf',
+      contentType: 'application/pdf',
+      contentBase64: reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps),
+      ...(attachment ? { also: [attachment] } : {}),
+    };
+    return await sendTenantEmailTo(env, tenantId, m, subject, body, pdf);
+  } catch (err) {
+    console.error('report PDF failed, sending HTML mail instead:', err);
+    return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
+  }
 }
 
 async function sendTenantEmail(
@@ -2702,10 +3271,23 @@ async function sendTenantEmail(
   recipients: string[],
   subject: string,
   html: string,
-  attachment?: EmailAttachment
+  attachment?: EmailAttachment,
+  extra?: { cc?: string[]; bcc?: string[] }
 ): Promise<{ ok: boolean; error?: string }> {
   const supabase = getSupabase(env);
   const cfg = await loadTenantConfig(supabase, tenantId);
+  if (resolveEmailProvider(cfg) === 'SMTP') {
+    return sendViaSmtp(cfg, {
+      to: recipients,
+      subject,
+      html,
+      senderName: cfg['GMAIL_SENDER_NAME'],
+      senderEmail: cfg['SMTP_FROM_EMAIL'] || cfg['SMTP_USER'] || cfg['GMAIL_SENDER_EMAIL'] || cfg['MANAGER_EMAIL'],
+      attachment,
+      cc: extra?.cc,
+      bcc: extra?.bcc,
+    });
+  }
   const tokenResult = await getValidGmailAccessToken(supabase, cfg, `t:${tenantId}:`);
   if (!tokenResult.token) return { ok: false, error: tokenResult.error || 'Gmail is not connected for this industry.' };
   const fromHeaders = buildFromHeader(cfg['GMAIL_SENDER_NAME'], cfg['GMAIL_SENDER_EMAIL'] || cfg['MANAGER_EMAIL']);
@@ -2714,11 +3296,10 @@ async function sendTenantEmail(
   if (attachment) {
     const boundary = '----=_Part_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
     const htmlBase64 = chunkBase64(utf8ToBase64(html));
-    const attachBase64 = chunkBase64(attachment.contentBase64);
 
     mimeRaw = [
       ...fromHeaders,
-      `To: ${recipients.join(', ')}`,
+      ...mailHeaderLines(recipients, extra?.cc, extra?.bcc, true),
       `Subject: =?utf-8?B?${utf8ToBase64(subject)}?=`,
       'MIME-Version: 1.0',
       `Content-Type: multipart/mixed; boundary="${boundary}"`,
@@ -2729,20 +3310,14 @@ async function sendTenantEmail(
       '',
       htmlBase64,
       '',
-      `--${boundary}`,
-      `Content-Type: ${attachment.contentType}; name="${attachment.filename}"`,
-      'Content-Transfer-Encoding: base64',
-      `Content-Disposition: attachment; filename="${attachment.filename}"`,
-      '',
-      attachBase64,
-      '',
+      ...attachmentParts(boundary, attachment),
       `--${boundary}--`,
       ''
     ].join('\r\n');
   } else {
     mimeRaw = [
       ...fromHeaders,
-      `To: ${recipients.join(', ')}`,
+      ...mailHeaderLines(recipients, extra?.cc, extra?.bcc, true),
       `Subject: =?utf-8?B?${utf8ToBase64(subject)}?=`,
       'MIME-Version: 1.0',
       'Content-Type: text/html; charset=utf-8',
@@ -2788,7 +3363,7 @@ async function guardsActiveBetween(supabase: any, tenantId: string, wStart: stri
 // =====================================================================
 type ReportCategory = 'route_completion' | 'individual' | 'shift' | 'daily' | 'weekly' | 'monthly' | 'incident';
 
-function buildStaticRouteMapSvg(checkpoints: any[], scans: any[]): string {
+function buildStaticRouteMapSvg(checkpoints: any[], scans: any[], apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev'): string {
   const qrPts: { lat: number; lng: number; id: string; name: string }[] = [];
   const scanPts: { lat: number; lng: number; drift?: number; qrIdx: number }[] = [];
 
@@ -2839,7 +3414,7 @@ function buildStaticRouteMapSvg(checkpoints: any[], scans: any[]): string {
   const qrParam = qrPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`).join(';');
   const capParam = scanPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)},${Math.round(p.drift ?? 0)},${p.qrIdx}`).join(';');
 
-  const compositeMapUrl = `https://rakshak-api.spandangrasim.workers.dev/api/v1/public/route-map.svg?qr=${encodeURIComponent(qrParam)}&cap=${encodeURIComponent(capParam)}&z=${zoom}`;
+  const compositeMapUrl = `${apiOrigin}/api/v1/public/route-map.svg?qr=${encodeURIComponent(qrParam)}&cap=${encodeURIComponent(capParam)}&z=${zoom}`;
   const gmapsRouteUrl = `https://www.google.com/maps/search/?api=1&query=${centerLat.toFixed(6)},${centerLng.toFixed(6)}`;
 
   const pinBadgesHtml = qrPts.slice(0, 12).map((qp, idx) => {
@@ -2882,6 +3457,24 @@ function buildStaticRouteMapSvg(checkpoints: any[], scans: any[]): string {
   `;
 }
 
+// PHASE11_DAILY_WINDOW
+/** The period a SCHEDULED report covers, counted back from its send time (site time zone).
+ *  Send 09:00 -> 09:00 yesterday .. 08:59:59 today.  Send 14:00 -> 14:00 yesterday .. 13:59:59 today.
+ *  Weekly counts back 7 days and monthly 30 days from the same moment. Start is included, end is the last millisecond before the send time. */
+function scheduledReportWindow(env: Bindings, sendTime: string, kind: ReportCategory, nowMs: number): { startMs: number; endMs: number; label: string } {
+  const [h, m] = String(sendTime || '20:00').split(':').map((n) => parseInt(n, 10) || 0)
+  const off = siteOffsetMinutes(env) * MIN_MS
+  const dayStartLocal = Math.floor((nowMs + off) / 86400000) * 86400000
+  const targetMs = dayStartLocal + (h * 60 + m) * MIN_MS - off
+  const days = kind === 'weekly' ? 7 : kind === 'monthly' ? 30 : 1
+  const startMs = targetMs - days * 86400000
+  const endMs = targetMs - 1
+  const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+  const two = (n: number) => String(n).padStart(2, '0')
+  const fmt = (ms: number) => { const d = new Date(ms + off); return `${two(d.getUTCDate())} ${mon[d.getUTCMonth()]} ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}` }
+  return { startMs, endMs, label: `${fmt(startMs)} to ${fmt(endMs)}` }
+}
+
 async function generateTypedReport(
   supabase: any,
   env: Bindings,
@@ -2891,7 +3484,8 @@ async function generateTypedReport(
   customStartMs?: number,
   customEndMs?: number,
   shiftLabel?: string,
-  filterGuardId?: string
+  filterGuardId?: string,
+  windowLabel?: string
 ) {
   const nowMs = customEndMs || Date.now();
   const siteDayStartMs = new Date(startOfSiteDayISO(env)).getTime();
@@ -2903,7 +3497,7 @@ async function generateTypedReport(
 
   const startISO = new Date(startMs).toISOString();
   const endISO = new Date(nowMs).toISOString();
-  const dateLabel = `${localDate(env, startMs)}${localDate(env, startMs) !== localDate(env, nowMs) ? ' to ' + localDate(env, nowMs) : ''}`;
+  const dateLabel = windowLabel || `${localDate(env, startMs)}${localDate(env, startMs) !== localDate(env, nowMs) ? ' to ' + localDate(env, nowMs) : ''}`;
 
   const [guardsRes, roundsRes, cpsRes, sessionsRes, scansRes, incRes] = await Promise.all([
     supabase.from('guards').select('*').eq('tenant_id', tenantId),
@@ -3177,6 +3771,9 @@ async function generateTypedReport(
     `;
   }
 
+  const emptyNote = sessions.length + scans.length + incidents.length === 0
+    ? `<div style="margin:0 0 18px;padding:14px 18px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;color:#166534;font-size:13px;font-weight:700;">No patrol activity, QR scans or incidents were recorded in this period.</div>`
+    : '';
   const subject = `[${tenantName}] ${TITLES[reportType]} · ${dateLabel}`;
   const html = `
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;max-width:780px;margin:0 auto;padding:20px;background:#f1f5f9;color:#0f172a;">
@@ -3206,6 +3803,7 @@ async function generateTypedReport(
             </td>
           </tr>
         </table>
+        ${emptyNote}
         ${sectionHtml}
         <div style="margin-top:24px;padding-top:14px;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;display:flex;justify-content:space-between;">
           <span>Automated Report Engine · Powered by <strong>Spandan IT Professionals</strong></span>
@@ -3302,15 +3900,17 @@ async function runDailyReports(env: Bindings) {
         }
         budget--;
 
-        const recipients = await reportRecipients(supabase, cfg, g);
+        let shiftRule: MailRule | undefined; try { shiftRule = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}').shift } catch (_) {}
+        const mail = await resolveMailGroups(supabase, t.id, { ...(shiftRule || {}), emails: '' }, await reportRecipients(supabase, cfg, g));
+        const recipients = mail.to;
         if (recipients.length === 0) {
           await supabase.from('daily_report_log').update({ status: 'SKIPPED', error: 'No recipient configured' }).match(key);
           continue;
         }
         const report = await buildShiftReport(supabase, env, t.name, g, w.startMs, w.endMs, w.name);
-        const sent = await sendTenantEmail(env, t.id, recipients, report.subject, report.html);
+        const sent = await sendReportEmail(env, t.id, mail, report.subject, report.html);
         await supabase.from('daily_report_log')
-          .update({ status: sent.ok ? 'SENT' : 'FAILED', error: sent.error || null, recipients: recipients.join(', '), sent_at: sent.ok ? new Date().toISOString() : null })
+          .update({ status: sent.ok ? 'SENT' : 'FAILED', error: sent.error || null, recipients: mailLogText(mail), sent_at: sent.ok ? new Date().toISOString() : null })
           .match(key);
       }
     }
@@ -3335,9 +3935,10 @@ async function runDailyReports(env: Bindings) {
 
       for (const rType of typesToCheck) {
         if (budget <= 0) break;
-        const rule = schedules[rType];
-        if (!rule || !rule.enabled || !rule.emails?.trim()) continue;
-        const recips = rule.emails.split(/[,;\s]+/).map((e) => safeEmail(e)).filter(Boolean) as string[];
+        const rule = schedules[rType] as MailRule;
+        if (!rule || !rule.enabled) continue;
+        const mail = await resolveMailGroups(supabase, t.id, rule);
+        const recips = mail.to;
         if (recips.length === 0) continue;
 
         const logKey = { tenant_id: t.id, guard_id: `AUTO_${rType.toUpperCase()}`, shift_name: `Scheduled ${rType.toUpperCase()} (${sendTime})`, report_date: todayStr };
@@ -3345,8 +3946,9 @@ async function runDailyReports(env: Bindings) {
         if (claim.error) continue;
         budget--;
 
-        const built = await generateTypedReport(supabase, env, t.id, t.name, rType);
-        const res = await sendTenantEmail(env, t.id, recips, built.subject, built.html, {
+        const win = scheduledReportWindow(env, sendTime, rType, nowMs);
+        const built = await generateTypedReport(supabase, env, t.id, t.name, rType, win.startMs, win.endMs, undefined, undefined, win.label);
+        const res = await sendReportEmail(env, t.id, mail, built.subject, built.html, {
           filename: built.filename,
           contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           contentBase64: built.excelBase64,
@@ -3354,7 +3956,7 @@ async function runDailyReports(env: Bindings) {
         await supabase.from('daily_report_log').update({
           status: res.ok ? 'SENT' : 'FAILED',
           error: res.error || null,
-          recipients: recips.join(', '),
+          recipients: mailLogText(mail),
           sent_at: res.ok ? new Date().toISOString() : null,
         }).match(logKey);
       }
@@ -3424,11 +4026,16 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       let schedules: Record<string, { enabled: boolean; emails: string }> = {};
       try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
       const rawEmails = body?.recipients || schedules[rType]?.emails || cfg['DAILY_REPORT_EMAILS'] || '';
-      const recips = String(rawEmails).split(/[,;\s]+/).map((e) => safeEmail(e)).filter(Boolean) as string[];
+      const manualRule: MailRule = { ...(schedules[rType] || {}), emails: String(rawEmails) };
+      if (typeof body?.cc === 'string') manualRule.cc = body.cc;
+      if (typeof body?.bcc === 'string') manualRule.bcc = body.bcc;
+      for (const k of ['plants_to', 'plants_cc', 'plants_bcc'] as const) if (Array.isArray(body?.[k])) (manualRule as any)[k] = body[k].map((x: any) => String(x));
+      const mail = await resolveMailGroups(supabase, tenantId, manualRule);
+      const recips = mail.to;
       if (recips.length === 0) {
         return c.json({ success: false, message: `No recipient email configured for ${rType} report.` }, 400);
       }
-      const res = await sendTenantEmail(c.env, tenantId, recips, built.subject, built.html, {
+      const res = await sendReportEmail(c.env, tenantId, mail, built.subject, built.html, {
         filename: built.filename,
         contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         contentBase64: built.excelBase64,
@@ -3441,7 +4048,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
           shift_name: `${rType.toUpperCase()} Report`,
           report_date: localDate(c.env, Date.now()),
           status: 'SENT',
-          recipients: recips.join(', '),
+          recipients: mailLogText(mail),
           sent_at: new Date().toISOString(),
         });
       } catch (_) {}
@@ -3462,7 +4069,9 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       const ok = safeEmail(e);
       if (ok) recipientsSet.add(ok);
     }
-    const recipients = [...recipientsSet];
+    let dailyRule: MailRule | undefined; try { dailyRule = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}').daily } catch (_) {}
+    const mail = await resolveMailGroups(supabase, tenantId, { ...(dailyRule || {}), emails: '' }, [...recipientsSet]);
+    const recipients = mail.to;
     if (recipients.length === 0) {
       return c.json({ success: false, message: 'No recipient email addresses configured in Daily Report settings.' }, 400);
     }
@@ -3527,7 +4136,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
 
     const totalVerifiedScans = scansList.filter((s) => s.is_verified).length;
     const reportDateStr = localDate(c.env, wStartMs);
-    const plantName = tenant?.name || 'Grasim Industrial Plant';
+    const plantName = tenant?.name || 'Example Industrial Plant';
     const subject = `[Daily Digest] Security & Patrol Briefing - ${plantName} - ${reportDateStr}`;
 
     const cellHead = "padding:10px 12px;background:#f8fafc;font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;letter-spacing:0.5px;border-bottom:1px solid #e2e8f0;text-align:left;";
@@ -3728,7 +4337,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
     const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
     const filename = `Daily_Patrol_Report_${reportDateStr}.xlsx`;
 
-    const res = await sendTenantEmail(c.env, tenantId, recipients, subject, html, {
+    const res = await sendReportEmail(c.env, tenantId, mail, subject, html, {
       filename,
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       contentBase64: excelBase64
@@ -3745,7 +4354,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
         shift_name: 'Consolidated Day Digest',
         report_date: reportDateStr,
         status: 'SENT',
-        recipients: recipients.join(', '),
+        recipients: mailLogText(mail),
         sent_at: new Date().toISOString()
       });
     } catch (_) {}
@@ -3846,16 +4455,30 @@ app.get('/api/v1/dashboard/summary', async (c) => {
       const [totalRes, resolvedRes, openRes, weekRes, recentRes] = await Promise.all([
         applyTenant(supabase.from('incidents').select('*', { count: 'exact', head: true }), tenant),
         applyTenant(supabase.from('incidents').select('*', { count: 'exact', head: true }), tenant).in('status', ['RESOLVED', 'CLOSED']),
-        applyTenant(supabase.from('incidents').select('priority'), tenant).not('status', 'in', '(RESOLVED,CLOSED)').limit(2000),
+        applyTenant(supabase.from('incidents').select('priority, plant_name'), tenant).not('status', 'in', '(RESOLVED,CLOSED)').limit(2000),
         applyTenant(supabase.from('incidents').select('reported_at'), tenant).gte('reported_at', sevenDaysAgo).limit(3000),
         applyTenant(supabase.from('incidents').select('client_incident_id, case_number, title, priority, status, reported_at, guard_id'), tenant).order('reported_at', { ascending: false }).limit(6),
       ]);
 
       const byPriority: Record<string, number> = { P1: 0, P2: 0, P3: 0, P4: 0 };
+      const byPlantMap = new Map<string, number>();
+      if (tenant) {
+        try {
+          const pRows = await ensureTenantPlants(supabase, tenant);
+          for (const p of pRows || []) {
+            if (p.is_active !== false && p.name) byPlantMap.set(String(p.name).trim(), 0);
+          }
+        } catch {}
+      }
       for (const r of openRes.data || []) {
         const p = String(r.priority || 'P3').slice(0, 2);
         byPriority[p] = (byPriority[p] || 0) + 1;
+        const pName = String(r.plant_name || '').trim() || 'Unassigned Plant';
+        byPlantMap.set(pName, (byPlantMap.get(pName) || 0) + 1);
       }
+      const openByPlant = [...byPlantMap.entries()]
+        .map(([plant_name, count]) => ({ plant_name, count }))
+        .sort((a, b) => b.count - a.count || a.plant_name.localeCompare(b.plant_name));
 
       const buckets = new Map<string, number>();
       for (let i = 6; i >= 0; i--) buckets.set(dateKey(Date.now() - i * 86400000), 0);
@@ -3878,6 +4501,7 @@ app.get('/api/v1/dashboard/summary', async (c) => {
         resolved,
         open: Math.max(0, total - resolved),
         open_by_priority: byPriority,
+        open_by_plant: openByPlant,
         last7: [...buckets.entries()].map(([date, count]) => ({ date, count })),
         recent: recent.map((r) => ({
           id: r.client_incident_id,
@@ -4221,7 +4845,9 @@ app.post('/api/v1/guards', async (c) => {
         email: cleanEmail,
         phone: cleanPhone,
         assigned_plants: parsed.assigned_plants || [],
-        app_permissions: clampedPerms
+        app_permissions: clampedPerms,
+        limit_to_plants: parsed.limit_to_plants === true,
+        web_console: parsed.web_console === true
       });
     }
 
@@ -4301,13 +4927,39 @@ app.patch('/api/v1/guards/:id', async (c) => {
     let plantsForAssignmentSync: any[] | null = null;
     let normalizedRequestedPlants: Set<string> | null = null;
     if (parsed.assigned_plants !== undefined) {
-      const requestedNames = Array.from(new Set(parsed.assigned_plants.map((name: string) => name.trim()).filter(Boolean)));
-      const { data: tenantPlants, error: plantsError } = await supabase
-        .from('plants').select('id, name, assigned_guard_ids').eq('tenant_id', effectiveTenant || targetRow.tenant_id);
+      const requestedNames = Array.from(new Set(parsed.assigned_plants.map((name: string) => String(name || '').trim()).filter(Boolean)));
+      const tenantIdForPlants = effectiveTenant || targetRow.tenant_id;
+      let plantsQuery = supabase.from('plants').select('id, name, assigned_guard_ids, tenant_id');
+      if (tenantIdForPlants) {
+        plantsQuery = plantsQuery.eq('tenant_id', tenantIdForPlants);
+      }
+      const { data: tenantPlants, error: plantsError } = await plantsQuery;
       if (plantsError) throw plantsError;
-      const matchedNames = new Set((tenantPlants || []).map((plant: any) => String(plant.name || '').trim().toLocaleLowerCase()));
-      const unknownNames = requestedNames.filter((name: string) => !matchedNames.has(name.toLocaleLowerCase()));
-      if (unknownNames.length) return c.json({ success: false, message: `Unknown plant assignment: ${unknownNames.join(', ')}` }, 400);
+
+      const matchedNames = new Set(
+        (tenantPlants || []).map((plant: any) => String(plant.name || '').trim().toLocaleLowerCase())
+      );
+
+      // Also include any plants saved under CUSTOM_PLANTS config if present
+      const { data: customPlantCfg } = await supabase
+        .from('admin_configs')
+        .select('config_value')
+        .eq('config_key', 'CUSTOM_PLANTS')
+        .maybeSingle();
+      if (customPlantCfg?.config_value) {
+        try {
+          const parsedCustom = JSON.parse(customPlantCfg.config_value);
+          if (Array.isArray(parsedCustom)) {
+            parsedCustom.forEach((p: any) => {
+              if (typeof p === 'string' && p.trim()) {
+                matchedNames.add(p.trim().toLocaleLowerCase());
+              }
+            });
+          }
+        } catch {}
+      }
+
+      // Allow both DB plants and custom plant names; sync matching DB plant rows below.
       plantsForAssignmentSync = tenantPlants || [];
       normalizedRequestedPlants = new Set(requestedNames.map((name: string) => name.toLocaleLowerCase()));
       parsed.assigned_plants = requestedNames as any;
@@ -4335,6 +4987,8 @@ app.patch('/api/v1/guards/:id', async (c) => {
       updates.assigned_plants = parsed.assigned_plants;
       extUpdates.assigned_plants = parsed.assigned_plants;
     }
+    if (parsed.limit_to_plants !== undefined) extUpdates.limit_to_plants = parsed.limit_to_plants;
+    if (parsed.web_console !== undefined) extUpdates.web_console = parsed.web_console;
 
     if (parsed.app_permissions !== undefined) {
       updates.app_permissions = parsed.app_permissions;
@@ -4699,6 +5353,30 @@ app.patch('/api/v1/incident-categories/:id', async (c) => {
   }
 });
 
+// PHASE10_PLANT_SYNC: a user's plant list (guards.assigned_plants, by name) and a plant's user list (plants.assigned_guard_ids)
+// are two views of one fact. Every plant change updates both, so Integrations / People & access / incidents always agree.
+//   memberIds === null  -> only rename / remove: users keep (or lose) the plant as it was
+//   memberIds = [...]   -> exactly these users belong to the plant
+async function syncPlantMembersToGuards(supabase: any, tenantId: string, oldName: string | null, newName: string | null, memberIds: string[] | null): Promise<void> {
+  const lc = (v: any) => String(v ?? '').trim().toLowerCase()
+  const { data: rows, error } = await supabase.from('guards').select('guard_id, assigned_plants').eq('tenant_id', tenantId)
+  if (error) throw error
+  const members = memberIds ? new Set(memberIds.map((x) => String(x))) : null
+  for (const g of rows || []) {
+    const cur: string[] = Array.isArray(g.assigned_plants) ? g.assigned_plants : []
+    const had = cur.some((n) => lc(n) === lc(oldName))
+    const next = cur.filter((n) => lc(n) !== lc(oldName) && (newName === null || lc(n) !== lc(newName)))
+    if (newName !== null) {
+      const belongs = members ? members.has(String(g.guard_id)) : had
+      if (belongs) next.push(newName)
+    }
+    const same = next.length === cur.length && next.every((n, i) => n === cur[i])
+    if (same) continue
+    const { error: upErr } = await supabase.from('guards').update({ assigned_plants: next }).eq('guard_id', g.guard_id).eq('tenant_id', tenantId)
+    if (upErr) throw upErr
+  }
+}
+
 app.post('/api/v1/plants', async (c) => {
   try {
     const supabase = getSupabase(c.env);
@@ -4716,14 +5394,20 @@ app.post('/api/v1/plants', async (c) => {
       : [];
     const email_notifications_enabled = body.email_notifications_enabled !== false;
     const is_active = body.is_active !== false;
+    const mailLists: Record<string, string> = {};
+    if (body.to_emails !== undefined) mailLists.to_emails = splitEmails(body.to_emails).join(', ');
+    if (body.cc_emails !== undefined) mailLists.cc_emails = splitEmails(body.cc_emails).join(', ');
 
     const { data, error } = await supabase
       .from('plants')
-      .insert([{ tenant_id: tenantId, name, plant_code, assigned_guard_ids, email_notifications_enabled, is_active }])
+      .insert([{ tenant_id: tenantId, name, plant_code, assigned_guard_ids, email_notifications_enabled, is_active, ...mailLists }])
       .select('*')
       .single();
 
     if (error) return c.json({ success: false, message: 'A plant with this name may already exist.' }, 400);
+    if (assigned_guard_ids.length > 0) {
+      try { await syncPlantMembersToGuards(supabase, tenantId, null, name, assigned_guard_ids) } catch (e) { console.error('plant -> user sync failed', e) }
+    }
     return c.json({ success: true, plant: data }, 201);
   } catch (error) {
     return c.json({ success: false, message: errMsg(error, 'Failed to create plant') }, 500);
@@ -4733,7 +5417,11 @@ app.post('/api/v1/plants', async (c) => {
 app.patch('/api/v1/plants/:id', async (c) => {
   try {
     const supabase = getSupabase(c.env);
+    const tenantId = await resolveAdminTenantId(c, supabase);
+    if (!tenantId) return c.json({ success: false, message: 'tenant_id is required.' }, 400);
     const body = await c.req.json();
+    const { data: before } = await supabase.from('plants').select('name').eq('id', c.req.param('id')).eq('tenant_id', tenantId).maybeSingle();
+    if (!before) return c.json({ success: false, message: 'Plant not found.' }, 404);
     const updates: Record<string, any> = { updated_at: new Date().toISOString() };
 
     if (body.name !== undefined) {
@@ -4755,15 +5443,23 @@ app.patch('/api/v1/plants/:id', async (c) => {
       updates.email_notifications_enabled = Boolean(body.email_notifications_enabled);
     }
     if (body.is_active !== undefined) updates.is_active = Boolean(body.is_active);
+    if (body.to_emails !== undefined) updates.to_emails = splitEmails(body.to_emails).join(', ');
+    if (body.cc_emails !== undefined) updates.cc_emails = splitEmails(body.cc_emails).join(', ');
 
     const { data, error } = await supabase
       .from('plants')
       .update(updates)
       .eq('id', c.req.param('id'))
+      .eq('tenant_id', tenantId)
       .select('*')
       .single();
 
     if (error) throw error;
+    try {
+      const nameChanged = String(before.name || '').trim() !== String(data.name || '').trim();
+      if (body.assigned_guard_ids !== undefined) await syncPlantMembersToGuards(supabase, tenantId, before.name, data.name, (Array.isArray(data.assigned_guard_ids) ? data.assigned_guard_ids : []).map((x: any) => String(x)));
+      else if (nameChanged) await syncPlantMembersToGuards(supabase, tenantId, before.name, data.name, null);
+    } catch (e) { console.error('plant -> user sync failed', e) }
     return c.json({ success: true, plant: data });
   } catch (error) {
     return c.json({ success: false, message: errMsg(error, 'Failed to update plant') }, 500);
@@ -4773,8 +5469,12 @@ app.patch('/api/v1/plants/:id', async (c) => {
 app.delete('/api/v1/plants/:id', async (c) => {
   try {
     const supabase = getSupabase(c.env);
-    const { error } = await supabase.from('plants').delete().eq('id', c.req.param('id'));
+    const tenantId = await resolveAdminTenantId(c, supabase);
+    if (!tenantId) return c.json({ success: false, message: 'tenant_id is required.' }, 400);
+    const { data: gone } = await supabase.from('plants').select('name').eq('id', c.req.param('id')).eq('tenant_id', tenantId).maybeSingle();
+    const { error } = await supabase.from('plants').delete().eq('id', c.req.param('id')).eq('tenant_id', tenantId);
     if (error) throw error;
+    if (gone?.name) { try { await syncPlantMembersToGuards(supabase, tenantId, gone.name, null, null) } catch (e) { console.error('plant -> user sync failed', e) } }
     return c.json({ success: true, message: 'Plant deleted' });
   } catch (error) {
     return c.json({ success: false, message: errMsg(error, 'Failed to delete plant') }, 500);
@@ -4863,28 +5563,19 @@ app.post('/api/v1/incidents', async (c) => {
       ? await storeImage(c.env.R2_BUCKET, url.origin, 'incidents', 'photo', photo_url)
       : null;
 
-    const targetPlant = String(plant_name || 'Test Plant').trim();
-    const targetPlantCode = String(plant_code || '').trim() || null;
+    // PHASE12_INCIDENT_GROUPS: the alert goes to the plant (if plant routing is on) and/or the assignment group (if groups are on).
+    const routing = incidentRouting(authCtx);
+    const pickedPlant = routing.plants
+      ? await resolveIncidentPlant(supabase, authCtx.tenant_id, authCtx.guard_id, plant_id, plant_name)
+      : { id: null as string | null, name: '', code: null as string | null };
+    const targetPlant = pickedPlant.name;
+    const targetPlantCode = String(plant_code || '').trim() || pickedPlant.code || null;
+    const pickedGroup = routing.groups ? await loadActiveGroup(supabase, authCtx.tenant_id, body.assignment_group_id) : null;
+    if (routing.groups && body.assignment_group_id && !pickedGroup) return c.json({ success: false, message: 'Select a valid active assignment group.' }, 400);
     const targetAssignee = assigned_to ? String(assigned_to).trim() : '';
     if (targetAssignee) {
-      let plantQuery = supabase.from('plants').select('id, name, assigned_guard_ids, is_active').eq('tenant_id', authCtx.tenant_id);
-      plantQuery = plant_id ? plantQuery.eq('id', plant_id) : plantQuery.eq('name', targetPlant);
-      const { data: selectedPlant } = await plantQuery.maybeSingle();
-      if (!selectedPlant || selectedPlant.is_active === false) return c.json({ success: false, message: 'Select a valid active plant before assigning a responder.' }, 400);
-      const [{ data: candidates }, { data: profileRow }] = await Promise.all([
-        supabase.from('guards').select('guard_id, full_name, assigned_plants, is_active').eq('tenant_id', authCtx.tenant_id).eq('full_name', targetAssignee),
-        supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
-      ]);
-      let profileMap: Record<string, any> = {};
-      try { profileMap = profileRow?.key_value ? JSON.parse(profileRow.key_value) : {}; } catch (_) {}
-      const eligible = (candidates || []).some((g: any) => {
-        if (g.is_active === false) return false;
-        const profilePlants = Array.isArray(g.assigned_plants)
-          ? g.assigned_plants
-          : (Array.isArray(profileMap[g.guard_id]?.assigned_plants) ? profileMap[g.guard_id].assigned_plants : []);
-        return profilePlants.some((p: string) => p.trim().toLowerCase() === targetPlant.toLowerCase());
-      });
-      if (!eligible) return c.json({ success: false, message: 'The selected responder is not assigned to this plant.' }, 403);
+      const bad = await checkAssignee(supabase, authCtx.tenant_id, targetAssignee, { id: pickedPlant.id, name: targetPlant }, pickedGroup, routing);
+      if (bad) return c.json({ success: false, message: bad.message }, bad.status);
     }
 
     const insertRecord: Record<string, any> = {
@@ -4892,7 +5583,7 @@ app.post('/api/v1/incidents', async (c) => {
       guard_id: resolvedGuardId,
       title: title || (description ? description.substring(0, 40) : 'Security Incident'),
       description: description || title || 'Security Incident',
-      plant_id: plant_id || null,
+      plant_id: pickedPlant.id || null,
       plant_name: targetPlant,
       plant_code: targetPlantCode,
       priority: priority || null,
@@ -4903,6 +5594,7 @@ app.post('/api/v1/incidents', async (c) => {
       status: 'OPEN',
       assigned_to: targetAssignee || null,
       tenant_id: authCtx.tenant_id,
+      ...(pickedGroup ? { assignment_group_id: pickedGroup.id, assignment_group: pickedGroup.name } : {}),
       reported_at: reported_at || new Date().toISOString()
     };
 
@@ -4959,15 +5651,18 @@ app.post('/api/v1/incidents', async (c) => {
         plantCode: targetPlantCode || '',
         description: description || title || 'Security Incident',
         photoUrl: finalPhotoUrl,
-        assignedTo: targetAssignee || 'Unassigned (Group Queue)',
+        assignedTo: targetAssignee || 'Unassigned (waiting for assignment)',
         status: 'OPEN',
         tenantId: authCtx.tenant_id,
+        groupId: pickedGroup?.id || null,
+        groupName: pickedGroup?.name || '',
+        includeManagerFallback: !targetPlant && !pickedGroup,
         caseNumber: data?.case_number ?? insertRecord.case_number ?? null,
       });
     }
 
     const emailLogLine = emailResult.ok
-      ? `Incident created for Plant [${targetPlant}] & Auto-Email Dispatched to (${emailResult.recipients.join(', ')})`
+      ? `Incident created for ${routeText(targetPlant, pickedGroup?.name || '')} & Auto-Email Dispatched to (${emailResult.recipients.join(', ')})`
       : `Incident created. Auto-Email Notice: ${emailResult.error}`;
 
     await supabase.from('incident_updates').insert([{
@@ -5006,6 +5701,8 @@ app.get('/api/v1/incidents', async (c) => {
     const statusFilter = (c.req.query('status') || '').trim().toUpperCase();
     const priorityFilter = (c.req.query('priority') || '').trim().toUpperCase();
     const plantFilter = (c.req.query('plant_name') || '').trim();
+    const groupFilter = (c.req.query('assignment_group_id') || '').trim();
+    const unassignedFilter = c.req.query('unassigned') === '1';
     const qRaw = (c.req.query('q') || '').trim();
     const searchField = (c.req.query('search_field') || 'all').trim();
 
@@ -5015,10 +5712,12 @@ app.get('/api/v1/incidents', async (c) => {
     );
     const guardsList = guardsRes.data || [];
     const guardsMap = new Map(guardsList.map((g: any) => [g.guard_id, g]));
+    const myName = a.tier === 'USER' ? String((guardsMap.get(a.guard_id) as any)?.full_name || '') : '';
+    const scopeOr = a.tier === 'USER' ? scopeOrFilter(await incidentScopeFor(supabase, a), a.guard_id, myName) : null;
 
     // Lightweight aggregate status/priority counts across all matching tenant incidents
     let summaryQuery: any = applyTenant(supabase.from('incidents').select('status, priority'), tenant);
-    if (a.tier === 'USER') summaryQuery = summaryQuery.eq('guard_id', a.guard_id);
+    if (scopeOr) summaryQuery = summaryQuery.or(scopeOr);
     const summaryRes = await summaryQuery;
     const allRows = summaryRes.data || [];
     const counts = {
@@ -5035,7 +5734,7 @@ app.get('/api/v1/incidents', async (c) => {
       supabase.from('incidents').select('*', { count: 'exact' }),
       tenant
     );
-    if (a.tier === 'USER') incQuery = incQuery.eq('guard_id', a.guard_id);
+    if (scopeOr) incQuery = incQuery.or(scopeOr);
 
     if (statusFilter === 'OPEN') {
       incQuery = incQuery.neq('status', 'RESOLVED');
@@ -5051,6 +5750,8 @@ app.get('/api/v1/incidents', async (c) => {
     if (plantFilter && plantFilter !== 'ALL') {
       incQuery = incQuery.eq('plant_name', plantFilter);
     }
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(groupFilter)) incQuery = incQuery.eq('assignment_group_id', groupFilter);
+    if (unassignedFilter) incQuery = incQuery.is('assigned_to', null);
 
     if (qRaw) {
       const safeQ = qRaw.replace(/[,%()]/g, '');
@@ -5152,7 +5853,7 @@ app.get('/api/v1/incidents/:id', async (c) => {
     const supabase = getSupabase(c.env);
 
     const incident = await resolveIncidentRecord(supabase, rawParam, scopeTenant(c));
-    if (!incident || (c.get('auth').tier === 'USER' && incident.guard_id !== c.get('auth').guard_id)) {
+    if (!incident || (c.get('auth').tier === 'USER' && !(await isMyIncident(supabase, c.get('auth'), incident)))) {
       return c.json({ success: false, message: 'Incident record not found.' }, 404);
     }
 
@@ -5180,7 +5881,7 @@ app.post('/api/v1/incidents/:id/updates', async (c) => {
     const supabase = getSupabase(c.env);
 
     const incident = await resolveIncidentRecord(supabase, rawParam, scopeTenant(c));
-    if (!incident || (c.get('auth').tier === 'USER' && incident.guard_id !== c.get('auth').guard_id)) {
+    if (!incident || (c.get('auth').tier === 'USER' && !(await isMyIncident(supabase, c.get('auth'), incident)))) {
       return c.json({ success: false, message: 'Incident record not found.' }, 404);
     }
     const incidentId = incident.client_incident_id;
@@ -5225,28 +5926,23 @@ app.patch('/api/v1/incidents/:id', async (c) => {
         ? (body.assigned_to && String(body.assigned_to).trim() !== '' ? String(body.assigned_to).trim() : null)
         : undefined;
 
-    // Enforce plant membership on the server; the dropdown is only a convenience, not a security boundary.
+    // PHASE12_INCIDENT_GROUPS: a responder must belong to the chosen group or plant (server rule; the dropdown is only a convenience).
+    const routing = incidentRouting(c.get('auth'));
+    let newGroup: IncidentGroup | null | undefined = undefined;   // undefined = not touched, null = cleared
+    if (routing.groups && body.assignment_group_id !== undefined) {
+      if (!body.assignment_group_id) newGroup = null;
+      else {
+        newGroup = await loadActiveGroup(supabase, current.tenant_id, body.assignment_group_id);
+        if (!newGroup) return c.json({ success: false, message: 'Select a valid active assignment group.' }, 400);
+      }
+    }
+    const effectiveGroup: IncidentGroup | null = !routing.groups ? null
+      : (newGroup !== undefined ? newGroup : (current.assignment_group_id ? await loadActiveGroup(supabase, current.tenant_id, current.assignment_group_id) : null));
+    const effectivePlantId = routing.plants ? (body.plant_id !== undefined ? body.plant_id : current.plant_id) : null;
+    const effectivePlantName = routing.plants ? (body.plant_name !== undefined ? String(body.plant_name) : String(current.plant_name || '')) : '';
     if (normalizedNewAssignee) {
-      const plantId = body.plant_id !== undefined ? body.plant_id : current.plant_id;
-      const plantName = body.plant_name !== undefined ? String(body.plant_name) : String(current.plant_name || '');
-      let plantQuery = supabase.from('plants').select('id, name, assigned_guard_ids, is_active').eq('tenant_id', current.tenant_id);
-      plantQuery = plantId ? plantQuery.eq('id', plantId) : plantQuery.eq('name', plantName);
-      const { data: plant } = await plantQuery.maybeSingle();
-      if (!plant || plant.is_active === false) return c.json({ success: false, message: 'Select a valid active plant before assigning a responder.' }, 400);
-      const [{ data: candidates }, { data: profileRow }] = await Promise.all([
-        supabase.from('guards').select('guard_id, full_name, assigned_plants, is_active').eq('tenant_id', current.tenant_id).eq('full_name', normalizedNewAssignee),
-        supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
-      ]);
-      let profileMap: Record<string, any> = {};
-      try { profileMap = profileRow?.key_value ? JSON.parse(profileRow.key_value) : {}; } catch (_) {}
-      const eligible = (candidates || []).some((g: any) => {
-        if (g.is_active === false) return false;
-        const profilePlants = Array.isArray(g.assigned_plants)
-          ? g.assigned_plants
-          : (Array.isArray(profileMap[g.guard_id]?.assigned_plants) ? profileMap[g.guard_id].assigned_plants : []);
-        return profilePlants.some((p: string) => p.trim().toLowerCase() === plantName.trim().toLowerCase());
-      });
-      if (!eligible) return c.json({ success: false, message: 'The selected responder is not assigned to this plant.' }, 403);
+      const bad = await checkAssignee(supabase, current.tenant_id, normalizedNewAssignee, { id: effectivePlantId || null, name: effectivePlantName }, effectiveGroup, routing);
+      if (bad) return c.json({ success: false, message: bad.message }, bad.status);
     }
 
     if (body.category !== undefined && String(body.category) !== String(current.category || '')) {
@@ -5268,6 +5964,7 @@ app.patch('/api/v1/incidents/:id', async (c) => {
     if (body.urgency !== undefined) updates.urgency = body.urgency;
     if (normalizedNewAssignee !== undefined) updates.assigned_to = normalizedNewAssignee;
     if (body.guard_id !== undefined) updates.guard_id = body.guard_id;
+    if (newGroup !== undefined) { updates.assignment_group_id = newGroup ? newGroup.id : null; updates.assignment_group = newGroup ? newGroup.name : null; }
 
     let { data: updatedIncident, error: updateErr } = await supabase
       .from('incidents')
@@ -5306,7 +6003,12 @@ app.patch('/api/v1/incidents/:id', async (c) => {
       changes.push(`State changed from ${current.status} to ${body.status}`);
     }
 
+    const groupChanged = newGroup !== undefined && (newGroup ? newGroup.id : null) !== (current.assignment_group_id || null);
+    if (groupChanged) {
+      changes.push(newGroup ? `Assignment group changed from "${current.assignment_group || 'None'}" to "${newGroup.name}"` : `Assignment group cleared (waiting for assignment)`);
+    }
     const plantChanged =
+      routing.plants &&
       body.plant_name !== undefined &&
       body.plant_name !== (current.plant_name || '');
     if (plantChanged) {
@@ -5334,10 +6036,10 @@ app.patch('/api/v1/incidents/:id', async (c) => {
     };
     let emailLogLine = '';
 
-    if (plantChanged || (assigneeChanged && newAssigneeClean !== '')) {
+    if (plantChanged || groupChanged || (assigneeChanged && newAssigneeClean !== '')) {
       emailTriggered = true;
-        const targetPlant = body.plant_name || current.plant_name || '';
-      const targetAssignee = newAssigneeClean || 'Unassigned (Group Queue)';
+      const targetPlant = routing.plants ? String(body.plant_name || current.plant_name || '') : '';
+      const targetAssignee = newAssigneeClean || currentAssigneeClean || 'Unassigned (waiting for assignment)';
 
       emailDispatchResult = await sendPlantIncidentEmail(c.env, {
         incidentId,
@@ -5351,11 +6053,14 @@ app.patch('/api/v1/incidents/:id', async (c) => {
         workNote: body.work_note,
         tenantId: current.tenant_id,
         caseNumber: current.case_number ?? null,
+        groupId: effectiveGroup?.id || null,
+        groupName: effectiveGroup?.name || '',
+        includeManagerFallback: !targetPlant && !effectiveGroup,
       });
 
       emailLogLine = emailDispatchResult.ok
-        ? `Auto-Email Dispatched for Plant [${targetPlant}] to (${emailDispatchResult.recipients.join(', ')})`
-        : `Auto-Email Notice for Plant [${targetPlant}]: ${emailDispatchResult.error}`;
+        ? `Auto-Email Dispatched for ${routeText(targetPlant, effectiveGroup?.name || '')} to (${emailDispatchResult.recipients.join(', ')})`
+        : `Auto-Email Notice for ${routeText(targetPlant, effectiveGroup?.name || '')}: ${emailDispatchResult.error}`;
     }
 
     let createdActivity = null;
@@ -5630,6 +6335,147 @@ async function getValidGmailAccessToken(
   };
 }
 
+// ---------- PHASE12_INCIDENT_GROUPS: where an incident alert goes ----------
+// Two independent routes, each switched on or off per industry by the Super Admin:
+//   Plant routing   -> the plant's users + the plant's own To/CC mail IDs
+//   Assignment group-> the group's members + the group's own To/CC mail IDs
+// If both are on and only one is chosen on the incident, only that one gets the alert. Both chosen = both, each person once.
+// Neither chosen = "waiting for assignment": the alert goes to the manager so nothing is lost.
+type IncidentRouting = { groups: boolean; plants: boolean }
+type IncidentGroup = { id: string; name: string; member_ids: string[] }
+
+function incidentRouting(a: any): IncidentRouting {
+  if (a?.tier === 'SUPER_ADMIN') return { groups: true, plants: true }
+  const i = a?.tenant_features?.module_incidents || {}
+  return { groups: i.allow_assignment_groups === true, plants: i.allow_plant_routing === true }
+}
+
+function routeText(plant: string, group: string): string {
+  const parts: string[] = []
+  if (plant) parts.push(`Plant [${plant}]`)
+  if (group) parts.push(`Group [${group}]`)
+  return parts.length ? parts.join(' + ') : 'no plant or group - waiting for assignment (sent to the manager)'
+}
+
+async function loadActiveGroup(supabase: any, tenantId: string | null, groupId: any): Promise<IncidentGroup | null> {
+  const id = String(groupId || '').trim()
+  if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return null
+  const r = await supabase.from('assignment_groups').select('id, name, member_ids, is_active').eq('tenant_id', tenantId).eq('id', id).maybeSingle()
+  if (r.error || !r.data || r.data.is_active === false) return null
+  return { id: String(r.data.id), name: String(r.data.name), member_ids: (Array.isArray(r.data.member_ids) ? r.data.member_ids : []).map((x: any) => String(x)) }
+}
+
+/** The incident's plant. Chosen plant wins; otherwise the guard's own plant; otherwise the industry's only plant; otherwise none. */
+async function resolveIncidentPlant(supabase: any, tenantId: string | null, guardId: string | null, plantId: any, plantName: any): Promise<{ id: string | null; name: string; code: string | null }> {
+  const none = { id: null as string | null, name: '', code: null as string | null }
+  const wantId = String(plantId || '').trim()
+  const wantName = String(plantName || '').trim()
+  const res = await supabase.from('plants').select('id, name, plant_code, is_active').eq('tenant_id', tenantId)
+  const plants = (res.data || []).filter((p: any) => p.is_active !== false)
+  const pick = (p: any) => ({ id: String(p.id), name: String(p.name), code: p.plant_code ? String(p.plant_code) : null })
+  if (wantId) { const p = plants.find((x: any) => String(x.id) === wantId); if (p) return pick(p) }
+  if (wantName) {
+    const p = plants.find((x: any) => String(x.name || '').trim().toLowerCase() === wantName.toLowerCase())
+    if (p) return pick(p)   // a name that is not one of this industry's plants (old app default, typo) is ignored, never routed
+  }
+  if (guardId) {
+    const [g, blob] = await Promise.all([
+      supabase.from('guards').select('guard_id, assigned_plants').eq('tenant_id', tenantId).eq('guard_id', guardId).maybeSingle(),
+      supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
+    ])
+    let ext: Record<string, any> = {}
+    try { if (blob?.data?.key_value) ext = JSON.parse(blob.data.key_value) } catch (_) {}
+    const mineNames: string[] = (Array.isArray(g?.data?.assigned_plants) && g.data.assigned_plants.length > 0
+      ? g.data.assigned_plants : (Array.isArray(ext[guardId]?.assigned_plants) ? ext[guardId].assigned_plants : [])).map((n: any) => String(n).trim().toLowerCase())
+    const mine = plants.filter((p: any) => mineNames.includes(String(p.name || '').trim().toLowerCase()))
+    if (mine.length === 1) return pick(mine[0])
+    if (mine.length > 1) return none
+  }
+  if (plants.length === 1) return pick(plants[0])
+  return none
+}
+
+/** May this person be made the responder? Member of the chosen group, or assigned to the chosen plant. null = fine. */
+async function checkAssignee(
+  supabase: any, tenantId: string | null, assignee: string,
+  plant: { id: string | null; name: string }, group: IncidentGroup | null, routing: IncidentRouting
+): Promise<null | { status: 400 | 403; message: string }> {
+  const [cand, profileRow] = await Promise.all([
+    supabase.from('guards').select('guard_id, full_name, assigned_plants, is_active').eq('tenant_id', tenantId).eq('full_name', assignee),
+    supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
+  ])
+  const active = (cand.data || []).filter((g: any) => g.is_active !== false)
+  if (!routing.plants && !routing.groups) {
+    return active.length ? null : { status: 403, message: 'The selected responder is not an active user of this industry.' }
+  }
+  let plantOk = false
+  if (routing.plants && plant.name) {
+    let q = supabase.from('plants').select('id, name, is_active').eq('tenant_id', tenantId)
+    q = plant.id ? q.eq('id', plant.id) : q.eq('name', plant.name)
+    const { data: p } = await q.maybeSingle()
+    plantOk = !!p && p.is_active !== false
+  }
+  if (!plantOk && !group) {
+    return { status: 400, message: routing.groups ? 'Choose an assignment group before assigning a responder.' : 'Select a valid active plant before assigning a responder.' }
+  }
+  let profileMap: Record<string, any> = {}
+  try { profileMap = profileRow?.data?.key_value ? JSON.parse(profileRow.data.key_value) : {} } catch (_) {}
+  const eligible = active.some((g: any) => {
+    if (group && group.member_ids.includes(String(g.guard_id))) return true
+    if (!plantOk) return false
+    const plants = Array.isArray(g.assigned_plants) ? g.assigned_plants : (Array.isArray(profileMap[g.guard_id]?.assigned_plants) ? profileMap[g.guard_id].assigned_plants : [])
+    return plants.some((p: string) => String(p).trim().toLowerCase() === plant.name.trim().toLowerCase())
+  })
+  if (eligible) return null
+  return { status: 403, message: group && plantOk ? 'The selected responder is not in this group or plant.' : group ? 'The selected responder is not a member of this assignment group.' : 'The selected responder is not assigned to this plant.' }
+}
+
+// PHASE12_INCIDENT_APPS: an app user sees the incidents they reported AND the ones assigned to them
+function mineFilter(guardId: string, name: string): string {
+  const parts = [`guard_id.eq.${guardId}`];
+  if (name) parts.push(`assigned_to.eq."${name.replace(/[\\"]/g, '\\$&')}"`);
+  return parts.join(',');
+}
+
+// PHASE13_SUPERVISOR_SCOPE: which incidents an app user may see.
+//   guard -> own (reported by / assigned to them); supervisor -> whole industry, or only their ticked plants when limited.
+const SUPERVISOR_ROLES = ['shift supervisor', 'security manager'];
+type IncidentScope = { kind: 'own' } | { kind: 'all' } | { kind: 'plants'; plants: string[] };
+
+async function incidentScopeFor(supabase: any, a: any): Promise<IncidentScope> {
+  if (a.tier !== 'USER') return { kind: 'all' };
+  const { data: g } = await supabase.from('guards').select('role, assigned_plants').eq('guard_id', a.guard_id).maybeSingle();
+  if (!g || !SUPERVISOR_ROLES.includes(String(g.role || '').trim().toLowerCase())) return { kind: 'own' };
+  const ext = (await getGuardExtendedProfilesMap(supabase))[a.guard_id] || {};
+  if (ext.limit_to_plants !== true) return { kind: 'all' };
+  const raw: string[] = Array.isArray(g.assigned_plants) && g.assigned_plants.length > 0 ? g.assigned_plants : (Array.isArray(ext.assigned_plants) ? ext.assigned_plants : []);
+  return { kind: 'plants', plants: Array.from(new Set<string>(raw.map((n: any) => String(n).trim()).filter(Boolean))) };
+}
+
+// PostgREST .or() filter for the scope, or null when nothing needs filtering
+function scopeOrFilter(scope: IncidentScope, guardId: string, name: string): string | null {
+  if (scope.kind === 'all') return null;
+  let f = mineFilter(guardId, name);
+  if (scope.kind === 'plants' && scope.plants.length > 0) {
+    f += `,plant_name.in.(${scope.plants.map((p) => `"${p.replace(/[\\"]/g, '\\$&')}"`).join(',')})`;
+  }
+  return f;
+}
+
+async function isMyIncident(supabase: any, a: any, inc: any): Promise<boolean> {
+  if (inc.guard_id === a.guard_id) return true;
+  const scope = await incidentScopeFor(supabase, a);
+  if (scope.kind === 'all') return true;
+  if (scope.kind === 'plants') {
+    const pn = String(inc.plant_name || '').trim().toLowerCase();
+    if (pn && scope.plants.some((p) => p.toLowerCase() === pn)) return true;
+  }
+  const assigned = String(inc.assigned_to || '').trim().toLowerCase();
+  if (!assigned) return false;
+  const { data } = await supabase.from('guards').select('full_name').eq('tenant_id', inc.tenant_id).eq('guard_id', a.guard_id).maybeSingle();
+  return String(data?.full_name || '').trim().toLowerCase() === assigned;
+}
+
 async function sendPlantIncidentEmail(
   env: Bindings,
   params: {
@@ -5645,6 +6491,8 @@ async function sendPlantIncidentEmail(
     includeManagerFallback?: boolean;
     tenantId?: string | null;
     caseNumber?: number | null;
+    groupId?: string | null;
+    groupName?: string;
   }
 ): Promise<{ ok: boolean; recipients: string[]; error?: string }> {
   const supabase = getSupabase(env);
@@ -5673,21 +6521,30 @@ async function sendPlantIncidentEmail(
 
   let plantGuardIds = new Set<string>();
   let matchedPlantCode = '';
+  let plantToEmails: string[] = [];
+  let plantCcEmails: string[] = [];
+  let plantMuted = false;
   if (targetPlantClean) {
-    const { data: plantRows } = await supabase
+    let plantQ: any = await supabase
       .from('plants')
-      .select('name, plant_code, assigned_guard_ids, email_notifications_enabled')
+      .select('name, plant_code, assigned_guard_ids, email_notifications_enabled, to_emails, cc_emails')
       .eq('tenant_id', params.tenantId);
+    if (plantQ.error) plantQ = await supabase.from('plants').select('name, plant_code, assigned_guard_ids, email_notifications_enabled').eq('tenant_id', params.tenantId);   // mail columns not created yet
+    const plantRows = plantQ.data;
     const matchedPlant = (plantRows || []).find(
       (p: any) => String(p.name || '').trim().toLowerCase() === targetPlantClean
     );
     if (matchedPlant) {
-      if (matchedPlant.email_notifications_enabled === false) {
-        return { ok: false, recipients: [], error: `Email notifications are disabled for plant "${matchedPlant.name}".` };
-      }
       matchedPlantCode = matchedPlant.plant_code || '';
-      if (Array.isArray(matchedPlant.assigned_guard_ids)) {
-        plantGuardIds = new Set(matchedPlant.assigned_guard_ids.map((id: any) => String(id)));
+      if (matchedPlant.email_notifications_enabled === false) {
+        if (!params.groupId) return { ok: false, recipients: [], error: `Email notifications are disabled for plant "${matchedPlant.name}".` };
+        plantMuted = true;   // the plant is muted, the assignment group still gets its alert
+      } else {
+        plantToEmails = splitEmails(matchedPlant.to_emails);
+        plantCcEmails = splitEmails(matchedPlant.cc_emails);
+        if (Array.isArray(matchedPlant.assigned_guard_ids)) {
+          plantGuardIds = new Set(matchedPlant.assigned_guard_ids.map((id: any) => String(id)));
+        }
       }
     }
   }
@@ -5704,7 +6561,7 @@ async function sendPlantIncidentEmail(
 
     const assignedInPlantTable = plantGuardIds.has(String(g.guard_id));
     const assignedInGuardProfile =
-      targetPlantClean !== '' &&
+      targetPlantClean !== '' && !plantMuted &&
       gPlants.some((p) => (p || '').trim().toLowerCase() === targetPlantClean);
 
     const memberEmail = safeEmail(g.email || ext.email || '');
@@ -5713,6 +6570,26 @@ async function sendPlantIncidentEmail(
     }
   });
 
+  // PHASE12_INCIDENT_GROUPS: the assignment group's members + its own To / CC mail IDs
+  let groupCcEmails: string[] = [];
+  let groupLabel = (params.groupName || '').trim();
+  if (params.groupId) {
+    const gq: any = await supabase.from('assignment_groups').select('name, member_ids, to_emails, cc_emails, is_active').eq('tenant_id', params.tenantId).eq('id', params.groupId).maybeSingle();
+    const grp = gq?.data;
+    if (grp && grp.is_active !== false) {
+      groupLabel = String(grp.name || groupLabel);
+      const memberIds = new Set((Array.isArray(grp.member_ids) ? grp.member_ids : []).map((x: any) => String(x)));
+      (guardsRes.data || []).forEach((g: any) => {
+        if (g.is_active === false || !memberIds.has(String(g.guard_id))) return;
+        const gExt = extProfilesMap[g.guard_id] || {};
+        const em = safeEmail(g.email || gExt.email || '');
+        if (em) recipientSet.add(em);
+      });
+      for (const e of splitEmails(grp.to_emails)) recipientSet.add(e);
+      groupCcEmails = splitEmails(grp.cc_emails);
+    }
+  }
+
   if (params.includeManagerFallback) {
     const managerEmail = safeEmail(configMap['MANAGER_EMAIL'] || '');
     if (managerEmail) {
@@ -5720,28 +6597,30 @@ async function sendPlantIncidentEmail(
     }
   }
 
-  const recipients = Array.from(recipientSet);
+  for (const e of plantToEmails) recipientSet.add(e);   // the plant's own To mail IDs (no login needed)
+  const mailGroups = dedupeMailGroups({
+    to: Array.from(recipientSet),
+    cc: [...plantCcEmails, ...groupCcEmails, ...splitEmails(configMap['INCIDENT_ALERT_CC'])],
+    bcc: splitEmails(configMap['INCIDENT_ALERT_BCC']),
+  });
+  const recipients = mailGroups.to;
+  const extra = { cc: mailGroups.cc, bcc: mailGroups.bcc };
   if (recipients.length === 0) {
     return {
       ok: false,
       recipients: [],
-      error: `No users assigned to plant "${params.plantName || 'Unassigned Plant'}" have an email address configured.`,
+      error: `No email address is configured for ${params.plantName ? `plant "${params.plantName}"` : groupLabel ? `group "${groupLabel}"` : 'this incident (set a manager email in Integrations)'}.`,
     };
   }
-
-  const tokenResult = await getValidGmailAccessToken(supabase, configMap, `t:${params.tenantId}:`);
-  if (!tokenResult.token) {
-    return { ok: false, recipients, error: tokenResult.error };
-  }
-  const incidentFromHeaders = buildFromHeader(configMap['GMAIL_SENDER_NAME'], configMap['GMAIL_SENDER_EMAIL'] || configMap['MANAGER_EMAIL']);
 
   const caseNumber = params.caseNumber
     ? `RKS-${String(params.caseNumber).padStart(6, '0')}`
     : `RKS-${params.incidentId.replace(/[^0-9]/g, '').padEnd(6, '0').slice(0, 6)}`;
   const finalPlantCode = (params.plantCode || matchedPlantCode || '').trim();
+  const routeName = params.plantName || groupLabel || 'Awaiting assignment';
   const plantLabel = params.plantName
     ? `${params.plantName}${finalPlantCode ? ` (${finalPlantCode})` : ''}`
-    : 'Unassigned Plant';
+    : routeName;
   const subjectText = `[Rakshak Alert - ${plantLabel}] Case ${caseNumber}`;
   const encodedSubject = `=?utf-8?B?${utf8ToBase64(subjectText)}?=`;
 
@@ -5751,11 +6630,11 @@ async function sendPlantIncidentEmail(
       <div style="background: #0f172a; color: #ffffff; padding: 16px 20px;">
         <h2 style="margin: 0; font-size: 17px;">Rakshak Security Dispatch Alert</h2>
         <p style="margin: 4px 0 0; font-size: 12px; color: #94a3b8;">
-          Plant Name: <strong style="color:#38bdf8;">${esc(params.plantName || 'Unassigned Plant')}</strong>${finalPlantCode ? ` • Plant ID: <strong style="color:#38bdf8;">${esc(finalPlantCode)}</strong>` : ''} • Case: ${caseNumber}
+          ${params.plantName ? 'Plant Name' : groupLabel ? 'Assignment Group' : 'Routing'}: <strong style="color:#38bdf8;">${esc(routeName)}</strong>${finalPlantCode ? ` • Plant ID: <strong style="color:#38bdf8;">${esc(finalPlantCode)}</strong>` : ''} • Case: ${caseNumber}
         </p>
       </div>
       <div style="padding: 20px; color: #1e293b; font-size: 13px; line-height: 1.6; background: #ffffff;">
-        <p style="margin-top:0;">This security incident has been routed to <strong>${esc(params.plantName || 'Unassigned Plant')}${finalPlantCode ? ` (${esc(finalPlantCode)})` : ''}</strong>.</p>
+        <p style="margin-top:0;">This security incident has been routed to <strong>${esc(routeName)}${params.plantName && finalPlantCode ? ` (${esc(finalPlantCode)})` : ''}</strong>${params.plantName && groupLabel ? ` and assignment group <strong>${esc(groupLabel)}</strong>` : ''}.</p>
         <table style="width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13px;">
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold; width: 35%;">Case ID</td>
@@ -5763,19 +6642,23 @@ async function sendPlantIncidentEmail(
           </tr>
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Plant Name</td>
-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;"><strong>${esc(params.plantName || 'Unassigned Plant')}</strong></td>
+            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;"><strong>${esc(params.plantName || '—')}</strong></td>
           </tr>
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Plant ID</td>
             <td style="padding: 6px 8px; border: 1px solid #e2e8f0; font-family: monospace;"><strong>${esc(finalPlantCode || '—')}</strong></td>
           </tr>
+          ${groupLabel ? `<tr>
+            <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Assignment Group</td>
+            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;"><strong>${esc(groupLabel)}</strong></td>
+          </tr>` : ''}
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Status</td>
             <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.status)}</td>
           </tr>
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Assigned Responder</td>
-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.assignedTo || 'Unassigned (Group Queue)')}</td>
+            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.assignedTo || 'Unassigned (waiting for assignment)')}</td>
           </tr>
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Description</td>
@@ -5792,9 +6675,28 @@ async function sendPlantIncidentEmail(
     </div>
   `;
 
+  if (resolveEmailProvider(configMap) === 'SMTP') {
+    const smtpRes = await sendViaSmtp(configMap, {
+      to: recipients,
+      subject: subjectText,
+      html: htmlBody,
+      cc: extra.cc,
+      bcc: extra.bcc,
+      senderName: configMap['GMAIL_SENDER_NAME'],
+      senderEmail: configMap['SMTP_FROM_EMAIL'] || configMap['SMTP_USER'] || configMap['GMAIL_SENDER_EMAIL'] || configMap['MANAGER_EMAIL'],
+    });
+    return { ok: smtpRes.ok, recipients, error: smtpRes.error };
+  }
+
+  const tokenResult = await getValidGmailAccessToken(supabase, configMap, `t:${params.tenantId}:`);
+  if (!tokenResult.token) {
+    return { ok: false, recipients, error: tokenResult.error };
+  }
+  const incidentFromHeaders = buildFromHeader(configMap['GMAIL_SENDER_NAME'], configMap['GMAIL_SENDER_EMAIL'] || configMap['MANAGER_EMAIL']);
+
   const emailLines = [
     ...incidentFromHeaders,
-      `To: ${recipients.join(', ')}`,
+      ...mailHeaderLines(recipients, extra?.cc, extra?.bcc, true),
     `Subject: ${encodedSubject}`,
     'MIME-Version: 1.0',
     'Content-Type: text/html; charset=utf-8',

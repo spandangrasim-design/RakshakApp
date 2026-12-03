@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/token_store.dart';
+import '../geofence/geofence_core.dart';
 
 import '../config/api_config.dart';
 import '../services/api_client.dart';
@@ -17,6 +18,7 @@ import 'patrol_route_screen.dart';
 import 'activity_log_screen.dart';
 import 'mobile_admin_access_screen.dart';
 import '../widgets/offline_banner.dart';
+import '../widgets/zone_chip.dart';
 import '../widgets/home_incidents_preview.dart';
 import '../theme/app_theme.dart';
 import '../widgets/responsive.dart';
@@ -70,6 +72,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final localShiftState = prefs.getBool('is_shift_active') ?? false;
     final cachedPermsJson = prefs.getString('app_permissions');
     final isSuper = prefs.getBool('is_super_admin') ?? false;
+    // Work-zone service: guards only (admin consoles have no GPS rule). Does nothing if the industry has geofencing off.
+    if (!isSuper && savedToken.isNotEmpty) {
+      GeofenceService.instance.start(
+        apiBase: ApiConfig.apiBase,
+        tokenProvider: () async => TokenStore.read(),
+        appBuild: 'mobile',
+      );
+    }
 
     if (cachedPermsJson != null && cachedPermsJson.isNotEmpty) {
       try {
@@ -130,6 +140,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
           await prefs.setString(
               'incident_form_fields', jsonEncode(data['incident_form_fields'] ?? []));
           await prefs.setBool('is_super_admin', isSuper);
+          if (data['visible_modules'] is Map) {
+            await prefs.setString('visible_modules', jsonEncode(data['visible_modules']));   // PHASE12_INCIDENT_APPS
+          }
 
           if (mounted) {
             setState(() {
@@ -198,14 +211,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(targetState ? 'Shift Started and logged online.' : 'Shift Ended and logged online.'),
-          backgroundColor: targetState ? Colors.green.shade700 : Colors.orange.shade800,
+          backgroundColor: targetState ? AppColors.ok : AppColors.warnDark,
         ),
       );
     } else {
       messenger.showSnackBar(
         SnackBar(
           content: Text('Shift ${targetState ? 'started' : 'ended'} on this device only. Server: ${outcome.describe}'),
-          backgroundColor: Colors.red.shade900,
+          backgroundColor: AppColors.dangerDark,
         ),
       );
     }
@@ -239,6 +252,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Future<void> _handleLogout() async {
     final prefs = await SharedPreferences.getInstance();
+    await GeofenceService.instance.stop();
     await TokenStore.clear();
     await prefs.clear();
 
@@ -265,7 +279,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.qr_code_scanner,
           title: 'Scan Checkpoint',
           subtitle: 'QR verification',
-          color: const Color(0xFF2563EB),
+          color: AppColors.brand,
           onTap: () async {
             final result = await Navigator.push(
               context,
@@ -281,7 +295,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.map_outlined,
           title: 'Patrol Route',
           subtitle: 'Assigned stops',
-          color: const Color(0xFF0D9488),
+          color: AppColors.ok,
           onTap: () {
             Navigator.push(context, MaterialPageRoute(builder: (context) => const PatrolRouteScreen()));
           },
@@ -291,7 +305,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.warning_amber_rounded,
           title: 'Report Incident',
           subtitle: 'Log security issue',
-          color: const Color(0xFFDC2626),
+          color: AppColors.danger,
           onTap: _navigateToReportIncident,
         ),
       if (canViewTickets)
@@ -299,7 +313,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.assignment_outlined,
           title: 'Incident Tickets',
           subtitle: 'Active & resolved',
-          color: const Color(0xFFE11D48),
+          color: AppColors.danger,
           onTap: _navigateToIncidentList,
         ),
       if (canActivityLog)
@@ -307,7 +321,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.history,
           title: 'Activity Log',
           subtitle: 'Recent scans',
-          color: const Color(0xFF475569),
+          color: AppColors.inkSoft,
           onTap: () {
             Navigator.push(context, MaterialPageRoute(builder: (context) => const ActivityLogScreen()));
           },
@@ -383,6 +397,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
+                          const ZoneChip(),
                           _buildShiftHero(),
                           const SizedBox(height: 20),
                           if (scanOk != null) ...[
@@ -421,7 +436,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          colors: on ? const [Color(0xFF047857), Color(0xFF065F46)] : const [AppColors.brand, AppColors.brandDark],
+          colors: on ? const [AppColors.okDark, AppColors.okDark] : const [AppColors.brand, AppColors.brandDark],
           begin: Alignment.topLeft, end: Alignment.bottomRight,
         ),
         borderRadius: BorderRadius.circular(24),
@@ -511,7 +526,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
             const SizedBox(height: 2),
-            Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, color: AppColors.inkSoft)),
+            Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, color: AppColors.inkSoft)),
           ]),
         ],
       ),

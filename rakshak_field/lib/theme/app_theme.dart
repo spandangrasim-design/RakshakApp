@@ -18,6 +18,12 @@ class AppColors {
   static const warnSoft = Color(0xFFFFFBEB);
   static const danger = Color(0xFFE11D48);
   static const dangerSoft = Color(0xFFFFF1F2);
+  static const surfaceAlt = Color(0xFFF1F5F9);
+  static const lineStrong = Color(0xFFCBD5E1);
+  static const inkMid = Color(0xFF64748B);
+  static const okDark = Color(0xFF047857);
+  static const dangerDark = Color(0xFFB91C1C);
+  static const warnDark = Color(0xFF92400E);
 }
 
 class AppTheme {
@@ -41,6 +47,16 @@ class AppTheme {
       colorScheme: scheme,
       scaffoldBackgroundColor: AppColors.bg,
       visualDensity: VisualDensity.standard,
+      // Touch targets: never shrunk, icon and text buttons are at least 48 x 48.
+      materialTapTargetSize: MaterialTapTargetSize.padded,
+      iconButtonTheme: IconButtonThemeData(style: IconButton.styleFrom(minimumSize: const Size(48, 48))),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          minimumSize: const Size(48, 48),
+          foregroundColor: AppColors.brand,
+          textStyle: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+      ),
       // Platform fonts keep the APK small and look native. Add google_fonts later if you want Inter.
       textTheme: Typography.material2021().black.apply(
             bodyColor: AppColors.ink,

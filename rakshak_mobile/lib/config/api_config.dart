@@ -3,7 +3,7 @@ class ApiConfig {
   ApiConfig._();
 
   /// Your deployed Cloudflare Worker.
-  static const String host = 'https://rakshak-api.spandangrasim.workers.dev';
+  static const String host = String.fromEnvironment('API_HOST', defaultValue: 'https://rakshak-api.spandangrasim.workers.dev');
 
   /// Versioned API root.
   static const String apiBase = '$host/api/v1';

@@ -1,17 +1,24 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+import '../geofence/geofence_core.dart';
 import 'package:uuid/uuid.dart';
 
 import '../api.dart';
+import '../media/photo_stamp.dart';
+import '../offline/scan_queue.dart';
+import '../widgets/queue_banner.dart';
+import '../widgets/scan_success.dart';
 import '../session.dart';
 import '../util.dart';
 import 'camera_capture_screen.dart';
 import 'completed_screen.dart';
 import 'incident_screen.dart';
 import 'scanner_screen.dart';
+import '../theme/app_theme.dart';
 
 /// One patrol run: scan every checkpoint's real QR code, with pause / end controls.
 /// Progress is shared: checkpoints scanned by another guard in this round are already ticked.
@@ -46,6 +53,8 @@ class _RunScreenState extends State<RunScreen> {
   String? _error;
   Timer? _clock;
   Timer? _gpsTimer;
+  StreamSubscription<Position>? _gpsSub;
+  DateTime? _lastPingSentAt;
   bool _gpsPingInFlight = false;
 
   late final List<Map<String, dynamic>> _cps;
@@ -65,6 +74,7 @@ class _RunScreenState extends State<RunScreen> {
     for (final c in _cps) {
       if (c['scanned'] == true) _scanned.add(c['id'].toString());
     }
+    _scanned.addAll(ScanQueue.instance.pendingCheckpointIds()); // saved on this phone, not uploaded yet
     // Re-check the shift banner once a minute.
     _clock = Timer.periodic(const Duration(seconds: 60), (_) {
       if (mounted) setState(() {});
@@ -76,6 +86,7 @@ class _RunScreenState extends State<RunScreen> {
   void dispose() {
     _clock?.cancel();
     _gpsTimer?.cancel();
+    _gpsSub?.cancel();
     super.dispose();
   }
 
@@ -111,11 +122,37 @@ class _RunScreenState extends State<RunScreen> {
 
   void _startGpsTracking() {
     _gpsTimer?.cancel();
+    _gpsSub?.cancel();
     if (_sessionId == null || _paused) return;
-    _gpsTimer = Timer.periodic(const Duration(seconds: 10), (_) async {
+
+    _gpsSub = Geolocator.getPositionStream(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.bestForNavigation,
+        distanceFilter: 3,
+      ),
+    ).listen(
+      (pos) async {
+        if (!mounted || _paused || _gpsPingInFlight) return;
+        final last = _lastPingSentAt;
+        if (last != null && DateTime.now().difference(last).inMilliseconds < 3500) return;
+        try {
+          await _sendLiveLocation(pos);
+        } catch (e) {
+          debugPrint('Live patrol stream ping failed: $e');
+        }
+      },
+      onError: (e) => debugPrint('GPS stream error: $e'),
+    );
+
+    _gpsTimer = Timer.periodic(const Duration(seconds: 8), (_) async {
       if (!mounted || _paused || _gpsPingInFlight) return;
-      try { await _sendLiveLocation(await _position()); }
-      catch (e) { debugPrint('Live patrol GPS update failed: $e'); }
+      final last = _lastPingSentAt;
+      if (last != null && DateTime.now().difference(last).inSeconds < 7) return;
+      try {
+        await _sendLiveLocation(await _position());
+      } catch (e) {
+        debugPrint('Live patrol GPS heartbeat failed: $e');
+      }
     });
   }
 
@@ -125,10 +162,12 @@ class _RunScreenState extends State<RunScreen> {
     _gpsPingInFlight = true;
     try {
       await Api.pingRun(id, widget.route['id'].toString(), position.latitude, position.longitude);
+      _lastPingSentAt = DateTime.now();
     } finally {
       _gpsPingInFlight = false;
     }
   }
+
 
   void _snack(String text) {
     if (!mounted) return;
@@ -163,6 +202,23 @@ class _RunScreenState extends State<RunScreen> {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Prints who / where / when on the photo and shrinks it before upload. Never blocks a scan.
+  Future<Uint8List> _stampShot(Uint8List raw, String label, String checkpoint) async {
+    Position? p;
+    try {
+      p = await _position();
+    } catch (_) {}
+    return stampPhoto(raw, [
+      'RAKSHAK  |  $label',
+      '${Session.name}  |  ${Session.industry}',
+      'Checkpoint: $checkpoint',
+      p != null
+          ? 'GPS ${p.latitude.toStringAsFixed(6)}, ${p.longitude.toStringAsFixed(6)}  (accuracy ${p.accuracy.round()} m)'
+          : 'GPS unavailable',
+      stampTime(DateTime.now()),
+    ]);
   }
 
   Future<Position> _position() async {
@@ -217,6 +273,18 @@ class _RunScreenState extends State<RunScreen> {
       return;
     }
 
+    // Too far from the checkpoint? Say so NOW, before any selfie or site photo is taken.
+    final qrLat = double.tryParse(qr['lat'] ?? '');
+    final qrLng = double.tryParse(qr['lng'] ?? '');
+    if (qrLat != null && qrLng != null) {
+      final tooFar = await GeofenceService.instance.tooFarFromCheckpoint(qrLat, qrLng, name: cpName);
+      if (tooFar != null) {
+        if (!mounted) return;
+        _snack(tooFar);
+        return;
+      }
+    }
+
     // Step 1: Capture Selfie (front camera)
     final selfieBytes = await captureImage(
       context,
@@ -227,6 +295,7 @@ class _RunScreenState extends State<RunScreen> {
       _snack('Selfie is required to verify "$cpName".');
       return;
     }
+    final selfieStamped = await _stampShot(selfieBytes, 'Guard selfie', cpName);
 
     // Step 2: Capture Field / Site Photo (rear camera)
     final siteBytes = await captureImage(
@@ -238,12 +307,14 @@ class _RunScreenState extends State<RunScreen> {
       _snack('Site photo is required to verify "$cpName".');
       return;
     }
+    final siteStamped = await _stampShot(siteBytes, 'Site photo', cpName);
 
     // Step 3: Complete QR verification only after both photos are captured
+    var savedOffline = false;
     setState(() => _busy = true);
     try {
       final pos = await _position();
-      await Api.submitScan(
+      savedOffline = await ScanQueue.instance.submitOrQueue(
         checkpointId: cpId,
         qrLat: qr['lat']!,
         qrLng: qr['lng']!,
@@ -251,8 +322,9 @@ class _RunScreenState extends State<RunScreen> {
         guardLat: pos.latitude,
         guardLng: pos.longitude,
         clientScanId: const Uuid().v4(),
-        selfieBase64: base64Encode(selfieBytes),
-        locationPhotoBase64: base64Encode(siteBytes),
+        selfieBase64: base64Encode(selfieStamped),
+        locationPhotoBase64: base64Encode(siteStamped),
+        checkpointName: cpName,
       );
       if (!mounted) return;
       setState(() {
@@ -263,18 +335,35 @@ class _RunScreenState extends State<RunScreen> {
       });
     } on ApiException catch (e) {
       if (!mounted) return;
+      if (e.isGeofenceLock) {
+        // Outside the work zone: the whole-app lock (GeofenceGate) is already on screen, nothing more to do here.
+        setState(() => _busy = false);
+        return;
+      }
       setState(() => _busy = false);
       _snack(e.message);
       return;
     }
 
-    _snack('"$cpName" verified');
+    await showScanSuccess(context, name: cpName, photo: siteStamped, savedOffline: savedOffline);
 
     if (!mounted) return;
-    if (_scanned.length >= _cps.length) await _finish();
+    if (_scanned.length >= _cps.length) {
+      if (savedOffline) {
+        _snack('All checkpoints are saved on this phone. Tap Finish when you are online to complete the route.');
+      } else {
+        await _finish();
+      }
+    }
   }
 
   Future<void> _finish() async {
+    // Scans saved offline must reach the server first, or the route cannot be completed.
+    await ScanQueue.instance.flush();
+    if (ScanQueue.instance.pendingCount > 0) {
+      _snack('${ScanQueue.instance.pendingCount} scan(s) still waiting to upload. Connect to the internet and tap Finish again.');
+      return;
+    }
     setState(() => _busy = true);
     try {
       try {
@@ -373,7 +462,7 @@ class _RunScreenState extends State<RunScreen> {
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Keep going')),
             FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: Colors.red.shade600),
+              style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
               onPressed: () => Navigator.pop(ctx, _EndChoice(reason, note.text.trim())),
               child: const Text('End route'),
             ),
@@ -428,8 +517,8 @@ class _RunScreenState extends State<RunScreen> {
               padding: const EdgeInsets.only(right: 4),
               child: TextButton.icon(
                 style: TextButton.styleFrom(
-                  foregroundColor: Colors.red.shade700,
-                  backgroundColor: Colors.red.shade50,
+                  foregroundColor: AppColors.danger,
+                  backgroundColor: AppColors.dangerSoft,
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 ),
                 onPressed: () {
@@ -440,7 +529,7 @@ class _RunScreenState extends State<RunScreen> {
                   );
                 },
                 icon: const Icon(Icons.report_problem_rounded, size: 18),
-                label: const Text('Report', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5)),
+                label: const Text('Report', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
               ),
             ),
           if (!_starting && _error == null)
@@ -475,31 +564,32 @@ class _RunScreenState extends State<RunScreen> {
                 )
               : Column(
                   children: [
+                    const QueueBanner(),
                     if (notice != null)
                       Container(
                         width: double.infinity,
-                        color: Colors.amber.shade100,
+                        color: AppColors.warnSoft,
                         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                         child: Row(
                           children: [
-                            Icon(Icons.schedule, color: Colors.amber.shade900, size: 20),
+                            Icon(Icons.schedule, color: AppColors.warnDark, size: 20),
                             const SizedBox(width: 10),
-                            Expanded(child: Text(notice, style: TextStyle(color: Colors.amber.shade900, fontSize: 13))),
+                            Expanded(child: Text(notice, style: TextStyle(color: AppColors.warnDark, fontSize: 13))),
                           ],
                         ),
                       ),
                     if (_paused)
                       Container(
                         width: double.infinity,
-                        color: Colors.blue.shade50,
+                        color: AppColors.brandSoft,
                         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                         child: Row(
                           children: [
-                            Icon(Icons.pause_circle, color: Colors.blue.shade700),
+                            Icon(Icons.pause_circle, color: AppColors.brand),
                             const SizedBox(width: 10),
                             Expanded(
                               child: Text('Route paused. Scanning is off until you resume.',
-                                  style: TextStyle(color: Colors.blue.shade800, fontWeight: FontWeight.w600)),
+                                  style: TextStyle(color: AppColors.brandDark, fontWeight: FontWeight.w600)),
                             ),
                           ],
                         ),
@@ -529,20 +619,20 @@ class _RunScreenState extends State<RunScreen> {
                           final at = fmtTime(cp['scanned_at']?.toString());
                           return Container(
                             decoration: BoxDecoration(
-                              color: ok ? Colors.green.shade50 : Colors.white,
+                              color: ok ? AppColors.okSoft : Colors.white,
                               borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: ok ? Colors.green.shade200 : Colors.grey.shade200),
+                              border: Border.all(color: ok ? AppColors.okSoft : AppColors.line),
                             ),
                             child: ListTile(
                               leading: CircleAvatar(
                                 radius: 16,
-                                backgroundColor: ok ? Colors.green.shade700 : Colors.blueGrey.shade100,
+                                backgroundColor: ok ? AppColors.ok : AppColors.line,
                                 child: ok
                                     ? const Icon(Icons.check, color: Colors.white, size: 18)
                                     : Text(
                                         '${i + 1}',
                                         style: TextStyle(
-                                          color: Colors.blueGrey.shade900,
+                                          color: AppColors.ink,
                                           fontWeight: FontWeight.w800,
                                           fontSize: 13,
                                         ),
@@ -587,7 +677,7 @@ class _RunScreenState extends State<RunScreen> {
                                 Expanded(
                                   child: OutlinedButton.icon(
                                     onPressed: _busy ? null : _end,
-                                    style: OutlinedButton.styleFrom(foregroundColor: Colors.red.shade700),
+                                    style: OutlinedButton.styleFrom(foregroundColor: AppColors.danger),
                                     icon: const Icon(Icons.stop_circle_outlined),
                                     label: const Text('End route'),
                                   ),

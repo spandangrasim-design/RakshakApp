@@ -18,14 +18,17 @@ export interface TenantFeatures {
     enabled: boolean
     allow_route_assignment: boolean
     allow_live_gps_trail: boolean
-    allow_geofence_audit: boolean
     allow_guest_enrollment: boolean // lets field guards join from the no-login Field app with a site code
     allow_daily_reports: boolean    // daily shift report emails to supervisors
+    allow_plant_management: boolean
+    allow_shift_timing: boolean     // PHASE13_SHIFT_SWITCH: a shift can be set for each person
   }
   module_incidents: {
     enabled: boolean
     allow_web_ticket_queue: boolean
     allow_mobile_incident_creation: boolean
+    allow_assignment_groups: boolean   // PHASE12_INCIDENT_GROUPS: alerts / assignment by group
+    allow_plant_routing: boolean       // alerts / assignment by plant (location)
     allowed_creation_options: {
       option_1_severity: boolean
       option_2_category: boolean
@@ -36,20 +39,23 @@ export interface TenantFeatures {
   }
   module_integrations: {
     enabled: boolean
-    channels: { gmail_oauth: boolean; whatsapp_api: boolean; telegram_bot: boolean }
+    channels: { gmail_oauth: boolean; smtp_email: boolean; whatsapp_api: boolean; telegram_bot: boolean }
   }
   module_qr_generator: { enabled: boolean; allow_pdf_export: boolean }
   module_activity_logs: { enabled: boolean }
   module_sync_queue: { enabled: boolean }
+  module_geofencing: { enabled: boolean } // Level 1: Super Admin allows the Geofencing module for this industry
 }
 
 // Nothing is licensed by default. A new tenant must be explicitly provisioned.
 export const NO_FEATURES: TenantFeatures = {
-  module_patrol: { enabled: false, allow_route_assignment: false, allow_live_gps_trail: false, allow_geofence_audit: false, allow_guest_enrollment: false, allow_daily_reports: false },
+  module_patrol: { enabled: false, allow_route_assignment: false, allow_live_gps_trail: false, allow_guest_enrollment: false, allow_daily_reports: false, allow_plant_management: false, allow_shift_timing: false },
   module_incidents: {
     enabled: false,
     allow_web_ticket_queue: false,
     allow_mobile_incident_creation: false,
+    allow_assignment_groups: false,
+    allow_plant_routing: false,
     allowed_creation_options: {
       option_1_severity: false,
       option_2_category: false,
@@ -58,10 +64,11 @@ export const NO_FEATURES: TenantFeatures = {
       option_6_camera_photo: false,
     },
   },
-  module_integrations: { enabled: false, channels: { gmail_oauth: false, whatsapp_api: false, telegram_bot: false } },
+  module_integrations: { enabled: false, channels: { gmail_oauth: false, smtp_email: false, whatsapp_api: false, telegram_bot: false } },
   module_qr_generator: { enabled: false, allow_pdf_export: false },
   module_activity_logs: { enabled: false },
   module_sync_queue: { enabled: false },
+  module_geofencing: { enabled: false },
 }
 
 // Every flag is read with `=== true` so a missing/garbled value can never grant access.
@@ -79,14 +86,17 @@ export function normalizeTenantFeatures(raw: any): TenantFeatures {
       enabled: t(p.enabled),
       allow_route_assignment: t(p.enabled) && t(p.allow_route_assignment),
       allow_live_gps_trail: t(p.enabled) && t(p.allow_live_gps_trail),
-      allow_geofence_audit: t(p.enabled) && t(p.allow_geofence_audit),
       allow_guest_enrollment: t(p.enabled) && t(p.allow_guest_enrollment),
       allow_daily_reports: t(p.enabled) && t(p.allow_daily_reports),
+      allow_plant_management: t(p.enabled) && t(p.allow_plant_management),
+      allow_shift_timing: t(p.enabled) && t(p.allow_shift_timing),
     },
     module_incidents: {
       enabled: t(i.enabled),
       allow_web_ticket_queue: t(i.enabled) && t(i.allow_web_ticket_queue),
       allow_mobile_incident_creation: t(i.enabled) && t(i.allow_mobile_incident_creation),
+      allow_assignment_groups: t(i.enabled) && t(i.allow_assignment_groups),
+      allow_plant_routing: t(i.enabled) && t(i.allow_plant_routing),
       allowed_creation_options: {
         option_1_severity: t(i.enabled) && t(o.option_1_severity),
         option_2_category: t(i.enabled) && t(o.option_2_category),
@@ -99,6 +109,7 @@ export function normalizeTenantFeatures(raw: any): TenantFeatures {
       enabled: t(g.enabled),
       channels: {
         gmail_oauth: t(g.enabled) && t(ch.gmail_oauth),
+        smtp_email: t(g.enabled) && t(ch.smtp_email),
         whatsapp_api: t(g.enabled) && t(ch.whatsapp_api),
         telegram_bot: t(g.enabled) && t(ch.telegram_bot),
       },
@@ -106,6 +117,7 @@ export function normalizeTenantFeatures(raw: any): TenantFeatures {
     module_qr_generator: { enabled: t(q.enabled), allow_pdf_export: t(q.enabled) && t(q.allow_pdf_export) },
     module_activity_logs: { enabled: t((r.module_activity_logs || {}).enabled) },
     module_sync_queue: { enabled: t((r.module_sync_queue || {}).enabled) },
+    module_geofencing: { enabled: t((r.module_geofencing || {}).enabled) },
   }
 }
 
@@ -189,11 +201,17 @@ export function resolveAccess(tenantRaw: any, user: Partial<AppPermissions> | nu
       module_integrations: tf.module_integrations.enabled,
       module_activity_logs: tf.module_activity_logs.enabled,
       module_sync_queue: tf.module_sync_queue.enabled,
+      module_geofencing: tf.module_geofencing.enabled,
+      incident_groups: inc.enabled && inc.allow_assignment_groups,
+      incident_plant_routing: inc.enabled && inc.allow_plant_routing,
       integration_gmail: tf.module_integrations.channels.gmail_oauth,
+      integration_smtp: tf.module_integrations.channels.smtp_email,
       integration_whatsapp: tf.module_integrations.channels.whatsapp_api,
       integration_telegram: tf.module_integrations.channels.telegram_bot,
       daily_reports: tf.module_patrol.allow_daily_reports,
       guest_enrollment: tf.module_patrol.allow_guest_enrollment,
+      manage_plants: tf.module_patrol.allow_plant_management,
+      shift_timing: tf.module_patrol.allow_shift_timing,
     },
     incident_form_fields: fields,
   }
@@ -257,15 +275,16 @@ export async function buildAuthContext(
     // Platform owner bypasses tenant licensing entirely.
     access = resolveAccess(
       {
-        module_patrol: { enabled: true, allow_route_assignment: true, allow_live_gps_trail: true, allow_geofence_audit: true, allow_guest_enrollment: true, allow_daily_reports: true },
+        module_patrol: { enabled: true, allow_route_assignment: true, allow_live_gps_trail: true, allow_guest_enrollment: true, allow_daily_reports: true, allow_plant_management: true, allow_shift_timing: true },
         module_incidents: {
           enabled: true, allow_web_ticket_queue: true, allow_mobile_incident_creation: true,
+          allow_assignment_groups: true, allow_plant_routing: true,
           allowed_creation_options: {
             option_1_severity: true, option_2_category: true,
             option_4_title: true, option_5_description: true, option_6_camera_photo: true,
           },
         },
-        module_integrations: { enabled: true, channels: { gmail_oauth: true, whatsapp_api: true, telegram_bot: true } },
+        module_integrations: { enabled: true, channels: { gmail_oauth: true, smtp_email: true, whatsapp_api: true, telegram_bot: true } },
         module_qr_generator: { enabled: true, allow_pdf_export: true },
         module_activity_logs: { enabled: true },
         module_sync_queue: { enabled: true },
@@ -307,6 +326,8 @@ export function uiModules(ctx: AuthContext): Record<string, boolean> {
     module_sync_queue: p.sync_queue,
     module_qr_generator: false,
     module_integrations: false,
+    incident_groups: ctx.access.visible_modules.incident_groups === true,
+    incident_plant_routing: ctx.access.visible_modules.incident_plant_routing === true,
   }
 }
 
