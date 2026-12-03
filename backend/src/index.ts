@@ -5,6 +5,7 @@ import { cors } from 'hono/cors'
 import { sign, verify } from 'hono/jwt' 
 import { createClient } from '@supabase/supabase-js'
 import { registerGeofenceRoutes } from './geofence/routes'
+import { registerGroupRoutes } from './groups/routes'
 import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
@@ -674,6 +675,8 @@ const incidentsMod = requireModule('module_incidents')
 
 // PHASE1: geofence admin + policy API (must stay AFTER the global requireAuth middleware above)
 registerGeofenceRoutes(app, { getSupabase, adminOnly: adminTiers })
+// PHASE12_INCIDENT_GROUPS: assignment groups (404 unless the Super Admin switched them on for the industry)
+registerGroupRoutes(app, { getSupabase, adminOnly: adminTiers, gate: requireTenantFlag((f) => f.module_incidents.allow_assignment_groups), incidentsMod, splitEmails })
 // PHASE2: server-side geofence enforcement for guard actions (AUDIT = record only, ENFORCE = block). Off unless L1+L2+active fence.
 app.use('/api/v1/*', geofenceGate({ getSupabase }))
 
@@ -5414,28 +5417,19 @@ app.post('/api/v1/incidents', async (c) => {
       ? await storeImage(c.env.R2_BUCKET, url.origin, 'incidents', 'photo', photo_url)
       : null;
 
-    const targetPlant = String(plant_name || 'Test Plant').trim();
-    const targetPlantCode = String(plant_code || '').trim() || null;
+    // PHASE12_INCIDENT_GROUPS: the alert goes to the plant (if plant routing is on) and/or the assignment group (if groups are on).
+    const routing = incidentRouting(authCtx);
+    const pickedPlant = routing.plants
+      ? await resolveIncidentPlant(supabase, authCtx.tenant_id, authCtx.guard_id, plant_id, plant_name)
+      : { id: null as string | null, name: '', code: null as string | null };
+    const targetPlant = pickedPlant.name;
+    const targetPlantCode = String(plant_code || '').trim() || pickedPlant.code || null;
+    const pickedGroup = routing.groups ? await loadActiveGroup(supabase, authCtx.tenant_id, body.assignment_group_id) : null;
+    if (routing.groups && body.assignment_group_id && !pickedGroup) return c.json({ success: false, message: 'Select a valid active assignment group.' }, 400);
     const targetAssignee = assigned_to ? String(assigned_to).trim() : '';
     if (targetAssignee) {
-      let plantQuery = supabase.from('plants').select('id, name, assigned_guard_ids, is_active').eq('tenant_id', authCtx.tenant_id);
-      plantQuery = plant_id ? plantQuery.eq('id', plant_id) : plantQuery.eq('name', targetPlant);
-      const { data: selectedPlant } = await plantQuery.maybeSingle();
-      if (!selectedPlant || selectedPlant.is_active === false) return c.json({ success: false, message: 'Select a valid active plant before assigning a responder.' }, 400);
-      const [{ data: candidates }, { data: profileRow }] = await Promise.all([
-        supabase.from('guards').select('guard_id, full_name, assigned_plants, is_active').eq('tenant_id', authCtx.tenant_id).eq('full_name', targetAssignee),
-        supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
-      ]);
-      let profileMap: Record<string, any> = {};
-      try { profileMap = profileRow?.key_value ? JSON.parse(profileRow.key_value) : {}; } catch (_) {}
-      const eligible = (candidates || []).some((g: any) => {
-        if (g.is_active === false) return false;
-        const profilePlants = Array.isArray(g.assigned_plants)
-          ? g.assigned_plants
-          : (Array.isArray(profileMap[g.guard_id]?.assigned_plants) ? profileMap[g.guard_id].assigned_plants : []);
-        return profilePlants.some((p: string) => p.trim().toLowerCase() === targetPlant.toLowerCase());
-      });
-      if (!eligible) return c.json({ success: false, message: 'The selected responder is not assigned to this plant.' }, 403);
+      const bad = await checkAssignee(supabase, authCtx.tenant_id, targetAssignee, { id: pickedPlant.id, name: targetPlant }, pickedGroup, routing);
+      if (bad) return c.json({ success: false, message: bad.message }, bad.status);
     }
 
     const insertRecord: Record<string, any> = {
@@ -5443,7 +5437,7 @@ app.post('/api/v1/incidents', async (c) => {
       guard_id: resolvedGuardId,
       title: title || (description ? description.substring(0, 40) : 'Security Incident'),
       description: description || title || 'Security Incident',
-      plant_id: plant_id || null,
+      plant_id: pickedPlant.id || null,
       plant_name: targetPlant,
       plant_code: targetPlantCode,
       priority: priority || null,
@@ -5454,6 +5448,7 @@ app.post('/api/v1/incidents', async (c) => {
       status: 'OPEN',
       assigned_to: targetAssignee || null,
       tenant_id: authCtx.tenant_id,
+      ...(pickedGroup ? { assignment_group_id: pickedGroup.id, assignment_group: pickedGroup.name } : {}),
       reported_at: reported_at || new Date().toISOString()
     };
 
@@ -5510,15 +5505,18 @@ app.post('/api/v1/incidents', async (c) => {
         plantCode: targetPlantCode || '',
         description: description || title || 'Security Incident',
         photoUrl: finalPhotoUrl,
-        assignedTo: targetAssignee || 'Unassigned (Group Queue)',
+        assignedTo: targetAssignee || 'Unassigned (waiting for assignment)',
         status: 'OPEN',
         tenantId: authCtx.tenant_id,
+        groupId: pickedGroup?.id || null,
+        groupName: pickedGroup?.name || '',
+        includeManagerFallback: !targetPlant && !pickedGroup,
         caseNumber: data?.case_number ?? insertRecord.case_number ?? null,
       });
     }
 
     const emailLogLine = emailResult.ok
-      ? `Incident created for Plant [${targetPlant}] & Auto-Email Dispatched to (${emailResult.recipients.join(', ')})`
+      ? `Incident created for ${routeText(targetPlant, pickedGroup?.name || '')} & Auto-Email Dispatched to (${emailResult.recipients.join(', ')})`
       : `Incident created. Auto-Email Notice: ${emailResult.error}`;
 
     await supabase.from('incident_updates').insert([{
@@ -5557,6 +5555,8 @@ app.get('/api/v1/incidents', async (c) => {
     const statusFilter = (c.req.query('status') || '').trim().toUpperCase();
     const priorityFilter = (c.req.query('priority') || '').trim().toUpperCase();
     const plantFilter = (c.req.query('plant_name') || '').trim();
+    const groupFilter = (c.req.query('assignment_group_id') || '').trim();
+    const unassignedFilter = c.req.query('unassigned') === '1';
     const qRaw = (c.req.query('q') || '').trim();
     const searchField = (c.req.query('search_field') || 'all').trim();
 
@@ -5602,6 +5602,8 @@ app.get('/api/v1/incidents', async (c) => {
     if (plantFilter && plantFilter !== 'ALL') {
       incQuery = incQuery.eq('plant_name', plantFilter);
     }
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(groupFilter)) incQuery = incQuery.eq('assignment_group_id', groupFilter);
+    if (unassignedFilter) incQuery = incQuery.is('assigned_to', null);
 
     if (qRaw) {
       const safeQ = qRaw.replace(/[,%()]/g, '');
@@ -5776,28 +5778,23 @@ app.patch('/api/v1/incidents/:id', async (c) => {
         ? (body.assigned_to && String(body.assigned_to).trim() !== '' ? String(body.assigned_to).trim() : null)
         : undefined;
 
-    // Enforce plant membership on the server; the dropdown is only a convenience, not a security boundary.
+    // PHASE12_INCIDENT_GROUPS: a responder must belong to the chosen group or plant (server rule; the dropdown is only a convenience).
+    const routing = incidentRouting(c.get('auth'));
+    let newGroup: IncidentGroup | null | undefined = undefined;   // undefined = not touched, null = cleared
+    if (routing.groups && body.assignment_group_id !== undefined) {
+      if (!body.assignment_group_id) newGroup = null;
+      else {
+        newGroup = await loadActiveGroup(supabase, current.tenant_id, body.assignment_group_id);
+        if (!newGroup) return c.json({ success: false, message: 'Select a valid active assignment group.' }, 400);
+      }
+    }
+    const effectiveGroup: IncidentGroup | null = !routing.groups ? null
+      : (newGroup !== undefined ? newGroup : (current.assignment_group_id ? await loadActiveGroup(supabase, current.tenant_id, current.assignment_group_id) : null));
+    const effectivePlantId = routing.plants ? (body.plant_id !== undefined ? body.plant_id : current.plant_id) : null;
+    const effectivePlantName = routing.plants ? (body.plant_name !== undefined ? String(body.plant_name) : String(current.plant_name || '')) : '';
     if (normalizedNewAssignee) {
-      const plantId = body.plant_id !== undefined ? body.plant_id : current.plant_id;
-      const plantName = body.plant_name !== undefined ? String(body.plant_name) : String(current.plant_name || '');
-      let plantQuery = supabase.from('plants').select('id, name, assigned_guard_ids, is_active').eq('tenant_id', current.tenant_id);
-      plantQuery = plantId ? plantQuery.eq('id', plantId) : plantQuery.eq('name', plantName);
-      const { data: plant } = await plantQuery.maybeSingle();
-      if (!plant || plant.is_active === false) return c.json({ success: false, message: 'Select a valid active plant before assigning a responder.' }, 400);
-      const [{ data: candidates }, { data: profileRow }] = await Promise.all([
-        supabase.from('guards').select('guard_id, full_name, assigned_plants, is_active').eq('tenant_id', current.tenant_id).eq('full_name', normalizedNewAssignee),
-        supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
-      ]);
-      let profileMap: Record<string, any> = {};
-      try { profileMap = profileRow?.key_value ? JSON.parse(profileRow.key_value) : {}; } catch (_) {}
-      const eligible = (candidates || []).some((g: any) => {
-        if (g.is_active === false) return false;
-        const profilePlants = Array.isArray(g.assigned_plants)
-          ? g.assigned_plants
-          : (Array.isArray(profileMap[g.guard_id]?.assigned_plants) ? profileMap[g.guard_id].assigned_plants : []);
-        return profilePlants.some((p: string) => p.trim().toLowerCase() === plantName.trim().toLowerCase());
-      });
-      if (!eligible) return c.json({ success: false, message: 'The selected responder is not assigned to this plant.' }, 403);
+      const bad = await checkAssignee(supabase, current.tenant_id, normalizedNewAssignee, { id: effectivePlantId || null, name: effectivePlantName }, effectiveGroup, routing);
+      if (bad) return c.json({ success: false, message: bad.message }, bad.status);
     }
 
     if (body.category !== undefined && String(body.category) !== String(current.category || '')) {
@@ -5819,6 +5816,7 @@ app.patch('/api/v1/incidents/:id', async (c) => {
     if (body.urgency !== undefined) updates.urgency = body.urgency;
     if (normalizedNewAssignee !== undefined) updates.assigned_to = normalizedNewAssignee;
     if (body.guard_id !== undefined) updates.guard_id = body.guard_id;
+    if (newGroup !== undefined) { updates.assignment_group_id = newGroup ? newGroup.id : null; updates.assignment_group = newGroup ? newGroup.name : null; }
 
     let { data: updatedIncident, error: updateErr } = await supabase
       .from('incidents')
@@ -5857,7 +5855,12 @@ app.patch('/api/v1/incidents/:id', async (c) => {
       changes.push(`State changed from ${current.status} to ${body.status}`);
     }
 
+    const groupChanged = newGroup !== undefined && (newGroup ? newGroup.id : null) !== (current.assignment_group_id || null);
+    if (groupChanged) {
+      changes.push(newGroup ? `Assignment group changed from "${current.assignment_group || 'None'}" to "${newGroup.name}"` : `Assignment group cleared (waiting for assignment)`);
+    }
     const plantChanged =
+      routing.plants &&
       body.plant_name !== undefined &&
       body.plant_name !== (current.plant_name || '');
     if (plantChanged) {
@@ -5885,10 +5888,10 @@ app.patch('/api/v1/incidents/:id', async (c) => {
     };
     let emailLogLine = '';
 
-    if (plantChanged || (assigneeChanged && newAssigneeClean !== '')) {
+    if (plantChanged || groupChanged || (assigneeChanged && newAssigneeClean !== '')) {
       emailTriggered = true;
-        const targetPlant = body.plant_name || current.plant_name || '';
-      const targetAssignee = newAssigneeClean || 'Unassigned (Group Queue)';
+      const targetPlant = routing.plants ? String(body.plant_name || current.plant_name || '') : '';
+      const targetAssignee = newAssigneeClean || currentAssigneeClean || 'Unassigned (waiting for assignment)';
 
       emailDispatchResult = await sendPlantIncidentEmail(c.env, {
         incidentId,
@@ -5902,11 +5905,14 @@ app.patch('/api/v1/incidents/:id', async (c) => {
         workNote: body.work_note,
         tenantId: current.tenant_id,
         caseNumber: current.case_number ?? null,
+        groupId: effectiveGroup?.id || null,
+        groupName: effectiveGroup?.name || '',
+        includeManagerFallback: !targetPlant && !effectiveGroup,
       });
 
       emailLogLine = emailDispatchResult.ok
-        ? `Auto-Email Dispatched for Plant [${targetPlant}] to (${emailDispatchResult.recipients.join(', ')})`
-        : `Auto-Email Notice for Plant [${targetPlant}]: ${emailDispatchResult.error}`;
+        ? `Auto-Email Dispatched for ${routeText(targetPlant, effectiveGroup?.name || '')} to (${emailDispatchResult.recipients.join(', ')})`
+        : `Auto-Email Notice for ${routeText(targetPlant, effectiveGroup?.name || '')}: ${emailDispatchResult.error}`;
     }
 
     let createdActivity = null;
@@ -6181,6 +6187,101 @@ async function getValidGmailAccessToken(
   };
 }
 
+// ---------- PHASE12_INCIDENT_GROUPS: where an incident alert goes ----------
+// Two independent routes, each switched on or off per industry by the Super Admin:
+//   Plant routing   -> the plant's users + the plant's own To/CC mail IDs
+//   Assignment group-> the group's members + the group's own To/CC mail IDs
+// If both are on and only one is chosen on the incident, only that one gets the alert. Both chosen = both, each person once.
+// Neither chosen = "waiting for assignment": the alert goes to the manager so nothing is lost.
+type IncidentRouting = { groups: boolean; plants: boolean }
+type IncidentGroup = { id: string; name: string; member_ids: string[] }
+
+function incidentRouting(a: any): IncidentRouting {
+  if (a?.tier === 'SUPER_ADMIN') return { groups: true, plants: true }
+  const i = a?.tenant_features?.module_incidents || {}
+  return { groups: i.allow_assignment_groups === true, plants: i.allow_plant_routing === true }
+}
+
+function routeText(plant: string, group: string): string {
+  const parts: string[] = []
+  if (plant) parts.push(`Plant [${plant}]`)
+  if (group) parts.push(`Group [${group}]`)
+  return parts.length ? parts.join(' + ') : 'no plant or group - waiting for assignment (sent to the manager)'
+}
+
+async function loadActiveGroup(supabase: any, tenantId: string | null, groupId: any): Promise<IncidentGroup | null> {
+  const id = String(groupId || '').trim()
+  if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return null
+  const r = await supabase.from('assignment_groups').select('id, name, member_ids, is_active').eq('tenant_id', tenantId).eq('id', id).maybeSingle()
+  if (r.error || !r.data || r.data.is_active === false) return null
+  return { id: String(r.data.id), name: String(r.data.name), member_ids: (Array.isArray(r.data.member_ids) ? r.data.member_ids : []).map((x: any) => String(x)) }
+}
+
+/** The incident's plant. Chosen plant wins; otherwise the guard's own plant; otherwise the industry's only plant; otherwise none. */
+async function resolveIncidentPlant(supabase: any, tenantId: string | null, guardId: string | null, plantId: any, plantName: any): Promise<{ id: string | null; name: string; code: string | null }> {
+  const none = { id: null as string | null, name: '', code: null as string | null }
+  const wantId = String(plantId || '').trim()
+  const wantName = String(plantName || '').trim()
+  const res = await supabase.from('plants').select('id, name, plant_code, is_active').eq('tenant_id', tenantId)
+  const plants = (res.data || []).filter((p: any) => p.is_active !== false)
+  const pick = (p: any) => ({ id: String(p.id), name: String(p.name), code: p.plant_code ? String(p.plant_code) : null })
+  if (wantId) { const p = plants.find((x: any) => String(x.id) === wantId); if (p) return pick(p) }
+  if (wantName) {
+    const p = plants.find((x: any) => String(x.name || '').trim().toLowerCase() === wantName.toLowerCase())
+    return p ? pick(p) : { id: null, name: wantName, code: null }
+  }
+  if (guardId) {
+    const [g, blob] = await Promise.all([
+      supabase.from('guards').select('guard_id, assigned_plants').eq('tenant_id', tenantId).eq('guard_id', guardId).maybeSingle(),
+      supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
+    ])
+    let ext: Record<string, any> = {}
+    try { if (blob?.data?.key_value) ext = JSON.parse(blob.data.key_value) } catch (_) {}
+    const mineNames: string[] = (Array.isArray(g?.data?.assigned_plants) && g.data.assigned_plants.length > 0
+      ? g.data.assigned_plants : (Array.isArray(ext[guardId]?.assigned_plants) ? ext[guardId].assigned_plants : [])).map((n: any) => String(n).trim().toLowerCase())
+    const mine = plants.filter((p: any) => mineNames.includes(String(p.name || '').trim().toLowerCase()))
+    if (mine.length === 1) return pick(mine[0])
+    if (mine.length > 1) return none
+  }
+  if (plants.length === 1) return pick(plants[0])
+  return none
+}
+
+/** May this person be made the responder? Member of the chosen group, or assigned to the chosen plant. null = fine. */
+async function checkAssignee(
+  supabase: any, tenantId: string | null, assignee: string,
+  plant: { id: string | null; name: string }, group: IncidentGroup | null, routing: IncidentRouting
+): Promise<null | { status: 400 | 403; message: string }> {
+  const [cand, profileRow] = await Promise.all([
+    supabase.from('guards').select('guard_id, full_name, assigned_plants, is_active').eq('tenant_id', tenantId).eq('full_name', assignee),
+    supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
+  ])
+  const active = (cand.data || []).filter((g: any) => g.is_active !== false)
+  if (!routing.plants && !routing.groups) {
+    return active.length ? null : { status: 403, message: 'The selected responder is not an active user of this industry.' }
+  }
+  let plantOk = false
+  if (routing.plants && plant.name) {
+    let q = supabase.from('plants').select('id, name, is_active').eq('tenant_id', tenantId)
+    q = plant.id ? q.eq('id', plant.id) : q.eq('name', plant.name)
+    const { data: p } = await q.maybeSingle()
+    plantOk = !!p && p.is_active !== false
+  }
+  if (!plantOk && !group) {
+    return { status: 400, message: routing.groups ? 'Choose an assignment group before assigning a responder.' : 'Select a valid active plant before assigning a responder.' }
+  }
+  let profileMap: Record<string, any> = {}
+  try { profileMap = profileRow?.data?.key_value ? JSON.parse(profileRow.data.key_value) : {} } catch (_) {}
+  const eligible = active.some((g: any) => {
+    if (group && group.member_ids.includes(String(g.guard_id))) return true
+    if (!plantOk) return false
+    const plants = Array.isArray(g.assigned_plants) ? g.assigned_plants : (Array.isArray(profileMap[g.guard_id]?.assigned_plants) ? profileMap[g.guard_id].assigned_plants : [])
+    return plants.some((p: string) => String(p).trim().toLowerCase() === plant.name.trim().toLowerCase())
+  })
+  if (eligible) return null
+  return { status: 403, message: group && plantOk ? 'The selected responder is not in this group or plant.' : group ? 'The selected responder is not a member of this assignment group.' : 'The selected responder is not assigned to this plant.' }
+}
+
 async function sendPlantIncidentEmail(
   env: Bindings,
   params: {
@@ -6196,6 +6297,8 @@ async function sendPlantIncidentEmail(
     includeManagerFallback?: boolean;
     tenantId?: string | null;
     caseNumber?: number | null;
+    groupId?: string | null;
+    groupName?: string;
   }
 ): Promise<{ ok: boolean; recipients: string[]; error?: string }> {
   const supabase = getSupabase(env);
@@ -6226,6 +6329,7 @@ async function sendPlantIncidentEmail(
   let matchedPlantCode = '';
   let plantToEmails: string[] = [];
   let plantCcEmails: string[] = [];
+  let plantMuted = false;
   if (targetPlantClean) {
     let plantQ: any = await supabase
       .from('plants')
@@ -6237,14 +6341,16 @@ async function sendPlantIncidentEmail(
       (p: any) => String(p.name || '').trim().toLowerCase() === targetPlantClean
     );
     if (matchedPlant) {
-      if (matchedPlant.email_notifications_enabled === false) {
-        return { ok: false, recipients: [], error: `Email notifications are disabled for plant "${matchedPlant.name}".` };
-      }
       matchedPlantCode = matchedPlant.plant_code || '';
-      plantToEmails = splitEmails(matchedPlant.to_emails);
-      plantCcEmails = splitEmails(matchedPlant.cc_emails);
-      if (Array.isArray(matchedPlant.assigned_guard_ids)) {
-        plantGuardIds = new Set(matchedPlant.assigned_guard_ids.map((id: any) => String(id)));
+      if (matchedPlant.email_notifications_enabled === false) {
+        if (!params.groupId) return { ok: false, recipients: [], error: `Email notifications are disabled for plant "${matchedPlant.name}".` };
+        plantMuted = true;   // the plant is muted, the assignment group still gets its alert
+      } else {
+        plantToEmails = splitEmails(matchedPlant.to_emails);
+        plantCcEmails = splitEmails(matchedPlant.cc_emails);
+        if (Array.isArray(matchedPlant.assigned_guard_ids)) {
+          plantGuardIds = new Set(matchedPlant.assigned_guard_ids.map((id: any) => String(id)));
+        }
       }
     }
   }
@@ -6261,7 +6367,7 @@ async function sendPlantIncidentEmail(
 
     const assignedInPlantTable = plantGuardIds.has(String(g.guard_id));
     const assignedInGuardProfile =
-      targetPlantClean !== '' &&
+      targetPlantClean !== '' && !plantMuted &&
       gPlants.some((p) => (p || '').trim().toLowerCase() === targetPlantClean);
 
     const memberEmail = safeEmail(g.email || ext.email || '');
@@ -6269,6 +6375,26 @@ async function sendPlantIncidentEmail(
       recipientSet.add(memberEmail);
     }
   });
+
+  // PHASE12_INCIDENT_GROUPS: the assignment group's members + its own To / CC mail IDs
+  let groupCcEmails: string[] = [];
+  let groupLabel = (params.groupName || '').trim();
+  if (params.groupId) {
+    const gq: any = await supabase.from('assignment_groups').select('name, member_ids, to_emails, cc_emails, is_active').eq('tenant_id', params.tenantId).eq('id', params.groupId).maybeSingle();
+    const grp = gq?.data;
+    if (grp && grp.is_active !== false) {
+      groupLabel = String(grp.name || groupLabel);
+      const memberIds = new Set((Array.isArray(grp.member_ids) ? grp.member_ids : []).map((x: any) => String(x)));
+      (guardsRes.data || []).forEach((g: any) => {
+        if (g.is_active === false || !memberIds.has(String(g.guard_id))) return;
+        const gExt = extProfilesMap[g.guard_id] || {};
+        const em = safeEmail(g.email || gExt.email || '');
+        if (em) recipientSet.add(em);
+      });
+      for (const e of splitEmails(grp.to_emails)) recipientSet.add(e);
+      groupCcEmails = splitEmails(grp.cc_emails);
+    }
+  }
 
   if (params.includeManagerFallback) {
     const managerEmail = safeEmail(configMap['MANAGER_EMAIL'] || '');
@@ -6280,7 +6406,7 @@ async function sendPlantIncidentEmail(
   for (const e of plantToEmails) recipientSet.add(e);   // the plant's own To mail IDs (no login needed)
   const mailGroups = dedupeMailGroups({
     to: Array.from(recipientSet),
-    cc: [...plantCcEmails, ...splitEmails(configMap['INCIDENT_ALERT_CC'])],
+    cc: [...plantCcEmails, ...groupCcEmails, ...splitEmails(configMap['INCIDENT_ALERT_CC'])],
     bcc: splitEmails(configMap['INCIDENT_ALERT_BCC']),
   });
   const recipients = mailGroups.to;
@@ -6289,7 +6415,7 @@ async function sendPlantIncidentEmail(
     return {
       ok: false,
       recipients: [],
-      error: `No users assigned to plant "${params.plantName || 'Unassigned Plant'}" have an email address configured.`,
+      error: `No email address is configured for ${params.plantName ? `plant "${params.plantName}"` : groupLabel ? `group "${groupLabel}"` : 'this incident (set a manager email in Integrations)'}.`,
     };
   }
 
@@ -6297,9 +6423,10 @@ async function sendPlantIncidentEmail(
     ? `RKS-${String(params.caseNumber).padStart(6, '0')}`
     : `RKS-${params.incidentId.replace(/[^0-9]/g, '').padEnd(6, '0').slice(0, 6)}`;
   const finalPlantCode = (params.plantCode || matchedPlantCode || '').trim();
+  const routeName = params.plantName || groupLabel || 'Awaiting assignment';
   const plantLabel = params.plantName
     ? `${params.plantName}${finalPlantCode ? ` (${finalPlantCode})` : ''}`
-    : 'Unassigned Plant';
+    : routeName;
   const subjectText = `[Rakshak Alert - ${plantLabel}] Case ${caseNumber}`;
   const encodedSubject = `=?utf-8?B?${utf8ToBase64(subjectText)}?=`;
 
@@ -6309,11 +6436,11 @@ async function sendPlantIncidentEmail(
       <div style="background: #0f172a; color: #ffffff; padding: 16px 20px;">
         <h2 style="margin: 0; font-size: 17px;">Rakshak Security Dispatch Alert</h2>
         <p style="margin: 4px 0 0; font-size: 12px; color: #94a3b8;">
-          Plant Name: <strong style="color:#38bdf8;">${esc(params.plantName || 'Unassigned Plant')}</strong>${finalPlantCode ? ` • Plant ID: <strong style="color:#38bdf8;">${esc(finalPlantCode)}</strong>` : ''} • Case: ${caseNumber}
+          ${params.plantName ? 'Plant Name' : groupLabel ? 'Assignment Group' : 'Routing'}: <strong style="color:#38bdf8;">${esc(routeName)}</strong>${finalPlantCode ? ` • Plant ID: <strong style="color:#38bdf8;">${esc(finalPlantCode)}</strong>` : ''} • Case: ${caseNumber}
         </p>
       </div>
       <div style="padding: 20px; color: #1e293b; font-size: 13px; line-height: 1.6; background: #ffffff;">
-        <p style="margin-top:0;">This security incident has been routed to <strong>${esc(params.plantName || 'Unassigned Plant')}${finalPlantCode ? ` (${esc(finalPlantCode)})` : ''}</strong>.</p>
+        <p style="margin-top:0;">This security incident has been routed to <strong>${esc(routeName)}${params.plantName && finalPlantCode ? ` (${esc(finalPlantCode)})` : ''}</strong>${params.plantName && groupLabel ? ` and assignment group <strong>${esc(groupLabel)}</strong>` : ''}.</p>
         <table style="width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13px;">
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold; width: 35%;">Case ID</td>
@@ -6321,19 +6448,23 @@ async function sendPlantIncidentEmail(
           </tr>
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Plant Name</td>
-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;"><strong>${esc(params.plantName || 'Unassigned Plant')}</strong></td>
+            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;"><strong>${esc(params.plantName || '—')}</strong></td>
           </tr>
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Plant ID</td>
             <td style="padding: 6px 8px; border: 1px solid #e2e8f0; font-family: monospace;"><strong>${esc(finalPlantCode || '—')}</strong></td>
           </tr>
+          ${groupLabel ? `<tr>
+            <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Assignment Group</td>
+            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;"><strong>${esc(groupLabel)}</strong></td>
+          </tr>` : ''}
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Status</td>
             <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.status)}</td>
           </tr>
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Assigned Responder</td>
-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.assignedTo || 'Unassigned (Group Queue)')}</td>
+            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.assignedTo || 'Unassigned (waiting for assignment)')}</td>
           </tr>
           <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Description</td>

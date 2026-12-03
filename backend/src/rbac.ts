@@ -26,6 +26,8 @@ export interface TenantFeatures {
     enabled: boolean
     allow_web_ticket_queue: boolean
     allow_mobile_incident_creation: boolean
+    allow_assignment_groups: boolean   // PHASE12_INCIDENT_GROUPS: alerts / assignment by group
+    allow_plant_routing: boolean       // alerts / assignment by plant (location)
     allowed_creation_options: {
       option_1_severity: boolean
       option_2_category: boolean
@@ -51,6 +53,8 @@ export const NO_FEATURES: TenantFeatures = {
     enabled: false,
     allow_web_ticket_queue: false,
     allow_mobile_incident_creation: false,
+    allow_assignment_groups: false,
+    allow_plant_routing: false,
     allowed_creation_options: {
       option_1_severity: false,
       option_2_category: false,
@@ -89,6 +93,8 @@ export function normalizeTenantFeatures(raw: any): TenantFeatures {
       enabled: t(i.enabled),
       allow_web_ticket_queue: t(i.enabled) && t(i.allow_web_ticket_queue),
       allow_mobile_incident_creation: t(i.enabled) && t(i.allow_mobile_incident_creation),
+      allow_assignment_groups: t(i.enabled) && t(i.allow_assignment_groups),
+      allow_plant_routing: t(i.enabled) && t(i.allow_plant_routing),
       allowed_creation_options: {
         option_1_severity: t(i.enabled) && t(o.option_1_severity),
         option_2_category: t(i.enabled) && t(o.option_2_category),
@@ -194,6 +200,8 @@ export function resolveAccess(tenantRaw: any, user: Partial<AppPermissions> | nu
       module_activity_logs: tf.module_activity_logs.enabled,
       module_sync_queue: tf.module_sync_queue.enabled,
       module_geofencing: tf.module_geofencing.enabled,
+      incident_groups: inc.enabled && inc.allow_assignment_groups,
+      incident_plant_routing: inc.enabled && inc.allow_plant_routing,
       integration_gmail: tf.module_integrations.channels.gmail_oauth,
       integration_smtp: tf.module_integrations.channels.smtp_email,
       integration_whatsapp: tf.module_integrations.channels.whatsapp_api,
@@ -267,6 +275,7 @@ export async function buildAuthContext(
         module_patrol: { enabled: true, allow_route_assignment: true, allow_live_gps_trail: true, allow_guest_enrollment: true, allow_daily_reports: true, allow_plant_management: true },
         module_incidents: {
           enabled: true, allow_web_ticket_queue: true, allow_mobile_incident_creation: true,
+          allow_assignment_groups: true, allow_plant_routing: true,
           allowed_creation_options: {
             option_1_severity: true, option_2_category: true,
             option_4_title: true, option_5_description: true, option_6_camera_photo: true,
@@ -314,6 +323,8 @@ export function uiModules(ctx: AuthContext): Record<string, boolean> {
     module_sync_queue: p.sync_queue,
     module_qr_generator: false,
     module_integrations: false,
+    incident_groups: ctx.access.visible_modules.incident_groups === true,
+    incident_plant_routing: ctx.access.visible_modules.incident_plant_routing === true,
   }
 }
 

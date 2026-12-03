@@ -29,6 +29,8 @@ const CATALOG: ModuleDef[] = [
     children: [
       { path: 'module_incidents.allow_web_ticket_queue', label: 'Web ticket queue' },
       { path: 'module_incidents.allow_mobile_incident_creation', label: 'Mobile incident creation' },
+      { path: 'module_incidents.allow_assignment_groups', label: 'Alerts & assignment by Assignment Group' },
+      { path: 'module_incidents.allow_plant_routing', label: 'Alerts & assignment by Plant (location)' },
       { path: 'module_incidents.allowed_creation_options.option_1_severity', label: 'Form field: Severity' },
       { path: 'module_incidents.allowed_creation_options.option_2_category', label: 'Form field: Category' },
       { path: 'module_incidents.allowed_creation_options.option_4_title', label: 'Form field: Title' },
@@ -257,6 +259,9 @@ const TenantsPage: React.FC = () => {
 
   const toggle = (path: string, isModule: boolean) => {
     let next = setPath(draft, path, !getPath(draft, path));
+    if (isModule && path === 'module_incidents.enabled' && getPath(next, path) && !getPath(draft, 'module_incidents.allow_assignment_groups')) {
+      next = setPath(next, 'module_incidents.allow_assignment_groups', true);   // PHASE12_INCIDENT_GROUPS: new incident modules start with groups ON
+    }
     if (isModule && !getPath(next, path)) {
       const mod = CATALOG.find((m) => `${m.path}.enabled` === path);
       mod?.children.forEach((c) => (next = setPath(next, c.path, false)));
