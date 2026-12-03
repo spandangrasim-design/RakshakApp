@@ -218,7 +218,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
 
     if (outcome.ok) {
       _showSnack(
-        'Incident reported and routed to the selected plant.',
+        'Incident reported.',   // PHASE12_INCIDENT_APPS
         AppColors.ok,
       );
       if (mounted) Navigator.pop(context, true);

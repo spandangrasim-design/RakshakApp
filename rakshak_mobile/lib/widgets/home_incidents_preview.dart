@@ -3,6 +3,7 @@ import '../services/incident_service.dart';
 import '../screens/incident_list_screen.dart';
 import '../screens/incident_thread_screen.dart';
 import '../theme/app_theme.dart';
+import '../services/incident_view.dart'; // PHASE12_INCIDENT_APPS
 
 class HomeIncidentsPreview extends StatefulWidget {
   final String guardId;
@@ -26,10 +27,12 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
   List<dynamic> recentActiveIncidents = [];
   int totalActiveCount = 0;
   bool isLoading = true;
+  IncidentView _view = IncidentView.defaults;
 
   @override
   void initState() {
     super.initState();
+    IncidentView.load().then((v) { if (mounted) setState(() => _view = v); });
     _loadRecentIncidents();
   }
 
@@ -256,13 +259,13 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
               final incident =
                   recentActiveIncidents[index] as Map<String, dynamic>;
               final priority = (incident['priority'] ?? 'P3').toString();
-              final pColor = _getPriorityColor(priority);
+              final pColor = _view.severity ? _getPriorityColor(priority) : AppColors.brand;
               final caseCode = _formatCaseCode(incident);
               final title = (incident['title'] ??
                       incident['description'] ??
                       'Security Incident')
                   .toString();
-              final plantName = (incident['plant_name'] ?? 'Unassigned Plant').toString();
+              final plantName = _view.placeLabel(incident);
               final category =
                   (incident['category'] ?? 'Security / Patrol').toString();
               final timeAgo =
@@ -313,14 +316,16 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                             ),
                           ),
                           alignment: Alignment.center,
-                          child: Text(
-                            priority,
-                            style: TextStyle(
-                              color: pColor,
-                              fontWeight: FontWeight.w900,
-                              fontSize: 13,
-                            ),
-                          ),
+                          child: _view.severity
+                              ? Text(
+                                  priority,
+                                  style: TextStyle(
+                                    color: pColor,
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: 13,
+                                  ),
+                                )
+                              : Icon(Icons.report_problem_outlined, color: pColor, size: 20),
                         ),
                         const SizedBox(width: 12),
                         Expanded(
@@ -350,16 +355,18 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                                   ),
                                   const SizedBox(width: 6),
                                   Expanded(
-                                    child: Text(
-                                      category,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w600,
-                                        color: AppColors.inkMid,
-                                      ),
-                                    ),
+                                    child: _view.category
+                                        ? Text(
+                                            category,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              color: AppColors.inkMid,
+                                            ),
+                                          )
+                                        : const SizedBox.shrink(),
                                   ),
                                   Text(
                                     timeAgo,
@@ -385,9 +392,11 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                               const SizedBox(height: 4),
                               Row(
                                 children: [
-                                  const Icon(Icons.factory_outlined, size: 13, color: AppColors.ok),
-                                  const SizedBox(width: 4),
-                                  Expanded(child: Text(plantName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.ok))),
+                                  if (plantName.isNotEmpty) ...[
+                                    const Icon(Icons.factory_outlined, size: 13, color: AppColors.ok),
+                                    const SizedBox(width: 4),
+                                    Expanded(child: Text(plantName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.ok))),
+                                  ],
                                 ],
                               ),
                             ],

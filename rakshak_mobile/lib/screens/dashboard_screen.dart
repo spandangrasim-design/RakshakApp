@@ -140,6 +140,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
           await prefs.setString(
               'incident_form_fields', jsonEncode(data['incident_form_fields'] ?? []));
           await prefs.setBool('is_super_admin', isSuper);
+          if (data['visible_modules'] is Map) {
+            await prefs.setString('visible_modules', jsonEncode(data['visible_modules']));   // PHASE12_INCIDENT_APPS
+          }
 
           if (mounted) {
             setState(() {

@@ -32,7 +32,7 @@ class Api {
   static Map<String, dynamic>? shift;
 
   /// Configured Plant Names for the current industry (populated from /field/routes).
-  static List<String> plants = ['Test - P1', 'Test2 - P2'];
+  static List<String> plants = [];   // PHASE12_INCIDENT_APPS: real plants only; empty when the industry does not route by plant
   static List<String> incidentCategories = ['Security / Patrol', 'Safety Hazard', 'Fire', 'Medical', 'Theft / Intrusion', 'Equipment Fault', 'Other'];
 
   static Future<void> loadIncidentCategories() async {
@@ -161,9 +161,7 @@ if (res.statusCode >= 400) {
         ?.map((e) => e.toString())
         .where((e) => e.isNotEmpty)
         .toList();
-    if (pList != null && pList.isNotEmpty) {
-      plants = pList;
-    }
+    plants = pList ?? [];
     await Session.updateAccess(
       Map<String, dynamic>.from((d['app_permissions'] as Map?) ?? {}),
       ((d['incident_form_fields'] as List?) ?? []).map((e) => e.toString()).toList(),

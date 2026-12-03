@@ -2194,12 +2194,14 @@ app.get('/api/v1/field/routes', async (c) => {
       loadTenantConfig(supabase, a.tenant_id),
     ]);
     const shift = currentShift(c.env, parseShifts(cfg['DAILY_REPORT_SHIFTS']));
-    let plants: string[] = ['Test - P1', 'Test2 - P2'];
-    try {
-      const plantRows = await ensureTenantPlants(supabase, a.tenant_id);
-      const activeNames = plantRows.filter((p: any) => p.is_active !== false).map((p: any) => p.name);
-      if (activeNames.length > 0) plants = activeNames;
-    } catch {}
+    // PHASE12_INCIDENT_APPS: only this industry's real plants, and none at all when plant routing is switched off
+    let plants: string[] = [];
+    if (incidentRouting(a).plants) {
+      try {
+        const plantRows = await ensureTenantPlants(supabase, a.tenant_id);
+        plants = plantRows.filter((p: any) => p.is_active !== false).map((p: any) => p.name);
+      } catch {}
+    }
     return c.json({
       success: true,
       routes: board,
@@ -5566,10 +5568,11 @@ app.get('/api/v1/incidents', async (c) => {
     );
     const guardsList = guardsRes.data || [];
     const guardsMap = new Map(guardsList.map((g: any) => [g.guard_id, g]));
+    const myName = a.tier === 'USER' ? String((guardsMap.get(a.guard_id) as any)?.full_name || '') : '';
 
     // Lightweight aggregate status/priority counts across all matching tenant incidents
     let summaryQuery: any = applyTenant(supabase.from('incidents').select('status, priority'), tenant);
-    if (a.tier === 'USER') summaryQuery = summaryQuery.eq('guard_id', a.guard_id);
+    if (a.tier === 'USER') summaryQuery = summaryQuery.or(mineFilter(a.guard_id, myName));
     const summaryRes = await summaryQuery;
     const allRows = summaryRes.data || [];
     const counts = {
@@ -5586,7 +5589,7 @@ app.get('/api/v1/incidents', async (c) => {
       supabase.from('incidents').select('*', { count: 'exact' }),
       tenant
     );
-    if (a.tier === 'USER') incQuery = incQuery.eq('guard_id', a.guard_id);
+    if (a.tier === 'USER') incQuery = incQuery.or(mineFilter(a.guard_id, myName));
 
     if (statusFilter === 'OPEN') {
       incQuery = incQuery.neq('status', 'RESOLVED');
@@ -5705,7 +5708,7 @@ app.get('/api/v1/incidents/:id', async (c) => {
     const supabase = getSupabase(c.env);
 
     const incident = await resolveIncidentRecord(supabase, rawParam, scopeTenant(c));
-    if (!incident || (c.get('auth').tier === 'USER' && incident.guard_id !== c.get('auth').guard_id)) {
+    if (!incident || (c.get('auth').tier === 'USER' && !(await isMyIncident(supabase, c.get('auth'), incident)))) {
       return c.json({ success: false, message: 'Incident record not found.' }, 404);
     }
 
@@ -5733,7 +5736,7 @@ app.post('/api/v1/incidents/:id/updates', async (c) => {
     const supabase = getSupabase(c.env);
 
     const incident = await resolveIncidentRecord(supabase, rawParam, scopeTenant(c));
-    if (!incident || (c.get('auth').tier === 'USER' && incident.guard_id !== c.get('auth').guard_id)) {
+    if (!incident || (c.get('auth').tier === 'USER' && !(await isMyIncident(supabase, c.get('auth'), incident)))) {
       return c.json({ success: false, message: 'Incident record not found.' }, 404);
     }
     const incidentId = incident.client_incident_id;
@@ -6228,7 +6231,7 @@ async function resolveIncidentPlant(supabase: any, tenantId: string | null, guar
   if (wantId) { const p = plants.find((x: any) => String(x.id) === wantId); if (p) return pick(p) }
   if (wantName) {
     const p = plants.find((x: any) => String(x.name || '').trim().toLowerCase() === wantName.toLowerCase())
-    return p ? pick(p) : { id: null, name: wantName, code: null }
+    if (p) return pick(p)   // a name that is not one of this industry's plants (old app default, typo) is ignored, never routed
   }
   if (guardId) {
     const [g, blob] = await Promise.all([
@@ -6280,6 +6283,21 @@ async function checkAssignee(
   })
   if (eligible) return null
   return { status: 403, message: group && plantOk ? 'The selected responder is not in this group or plant.' : group ? 'The selected responder is not a member of this assignment group.' : 'The selected responder is not assigned to this plant.' }
+}
+
+// PHASE12_INCIDENT_APPS: an app user sees the incidents they reported AND the ones assigned to them
+function mineFilter(guardId: string, name: string): string {
+  const parts = [`guard_id.eq.${guardId}`];
+  if (name) parts.push(`assigned_to.eq."${name.replace(/[\\"]/g, '\\$&')}"`);
+  return parts.join(',');
+}
+
+async function isMyIncident(supabase: any, a: any, inc: any): Promise<boolean> {
+  if (inc.guard_id === a.guard_id) return true;
+  const assigned = String(inc.assigned_to || '').trim().toLowerCase();
+  if (!assigned) return false;
+  const { data } = await supabase.from('guards').select('full_name').eq('tenant_id', inc.tenant_id).eq('guard_id', a.guard_id).maybeSingle();
+  return String(data?.full_name || '').trim().toLowerCase() === assigned;
 }
 
 async function sendPlantIncidentEmail(

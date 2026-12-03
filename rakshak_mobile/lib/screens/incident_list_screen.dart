@@ -3,6 +3,7 @@ import '../services/incident_service.dart';
 import 'incident_report_screen.dart';
 import 'incident_thread_screen.dart';
 import '../theme/app_theme.dart';
+import '../services/incident_view.dart'; // PHASE12_INCIDENT_APPS
 
 class IncidentListScreen extends StatefulWidget {
   final String guardId;
@@ -24,10 +25,12 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
   List<dynamic> activeIncidents = [];
   List<dynamic> resolvedIncidents = [];
   bool isLoading = true;
+  IncidentView _view = IncidentView.defaults;
 
   @override
   void initState() {
     super.initState();
+    IncidentView.load().then((v) { if (mounted) setState(() => _view = v); });
     _loadAllIncidents();
   }
 
@@ -177,14 +180,14 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
         itemBuilder: (context, index) {
           final incident = incidents[index] as Map<String, dynamic>;
           final priority = incident['priority']?.toString() ?? 'P3';
-          final pColor = _getPriorityColor(priority);
+          final pColor = _view.severity ? _getPriorityColor(priority) : AppColors.brand;
           final photoUrl = incident['photo_url']?.toString();
           final incidentId =
               (incident['client_incident_id'] ?? incident['incident_id'] ?? '')
                   .toString();
           final status = (incident['status'] ?? 'OPEN').toString().toUpperCase();
           final caseCode = _formatCaseCode(incident);
-          final plantName = (incident['plant_name'] ?? 'Unassigned Plant').toString();
+          final plantName = _view.placeLabel(incident);
 
           return Container(
             margin: const EdgeInsets.only(bottom: 12),
@@ -229,14 +232,16 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
                             Border.all(color: pColor.withValues(alpha: 0.3)),
                       ),
                       alignment: Alignment.center,
-                      child: Text(
-                        priority,
-                        style: TextStyle(
-                          color: pColor,
-                          fontWeight: FontWeight.w900,
-                          fontSize: 14,
-                        ),
-                      ),
+                      child: _view.severity
+                          ? Text(
+                              priority,
+                              style: TextStyle(
+                                color: pColor,
+                                fontWeight: FontWeight.w900,
+                                fontSize: 14,
+                              ),
+                            )
+                          : Icon(Icons.report_problem_outlined, color: pColor, size: 22),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -310,9 +315,12 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
                           const SizedBox(height: 8),
                           Row(
                             children: [
-                              const Icon(Icons.factory_outlined, size: 13, color: AppColors.ok),
-                              const SizedBox(width: 4),
-                              Expanded(child: Text(plantName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: AppColors.ok, fontWeight: FontWeight.w700, fontSize: 12))),
+                              if (plantName.isNotEmpty) ...[
+                                const Icon(Icons.factory_outlined, size: 13, color: AppColors.ok),
+                                const SizedBox(width: 4),
+                                Expanded(child: Text(plantName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: AppColors.ok, fontWeight: FontWeight.w700, fontSize: 12))),
+                              ] else
+                                const Spacer(),
                               if (photoUrl != null && photoUrl.isNotEmpty) ...[
                                 const Icon(Icons.photo_camera,
                                     size: 12, color: AppColors.brand),
