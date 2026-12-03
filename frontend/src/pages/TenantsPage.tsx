@@ -77,6 +77,7 @@ interface Tenant {
   guest_join_code?: string | null;
   logo_url?: string | null;
   address?: string | null;
+  qr_legacy_until?: string | null;
 }
 
 const TenantsPage: React.FC = () => {
@@ -185,6 +186,23 @@ const TenantsPage: React.FC = () => {
       flash(e.message || 'Re-sign failed');
     } finally {
       setResigning(false);
+    }
+  };
+
+  const qrLegacyOn = !!selected?.qr_legacy_until && new Date(selected.qr_legacy_until).getTime() > Date.now();
+  const setQrLegacy = async (days: number) => {
+    if (!selected) return;
+    if (days > 0 && !confirm(`Accept ${selected.name}'s OLD QR codes for ${days} days? Other industries are not affected.`)) return;
+    try {
+      const r = await fetch(`${API}/super-admin/tenants/${selected.id}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ qr_legacy_days: days }),
+      });
+      const d = await r.json();
+      if (!d.success) throw new Error(d.message);
+      flash(days > 0 ? `Old QR codes accepted for ${selected.name} for ${days} days.` : `Old QR codes are no longer accepted for ${selected.name}.`);
+      await load(selected.id);
+    } catch (e: any) {
+      flash(e.message || 'Could not change the setting');
     }
   };
 
@@ -760,6 +778,28 @@ const TenantsPage: React.FC = () => {
                   >
                     {resigning ? 'Re-signing…' : 'Re-sign All QR Codes'}
                   </button>
+
+                  <div className="mt-4 border-t border-slate-100 pt-4">
+                    <div className="text-xs font-extrabold text-slate-900">Old QR codes for {selected.name}</div>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Lets this industry keep scanning QR codes printed before the secret was rotated, for a limited time. Newly printed codes always work. Other industries are not affected.
+                    </p>
+                    <div className={`mt-2 text-xs font-bold ${qrLegacyOn ? 'text-emerald-700' : 'text-slate-500'}`}>
+                      {qrLegacyOn ? `Old QR codes accepted until ${new Date(selected.qr_legacy_until as string).toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' })}` : 'Old QR codes are not accepted'}
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {[7, 30, 90].map((n) => (
+                        <button key={n} type="button" onClick={() => setQrLegacy(n)} className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50">
+                          Allow {n} days
+                        </button>
+                      ))}
+                      {qrLegacyOn && (
+                        <button type="button" onClick={() => setQrLegacy(0)} className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100">
+                          Turn off
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
 
                 <form onSubmit={createAdmin} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">

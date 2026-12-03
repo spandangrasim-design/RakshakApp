@@ -19,6 +19,7 @@ type Bindings = {
   SUPABASE_SERVICE_ROLE_KEY: string
   JWT_SECRET: string
   QR_SECRET: string 
+  QR_SECRET_OLD?: string // optional: the secret QR codes were printed with before a rotation (used only while an industry's grace window is on)
   R2_BUCKET: R2Bucket
   ALLOWED_ORIGINS?: string   // comma separated; defaults below
   SITE_TZ_OFFSET_MIN?: string // minutes ahead of UTC for "today" (default 330 = India)
@@ -876,6 +877,31 @@ function isValidCheckpointSignature(qrSecret: string, cp: CheckpointRow, signatu
   return false
 }
 
+/**
+ * Grace window for QR codes printed BEFORE the secret was rotated. Per industry, switched on/off ONLY by the Super Admin
+ * (tenants.qr_legacy_until). Asked only when the normal check has already failed, so normal scans pay nothing.
+ *   - QR_SECRET_OLD set  -> the old code must carry a real signature made with the old secret (fully verified);
+ *   - QR_SECRET_OLD not set -> accepted for a real checkpoint of THIS industry with a 64-hex signature (the guard must
+ *     still be within range of the checkpoint, checked right after).
+ * The window ends by itself; after that only codes signed with the current secret work.
+ */
+async function legacyQrAccepted(supabase: any, env: Bindings, tenantId: string | null | undefined, cp: CheckpointRow, signature: string, qrLat: string, qrLng: string): Promise<boolean> {
+  try {
+    const sig = String(signature || '').trim().toLowerCase()
+    if (!tenantId || !cp || cp.tenant_id !== tenantId || !/^[0-9a-f]{64}$/.test(sig)) return false
+    const { data } = await supabase.from('tenants').select('qr_legacy_until').eq('id', tenantId).maybeSingle()
+    const until = data?.qr_legacy_until ? Date.parse(data.qr_legacy_until) : 0
+    if (!(until > Date.now())) return false
+    if (env.QR_SECRET_OLD) {
+      const hmac = (d: string) => CryptoJS.HmacSHA256(d, env.QR_SECRET_OLD as string).toString(CryptoJS.enc.Hex)
+      return safeEqual(sig, hmac(`${cp.checkpoint_id}|${cp.lat}|${cp.lng}`)) || safeEqual(sig, hmac(`${cp.checkpoint_id}|${qrLat}|${qrLng}`))
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** Server-side geofence: the guard must be physically near the checkpoint (client GPS is only trusted within a radius). */
 function isGuardNearCheckpoint(env: Bindings, cp: CheckpointRow, guardLat: any, guardLng: any): boolean {
   const gLat = Number(guardLat), gLng = Number(guardLng), cLat = parseFloat(String(cp.lat)), cLng = parseFloat(String(cp.lng))
@@ -901,7 +927,7 @@ app.post('/api/v1/scans', async (c) => {
     const cp = await loadCheckpointForScan(supabase, auth, checkpoint_id);
     if (!cp) return c.json({ success: false, message: 'Checkpoint not found.' }, 404);
 
-    if (!isValidCheckpointSignature(c.env.QR_SECRET, cp, signature, qr_lat, qr_lng)) {
+    if (!isValidCheckpointSignature(c.env.QR_SECRET, cp, signature, qr_lat, qr_lng) && !(await legacyQrAccepted(supabase, c.env, auth.tenant_id, cp, signature, qr_lat, qr_lng))) {
       return c.json({ success: false, message: 'Invalid or forged QR Code detected.' }, 403);
     }
     if (!isGuardNearCheckpoint(c.env, cp, guard_lat, guard_lng)) {
@@ -1299,7 +1325,7 @@ app.post('/api/v1/patrols/sync', async (c) => {
       }
 
       const cp = await loadCheckpointForScan(supabase, auth, String(scan.checkpoint_id));
-      if (!cp || !isValidCheckpointSignature(c.env.QR_SECRET, cp, String(scan.signature || ''), String(scan.qr_lat), String(scan.qr_lng))) {
+      if (!cp || !(isValidCheckpointSignature(c.env.QR_SECRET, cp, String(scan.signature || ''), String(scan.qr_lat), String(scan.qr_lng)) || await legacyQrAccepted(supabase, c.env, auth.tenant_id, cp, String(scan.signature || ''), String(scan.qr_lat), String(scan.qr_lng)))) {
         results.push({ client_scan_id: clientScanId, status: 'failed', reason: 'Invalid Signature' });
         continue;
       }
@@ -4394,6 +4420,11 @@ app.patch('/api/v1/super-admin/tenants/:id', async (c) => {
       patch.status = body.status
     }
     if (body.name !== undefined) patch.name = String(body.name).trim()
+    if (body.qr_legacy_days !== undefined) { // Super Admin: accept this industry's OLD QR codes for N days (0 = off)
+      const days = Number(body.qr_legacy_days)
+      if (!Number.isFinite(days) || days < 0 || days > 90) return c.json({ success: false, message: 'Choose 0 to 90 days.' }, 400)
+      patch.qr_legacy_until = days > 0 ? new Date(Date.now() + days * 86400000).toISOString() : null
+    }
     if (body.address !== undefined) patch.address = body.address ? String(body.address).trim() : null
     if (body.logo_base64 !== undefined) {
       if (!body.logo_base64) {
