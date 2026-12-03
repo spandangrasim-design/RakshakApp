@@ -74,8 +74,7 @@ else: print("  [skip] already removed")
 
 # ---------------- MOBILE: scan
 p = "rakshak_mobile/lib/screens/locked_camera_screen.dart"; print("\n" + p); crlf, s = load(p)
-s = rep(s, "      final payload = <String, dynamic>{\n        'client_scan_id': clientScanId,",
-"""      // Never invent the guard's position: without a real GPS fix the scan cannot be proven, so it is not sent.
+GUARD_BLOCK = """      // Never invent the guard's position: without a real GPS fix the scan cannot be proven, so it is not sent.
       var guardPos = _guardPosition;
       if (guardPos == null) {
         try {
@@ -91,8 +90,15 @@ s = rep(s, "      final payload = <String, dynamic>{\n        'client_scan_id': 
         return;
       }
 
-      final payload = <String, dynamic>{
-        'client_scan_id': clientScanId,""", "no GPS: do not send the scan")
+"""
+PAYLOAD_START = "      final payload = <String, dynamic>{\n        'client_scan_id': clientScanId,"
+copies = s.count(GUARD_BLOCK)
+if copies == 0:
+    if s.count(PAYLOAD_START) != 1: print("  [ERROR] no GPS: payload start found %dx" % s.count(PAYLOAD_START)); bad = True
+    else: s = s.replace(PAYLOAD_START, GUARD_BLOCK + PAYLOAD_START, 1); print("  [ok] no GPS: do not send the scan")
+elif copies == 1: print("  [skip] no GPS: do not send the scan (already done)")
+else:
+    s = s.replace(GUARD_BLOCK, "", copies - 1); print("  [ok] no GPS: removed %d duplicated copy(ies) of the check (left by running --apply twice)" % (copies - 1))
 s = rep(s, "        'guard_lat': _guardPosition?.latitude ?? widget.expectedLat,\n        'guard_lng': _guardPosition?.longitude ?? widget.expectedLng,\n",
            "        'guard_lat': guardPos.latitude,\n        'guard_lng': guardPos.longitude,\n", "send the real position only")
 if "?? widget.expectedLat" in s or "?? widget.expectedLng" in s: print("  [ERROR] fallback still present"); bad = True

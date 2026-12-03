@@ -247,38 +247,6 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
         return;
       }
 
-      // Never invent the guard's position: without a real GPS fix the scan cannot be proven, so it is not sent.
-      var guardPos = _guardPosition;
-      if (guardPos == null) {
-        try {
-          guardPos = await Geolocator.getCurrentPosition(
-            desiredAccuracy: LocationAccuracy.high,
-            timeLimit: const Duration(seconds: 8),
-          );
-          _guardPosition = guardPos;
-        } catch (_) {}
-      }
-      if (guardPos == null) {
-        _showSnack('Location is not available. Turn on GPS, wait a few seconds and try again.', Colors.red, seconds: 5);
-        return;
-      }
-
-      // Never invent the guard's position: without a real GPS fix the scan cannot be proven, so it is not sent.
-      var guardPos = _guardPosition;
-      if (guardPos == null) {
-        try {
-          guardPos = await Geolocator.getCurrentPosition(
-            desiredAccuracy: LocationAccuracy.high,
-            timeLimit: const Duration(seconds: 8),
-          );
-          _guardPosition = guardPos;
-        } catch (_) {}
-      }
-      if (guardPos == null) {
-        _showSnack('Location is not available. Turn on GPS, wait a few seconds and try again.', Colors.red, seconds: 5);
-        return;
-      }
-
       final payload = <String, dynamic>{
         'client_scan_id': clientScanId,
         'checkpoint_id': widget.checkpointId,
