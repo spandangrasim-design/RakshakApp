@@ -1,4 +1,5 @@
 import { PlantRecord } from '../components/PlantManagementPanel';
+import AssignmentGroupsPanel, { AssignmentGroup } from '../components/AssignmentGroupsPanel'; // PHASE12_INCIDENT_GROUPS_WEB
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -19,6 +20,7 @@ import {
   Tag,
   AlertOctagon,
   Settings2,
+  Users,
 } from 'lucide-react';
 import { getSecureMediaUrl } from '../utils/secureMedia';
 import { API_V1 as API_BASE } from '../lib/api';
@@ -51,6 +53,8 @@ interface IncidentRecord {
   guards?: { full_name?: string; employee_code?: string } | null;
   category?: string;
   assigned_to?: string | null;
+  assignment_group_id?: string | null;
+  assignment_group?: string | null;
 }
 
 const SEVERITY_OPTIONS = [
@@ -77,6 +81,13 @@ export const IncidentsDashboard: React.FC = () => {
     'photo',
   ]);
   const [userTier, setUserTier] = useState<string>('USER');
+  // Super Admin switches for this industry: alerts by assignment group and / or by plant
+  const [routing, setRouting] = useState<{ groups: boolean; plants: boolean }>({ groups: false, plants: true });
+  const [groupsList, setGroupsList] = useState<AssignmentGroup[]>([]);
+  const [groupFilter, setGroupFilter] = useState<string>('ALL');
+  const [waitingOnly, setWaitingOnly] = useState(false);
+  const [newGroupId, setNewGroupId] = useState('');
+  const [showGroupsPanel, setShowGroupsPanel] = useState(false);
 
   // Filter & Pagination State
   const [statusTab, setStatusTab] = useState<'ALL' | 'OPEN' | 'RESOLVED'>('ALL');
@@ -129,18 +140,28 @@ export const IncidentsDashboard: React.FC = () => {
     () => activePlants.find((p) => p.id === newPlantId) || activePlants[0] || null,
     [activePlants, newPlantId]
   );
+  // PHASE12_INCIDENT_GROUPS_WEB: with groups on, the plant is optional: the form uses exactly what was picked
+  const pickedCreatePlant = useMemo(() => {
+    if (!routing.plants) return null;
+    if (routing.groups) return activePlants.find((p) => p.id === newPlantId) || null;
+    return selectedCreatePlant;
+  }, [routing, activePlants, newPlantId, selectedCreatePlant]);
+  const pickedCreateGroup = useMemo(
+    () => (routing.groups ? groupsList.find((g) => g.id === newGroupId && g.is_active !== false) || null : null),
+    [routing.groups, groupsList, newGroupId]
+  );
   const eligibleCreateResponders = useMemo(() => {
-    if (!selectedCreatePlant) return [];
-    const assignedIds = selectedCreatePlant.assigned_guard_ids || [];
-    return guards.filter(
-      (g) =>
-        g.is_active !== false &&
-        (assignedIds.includes(g.guard_id) ||
-          (g.assigned_plants || []).some(
-            (p) => p.trim().toLowerCase() === selectedCreatePlant.name.trim().toLowerCase()
-          ))
-    );
-  }, [guards, selectedCreatePlant]);
+    if (!routing.plants && !routing.groups) return guards.filter((g) => g.is_active !== false);
+    return guards.filter((g) => {
+      if (g.is_active === false) return false;
+      const inGroup = !!pickedCreateGroup && (pickedCreateGroup.member_ids || []).includes(g.guard_id);
+      const inPlant = !!pickedCreatePlant && (
+        (pickedCreatePlant.assigned_guard_ids || []).includes(g.guard_id) ||
+        (g.assigned_plants || []).some((p) => p.trim().toLowerCase() === pickedCreatePlant.name.trim().toLowerCase())
+      );
+      return inGroup || inPlant;
+    });
+  }, [guards, routing, pickedCreatePlant, pickedCreateGroup]);
 
   const plantCodeByName = useMemo(() => {
     const map: Record<string, string> = {};
@@ -155,10 +176,12 @@ export const IncidentsDashboard: React.FC = () => {
       .then((r) => r.json())
       .then((d) => {
         if (d.success) {
-          if (Array.isArray(d.incident_form_fields) && d.incident_form_fields.length > 0) {
-            setAllowedFields(d.incident_form_fields);
+          if (Array.isArray(d.incident_form_fields)) {
+            setAllowedFields(d.incident_form_fields);   // empty = every optional field is switched off for this industry
           }
           if (d.tier) setUserTier(String(d.tier));
+          const vm = d.visible_modules || {};
+          setRouting({ groups: vm.incident_groups === true, plants: vm.incident_plant_routing === true });
         }
       })
       .catch(() => {});
@@ -174,6 +197,15 @@ export const IncidentsDashboard: React.FC = () => {
       })
       .catch(() => setCategories([]));
   }, [authHeaders]);
+
+  const loadGroups = useCallback(() => {
+    if (!routing.groups) { setGroupsList([]); return; }
+    fetch(`${API_BASE}/assignment-groups`, { headers: authHeaders })
+      .then((r) => r.json())
+      .then((d) => setGroupsList(Array.isArray(d.groups) ? d.groups : []))
+      .catch(() => setGroupsList([]));
+  }, [routing.groups, authHeaders]);
+  useEffect(() => { loadGroups(); }, [loadGroups]);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -207,7 +239,7 @@ export const IncidentsDashboard: React.FC = () => {
       const loadedPlants: PlantRecord[] = pData.plants || [];
       setPlants(loadedPlants);
       const firstActive = loadedPlants.find((p) => p.is_active !== false);
-      if (firstActive) setNewPlantId(firstActive.id);
+      if (firstActive) setNewPlantId(firstActive.id);   // when groups are on too, the form starts with no plant (see below)
     });
   }, [authHeaders]);
 
@@ -219,7 +251,9 @@ export const IncidentsDashboard: React.FC = () => {
         limit: String(pageSize),
       });
       if (statusTab !== 'ALL') params.set('status', statusTab);
-      if (plantFilter !== 'ALL') params.set('plant_name', plantFilter);
+      if (plantFilter !== 'ALL' && routing.plants) params.set('plant_name', plantFilter);
+      if (groupFilter !== 'ALL' && routing.groups) params.set('assignment_group_id', groupFilter);
+      if (waitingOnly) params.set('unassigned', '1');
       if (debouncedQuery) {
         params.set('q', debouncedQuery);
         params.set('search_field', searchField);
@@ -257,7 +291,7 @@ export const IncidentsDashboard: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, statusTab, plantFilter, debouncedQuery, searchField, authHeaders]);
+  }, [page, pageSize, statusTab, plantFilter, groupFilter, waitingOnly, routing.plants, routing.groups, debouncedQuery, searchField, authHeaders]);
 
   useEffect(() => {
     fetchPaginatedIncidents();
@@ -297,9 +331,13 @@ export const IncidentsDashboard: React.FC = () => {
       return;
     }
 
-    const chosenPlant = activePlants.find((p) => p.id === newPlantId) || activePlants[0];
-    if (!chosenPlant) {
+    const chosenPlant = pickedCreatePlant;
+    if (routing.plants && !routing.groups && !chosenPlant) {
       alert('Please configure at least one active Plant first.');
+      return;
+    }
+    if (newAssignedTo && !chosenPlant && !pickedCreateGroup) {
+      alert('Choose a group or plant before picking a responder, or leave the responder empty.');
       return;
     }
 
@@ -317,9 +355,10 @@ export const IncidentsDashboard: React.FC = () => {
         description: showDescription
           ? newDescription.trim() || fallbackSummary
           : fallbackSummary,
-        plant_id: chosenPlant.id,
-        plant_name: chosenPlant.name,
-        plant_code: chosenPlant.plant_code || '',
+        plant_id: chosenPlant ? chosenPlant.id : null,
+        plant_name: chosenPlant ? chosenPlant.name : '',
+        plant_code: chosenPlant ? chosenPlant.plant_code || '' : '',
+        assignment_group_id: pickedCreateGroup ? pickedCreateGroup.id : null,
         assigned_to: newAssignedTo || null,
         photo_url: showPhoto ? newPhotoBase64 || null : null,
       };
@@ -340,9 +379,9 @@ export const IncidentsDashboard: React.FC = () => {
         setPage(1);
         await fetchPaginatedIncidents();
 
-        const label = chosenPlant.plant_code
-          ? `${chosenPlant.name} (${chosenPlant.plant_code})`
-          : chosenPlant.name;
+        const plantLabel = chosenPlant ? (chosenPlant.plant_code ? `${chosenPlant.name} (${chosenPlant.plant_code})` : chosenPlant.name) : '';
+        const label = [plantLabel, pickedCreateGroup ? `group ${pickedCreateGroup.name}` : ''].filter(Boolean).join(' + ') || 'the queue (waiting for assignment)';
+        setNewAssignedTo('');
 
         if (data.email_dispatched) {
           setBanner({
@@ -353,7 +392,7 @@ export const IncidentsDashboard: React.FC = () => {
           setBanner({
             type: 'err',
             text: `Incident created for ${label}, but auto-email reported: ${
-              data.email_error || 'No users with email assigned to this plant'
+              data.email_error || 'No users with an email address'
             }`,
           });
         }
@@ -381,7 +420,7 @@ export const IncidentsDashboard: React.FC = () => {
   };
 
   const formatPlantLabel = (item: IncidentRecord) => {
-    const pName = (item.plant_name || '').trim() || 'Main Plant';
+    const pName = (item.plant_name || '').trim() || '—';
     const pCode = (item.plant_code || '').trim() || plantCodeByName[pName.toLowerCase()] || '';
     return pCode ? `${pName} (${pCode})` : pName;
   };
@@ -417,10 +456,10 @@ export const IncidentsDashboard: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
           <div>
             <h1 className="text-xl font-extrabold tracking-tight text-slate-900">
-              Incidents &amp; Plant Triage Queue
+              Incident Queue
             </h1>
             <p className="mt-0.5 text-xs text-slate-500">
-              Plant-based incident routing with Super Admin–controlled form fields and automated alerts.
+              {routing.groups && routing.plants ? 'Alerts follow the assignment group and / or the plant you pick on each incident.' : routing.groups ? 'Alerts follow the assignment group picked on each incident.' : 'Alerts follow the plant of each incident.'}
             </p>
           </div>
 
@@ -433,6 +472,17 @@ export const IncidentsDashboard: React.FC = () => {
               >
                 <Settings2 className="h-3.5 w-3.5" />
                 Configure Fields
+              </button>
+            )}
+
+            {routing.groups && userTier === 'INDUSTRY_ADMIN' && (
+              <button
+                type="button"
+                onClick={() => setShowGroupsPanel(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-bold text-indigo-700 transition hover:bg-indigo-100"
+              >
+                <Users className="h-3.5 w-3.5" />
+                Assignment Groups
               </button>
             )}
 
@@ -478,6 +528,8 @@ export const IncidentsDashboard: React.FC = () => {
             onClick={() => {
               setStatusTab('ALL');
               setPlantFilter('ALL');
+              setGroupFilter('ALL');
+              setWaitingOnly(false);
               setSeverityFilter('ALL');
               setCategoryFilter('ALL');
               setPage(1);
@@ -569,6 +621,7 @@ export const IncidentsDashboard: React.FC = () => {
 
             <div className="mx-1 h-4 w-px bg-slate-200" />
 
+            {routing.plants && (
             <div className="inline-flex items-center gap-1.5 text-slate-500">
               <SlidersHorizontal className="h-3.5 w-3.5" />
               <select
@@ -589,6 +642,39 @@ export const IncidentsDashboard: React.FC = () => {
                 ))}
               </select>
             </div>
+            )}
+
+            {routing.groups && (
+              <select
+                value={groupFilter}
+                onChange={(e) => {
+                  setGroupFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-700 outline-none"
+              >
+                <option value="ALL">All Groups</option>
+                {groupsList.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                    {g.is_active === false ? ' · Off' : ''}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setWaitingOnly((v) => !v);
+                setPage(1);
+              }}
+              className={`rounded-lg border px-2.5 py-1 text-xs font-bold transition ${
+                waitingOnly ? 'border-amber-400 bg-amber-100 text-amber-900' : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              Waiting for assignment
+            </button>
 
             {showSeverity && (
               <select
@@ -662,11 +748,13 @@ export const IncidentsDashboard: React.FC = () => {
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/90 text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
                   <th className="w-[120px] py-3.5 pl-5 pr-3">Case ID</th>
-                  <th className="w-[185px] px-3 py-3.5">Plant</th>
+                  {routing.plants && <th className="w-[185px] px-3 py-3.5">Plant</th>}
+                  {routing.groups && <th className="w-[160px] px-3 py-3.5">Group</th>}
                   {showSeverity && <th className="w-[120px] px-3 py-3.5">Severity</th>}
                   {showCategory && <th className="w-[160px] px-3 py-3.5">Category</th>}
                   <th className="px-4 py-3.5">Incident Summary</th>
                   <th className="w-[155px] px-3 py-3.5">Reported By</th>
+                  <th className="w-[150px] px-3 py-3.5">Assigned To</th>
                   <th className="w-[110px] px-3 py-3.5">Status</th>
                   <th className="w-[140px] px-3 py-3.5">Reported At</th>
                   {showPhoto && <th className="w-[95px] py-3.5 pl-3 pr-5 text-right">Evidence</th>}
@@ -676,14 +764,14 @@ export const IncidentsDashboard: React.FC = () => {
                 {loading ? (
                   Array.from({ length: 6 }).map((_, idx) => (
                     <tr key={idx}>
-                      <td colSpan={9} className="px-4 py-3.5">
+                      <td colSpan={12} className="px-4 py-3.5">
                         <div className="h-5 w-full animate-pulse rounded-lg bg-slate-100" />
                       </td>
                     </tr>
                   ))
                 ) : displayedIncidents.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="px-4 py-12 text-center text-sm text-slate-400">
+                    <td colSpan={12} className="px-4 py-12 text-center text-sm text-slate-400">
                       No incidents found matching your current filter criteria.
                     </td>
                   </tr>
@@ -706,12 +794,26 @@ export const IncidentsDashboard: React.FC = () => {
                             <ArrowUpRight className="h-3 w-3 opacity-0 transition group-hover:opacity-100" />
                           </span>
                         </td>
+                        {routing.plants && (
                         <td className="whitespace-nowrap px-3 py-3.5">
                           <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-bold text-indigo-700">
                             <Building2 className="h-3 w-3" />
                             {formatPlantLabel(item)}
                           </span>
                         </td>
+                        )}
+                        {routing.groups && (
+                        <td className="whitespace-nowrap px-3 py-3.5">
+                          {item.assignment_group ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-bold text-sky-800">
+                              <Users className="h-3 w-3" />
+                              {item.assignment_group}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-300">—</span>
+                          )}
+                        </td>
+                        )}
                         {showSeverity && (
                           <td className="whitespace-nowrap px-3 py-3.5">
                             <span
@@ -740,6 +842,17 @@ export const IncidentsDashboard: React.FC = () => {
                         </td>
                         <td className="whitespace-nowrap px-3 py-3.5 font-semibold text-slate-700">
                           {resolveCallerName(item)}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-3.5">
+                          {item.assigned_to ? (
+                            <span className="font-semibold text-slate-700">{item.assigned_to}</span>
+                          ) : isResolved ? (
+                            <span className="text-[11px] text-slate-300">—</span>
+                          ) : (
+                            <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-extrabold uppercase text-amber-800">
+                              Waiting for assignment
+                            </span>
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-3 py-3.5">
                           <span
@@ -860,6 +973,8 @@ export const IncidentsDashboard: React.FC = () => {
         </div>
       </div>
 
+      <AssignmentGroupsPanel open={showGroupsPanel} onClose={() => setShowGroupsPanel(false)} onChanged={loadGroups} guards={guards} authHeaders={authHeaders} />
+
       {/* Photo Lightbox Modal */}
       {previewPhoto && (
         <div
@@ -924,16 +1039,18 @@ export const IncidentsDashboard: React.FC = () => {
                   </select>
                 </div>
 
+                {routing.plants && (
                 <div>
-                  <label className="mb-1 block text-[11px] font-bold text-slate-700">Plant *</label>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">Plant{routing.groups ? '' : ' *'}</label>
                   <select
-                    value={newPlantId}
+                    value={routing.groups ? (pickedCreatePlant?.id || '') : newPlantId}
                     onChange={(e) => {
                       setNewPlantId(e.target.value);
                       setNewAssignedTo('');
                     }}
                     className="w-full rounded-xl border border-indigo-200 bg-indigo-50/50 px-3 py-2 text-xs font-bold text-indigo-950 outline-none focus:border-brand-500 focus:bg-white"
                   >
+                    {routing.groups && <option value="">No plant</option>}
                     {activePlants.map((plant) => (
                       <option key={plant.id} value={plant.id}>
                         {plant.name}
@@ -942,6 +1059,28 @@ export const IncidentsDashboard: React.FC = () => {
                     ))}
                   </select>
                 </div>
+                )}
+
+                {routing.groups && (
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-slate-700">Assignment Group</label>
+                  <select
+                    value={newGroupId}
+                    onChange={(e) => {
+                      setNewGroupId(e.target.value);
+                      setNewAssignedTo('');
+                    }}
+                    className="w-full rounded-xl border border-sky-200 bg-sky-50/50 px-3 py-2 text-xs font-bold text-sky-950 outline-none focus:border-brand-500 focus:bg-white"
+                  >
+                    <option value="">No group (waiting for assignment)</option>
+                    {groupsList.filter((g) => g.is_active !== false).map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                )}
 
                 {showSeverity && (
                   <div>
@@ -980,14 +1119,14 @@ export const IncidentsDashboard: React.FC = () => {
 
               <div>
                 <label className="mb-1 block text-[11px] font-bold text-slate-700">
-                  Assigned Responder ({selectedCreatePlant?.name || 'Selected Plant'})
+                  Assigned Responder{pickedCreateGroup || pickedCreatePlant ? ` (${[pickedCreateGroup?.name, pickedCreatePlant?.name].filter(Boolean).join(' / ')})` : ''}
                 </label>
                 <select
                   value={newAssignedTo}
                   onChange={(e) => setNewAssignedTo(e.target.value)}
                   className="w-full rounded-xl border border-emerald-200 bg-emerald-50/40 px-3 py-2 text-xs font-semibold text-emerald-950 outline-none"
                 >
-                  <option value="">Unassigned (Group Queue)</option>
+                  <option value="">Unassigned (waiting for assignment)</option>
                   {eligibleCreateResponders.map((g) => (
                     <option key={g.guard_id} value={g.full_name}>
                       {g.full_name} ({g.employee_code}) — {g.site_location || 'Main Site'}
