@@ -2146,7 +2146,7 @@ function currentShift(env: Bindings, shifts: ShiftDef[], nowMs = Date.now()): Sh
   return shiftWindows(env, shifts).find((w) => w.startMs <= nowMs && nowMs < w.endMs) || null;
 }
 
-const SESSION_COLS = 'id, round_id, guard_id, status, completed_route, start_time, end_time, ended_reason, paused_at, pause_reason';
+const SESSION_COLS = 'id, round_id, guard_id, status, completed_route, start_time, end_time, ended_reason, paused_at, pause_reason, last_ping_at';
 
 async function computeRouteBoard(supabase: any, env: Bindings, tenant: string | null | undefined, viewerGuardId: string | null, onlyRoundId?: string) {
   const nowMs = Date.now();
@@ -2175,10 +2175,13 @@ async function computeRouteBoard(supabase: any, env: Bindings, tenant: string | 
 
   const cycleStarts = new Map<string, number>(rounds.map((r) => [r.id, cycleStartMs(env, r, nowMs)] as [string, number]));
   const minCycle = Math.min(...cycleStarts.values());
+  // PHASE14_RUN_PINS_CYCLE: a walk that began before the current cycle keeps its own scans, so look back to where open runs began
+  const openStarts = (openRes.data || []).map((x: any) => new Date(x.start_time).getTime()).filter((n: number) => Number.isFinite(n));
+  const scanFrom = Math.min(minCycle, ...openStarts);
   let scans: any[] = [];
   if (cps.length > 0) {
     const { data } = await supabase.from('scans').select('checkpoint_id, guard_id, scan_time')
-      .in('checkpoint_id', cps.map((x) => x.checkpoint_id)).gte('scan_time', new Date(minCycle).toISOString()).limit(5000);
+      .in('checkpoint_id', cps.map((x) => x.checkpoint_id)).gte('scan_time', new Date(scanFrom).toISOString()).limit(5000);
     scans = data || [];
   }
 
@@ -2196,18 +2199,38 @@ async function computeRouteBoard(supabase: any, env: Bindings, tenant: string | 
     const rCps = cps.filter((x) => x.round_id === r.id);
     const cpIds = new Set(rCps.map((x) => x.checkpoint_id));
 
+    const rSess = sessions.filter((s) => s.round_id === r.id);
+
+    // PHASE14_RUN_PINS_CYCLE: where does "this cycle's" counting start?
+    //  1) a walk that began in an earlier cycle and ended inside this one used up the scans up to its end -> start after it
+    //  2) a walk that began in an earlier cycle and is STILL going keeps its own scans -> start where it began
+    let effStart = cStart;
+    for (const s of rSess) {
+      if ((s.completed_route || s.status === 'ENDED_EARLY') && ms(s.start_time) < cStart && ms(s.end_time) >= cStart) effStart = Math.max(effStart, ms(s.end_time));
+    }
+    const RUN_ALIVE_MS = 90 * MIN_MS;
+    for (const s of rSess) {
+      if (s.completed_route || ms(s.start_time) >= effStart) continue;
+      let alive = s.status === 'PAUSED';
+      if (!alive && s.status === 'ACTIVE') {
+        let last = Math.max(ms(s.last_ping_at), ms(s.start_time));
+        for (const x of scans) if (x.guard_id === s.guard_id && cpIds.has(x.checkpoint_id)) { const t = ms(x.scan_time); if (t >= ms(s.start_time) && t > last) last = t; }
+        alive = last >= nowMs - RUN_ALIVE_MS;
+      }
+      if (alive) effStart = Math.min(effStart, ms(s.start_time));
+    }
+
     // Latest scan of each checkpoint inside THIS cycle, by anyone.
     const scanned = new Map<string, { guard_id: string; at: string }>();
     for (const s of scans) {
-      if (!cpIds.has(s.checkpoint_id) || ms(s.scan_time) < cStart) continue;
+      if (!cpIds.has(s.checkpoint_id) || ms(s.scan_time) < effStart) continue;
       const prev = scanned.get(s.checkpoint_id);
       if (!prev || s.scan_time > prev.at) scanned.set(s.checkpoint_id, { guard_id: s.guard_id, at: s.scan_time });
     }
     const total = rCps.length;
     const progress = scanned.size;
 
-    const rSess = sessions.filter((s) => s.round_id === r.id);
-    const doneSession = rSess.filter((s) => s.completed_route && ms(s.end_time) >= cStart).sort((x, y) => String(y.end_time).localeCompare(String(x.end_time)))[0];
+    const doneSession = rSess.filter((s) => s.completed_route && ms(s.end_time) >= cStart && ms(s.start_time) >= cStart).sort((x, y) => String(y.end_time).localeCompare(String(x.end_time)))[0];
     const active = rSess.filter((s) => s.status === 'ACTIVE' && !s.completed_route);
     const paused = rSess.filter((s) => s.status === 'PAUSED');
     const ended = rSess.filter((s) => s.status === 'ENDED_EARLY' && ms(s.end_time) >= cStart).sort((x, y) => String(y.end_time).localeCompare(String(x.end_time)))[0];
