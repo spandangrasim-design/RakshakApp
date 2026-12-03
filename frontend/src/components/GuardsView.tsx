@@ -150,6 +150,7 @@ export const GuardsView: React.FC = () => {
     site_location: 'Main Plant & Gate 1',
     shift_timing: 'Morning (06:00 - 14:00)',
     assigned_round_ids: [] as string[],
+    assigned_plants: [] as string[], // PHASE13_PEOPLE_PLANTS
     tier: 'USER' as string,
     tenant_id: '' as string,
   });
@@ -163,6 +164,7 @@ export const GuardsView: React.FC = () => {
     site_location: 'Main Plant & Gate 1',
     shift_timing: 'Morning (06:00 - 14:00)',
     assigned_round_ids: [] as string[],
+    assigned_plants: [] as string[],
     tier: 'USER' as string,
     tenant_id: '' as string,
     reporting_to: '' as string,
@@ -320,7 +322,7 @@ export const GuardsView: React.FC = () => {
         phone: newGuard.phone.trim() || null,
         password: newGuard.password,
         role: newGuard.role,
-        site_location: newGuard.site_location,
+        site_location: newGuard.assigned_plants.length ? newGuard.assigned_plants.join(', ') : newGuard.site_location,
         shift_timing: newGuard.shift_timing,
         assigned_round_ids: newGuard.assigned_round_ids,
         assigned_round_id: newGuard.assigned_round_ids[0] || null,
@@ -335,6 +337,16 @@ export const GuardsView: React.FC = () => {
       });
       const data = await res.json();
       if (data.success) {
+        const createdId = data.guard?.guard_id;
+        if (createdId && newGuard.assigned_plants.length) {
+          try {
+            await fetch(`${API_BASE_URL}/guards/${createdId}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ assigned_plants: newGuard.assigned_plants }),
+            });
+          } catch { /* person is created; plants can be set from Edit */ }
+        }
         setShowAddModal(false);
         setNewGuard({
           full_name: '',
@@ -346,6 +358,7 @@ export const GuardsView: React.FC = () => {
           site_location: 'Main Plant & Gate 1',
           shift_timing: 'Morning (06:00 - 14:00)',
           assigned_round_ids: [],
+          assigned_plants: [],
           tier: 'USER',
           tenant_id: newGuard.tenant_id,
         });
@@ -358,6 +371,38 @@ export const GuardsView: React.FC = () => {
     }
   };
 
+  const renderPlantPicker = (selected: string[], onChange: (names: string[]) => void) => (
+    <div>
+      {plants.length === 0 ? (
+        <p className="rounded-lg border border-dashed border-slate-300 p-3 text-center text-[11px] text-slate-500">
+          No plants yet. Add plants under Manage Plants first.
+        </p>
+      ) : (
+        <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100">
+          {plants.map((pl) => {
+            const on = selected.some((n) => n.trim().toLowerCase() === pl.name.trim().toLowerCase());
+            return (
+              <label key={pl.id} className="flex cursor-pointer items-center gap-2 px-3 py-2 hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={on}
+                  onChange={() =>
+                    onChange(
+                      on
+                        ? selected.filter((n) => n.trim().toLowerCase() !== pl.name.trim().toLowerCase())
+                        : [...selected, pl.name]
+                    )
+                  }
+                />
+                <span className="font-semibold text-slate-800">{pl.name}</span>
+              </label>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+
   const openEditModal = (guard: Guard) => {
     setEditingGuard(guard);
     setEditForm({
@@ -368,6 +413,7 @@ export const GuardsView: React.FC = () => {
       site_location: guard.site_location || 'Main Plant & Gate 1',
       shift_timing: guard.shift_timing || 'Morning (06:00 - 14:00)',
       assigned_round_ids: getGuardRoundIds(guard),
+      assigned_plants: Array.isArray(guard.assigned_plants) ? [...guard.assigned_plants] : [],
       tier: guard.tier === 'INDUSTRY_ADMIN' ? 'INDUSTRY_ADMIN' : 'USER',
       tenant_id: guard.tenant_id || '',
       reporting_to: guard.reporting_to || '',
@@ -384,7 +430,8 @@ export const GuardsView: React.FC = () => {
         email: editForm.email.trim() || null,
         phone: editForm.phone.trim() || null,
         role: editForm.role,
-        site_location: editForm.site_location,
+        site_location: editForm.assigned_plants.length ? editForm.assigned_plants.join(', ') : editForm.site_location,
+        assigned_plants: editForm.assigned_plants,
         shift_timing: editForm.shift_timing,
         assigned_round_ids: editForm.assigned_round_ids,
         assigned_round_id: editForm.assigned_round_ids[0] || null,
@@ -1383,10 +1430,10 @@ export const GuardsView: React.FC = () => {
                     }}
                     className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
                   >
-                    <option value="Guard">Guard / Patrol Staff</option>
-                    <option value="Shift Supervisor">Shift Supervisor</option>
-                    <option value="Security Manager">Security Manager</option>
-                    <option value="Chief Security Officer">Chief Security Officer / Admin</option>
+                    <option value="Guard">Guard</option>
+                    <option value="Shift Supervisor">Supervisor</option>
+                    {editForm.role === 'Security Manager' && <option value="Security Manager">Security Manager (older role)</option>}
+                    <option value="Chief Security Officer">Industry Admin</option>
                   </select>
                 </div>
 
@@ -1405,13 +1452,11 @@ export const GuardsView: React.FC = () => {
               </div>
 
               <div>
-                <label className="font-bold text-slate-700 block mb-1">Site / Deployment Area</label>
-                <input
-                  type="text"
-                  value={editForm.site_location}
-                  onChange={(e) => setEditForm({ ...editForm, site_location: e.target.value })}
-                  className="w-full border border-slate-300 rounded-lg p-2 outline-none text-slate-800"
-                />
+                <label className="font-bold text-slate-700 block mb-1">
+                  Plants / Sites ({editForm.assigned_plants.length} selected)
+                </label>
+                {renderPlantPicker(editForm.assigned_plants, (names) => setEditForm({ ...editForm, assigned_plants: names }))}
+                <p className="mt-1 text-[11px] text-slate-500">Incident alerts for these plants reach this person. Leave empty for none.</p>
               </div>
 
 
@@ -1603,10 +1648,9 @@ export const GuardsView: React.FC = () => {
                     }}
                     className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
                   >
-                    <option value="Guard">Guard / Patrol Staff</option>
-                    <option value="Shift Supervisor">Shift Supervisor</option>
-                    <option value="Security Manager">Security Manager</option>
-                    <option value="Chief Security Officer">Chief Security Officer / Admin</option>
+                    <option value="Guard">Guard</option>
+                    <option value="Shift Supervisor">Supervisor</option>
+                    <option value="Chief Security Officer">Industry Admin</option>
                   </select>
                 </div>
 
@@ -1625,13 +1669,11 @@ export const GuardsView: React.FC = () => {
               </div>
 
               <div>
-                <label className="font-bold text-slate-700 block mb-1">Site / Deployment Area</label>
-                <input
-                  type="text"
-                  value={newGuard.site_location}
-                  onChange={(e) => setNewGuard({ ...newGuard, site_location: e.target.value })}
-                  className="w-full border border-slate-300 rounded-lg p-2 outline-none text-slate-800"
-                />
+                <label className="font-bold text-slate-700 block mb-1">
+                  Plants / Sites ({newGuard.assigned_plants.length} selected)
+                </label>
+                {renderPlantPicker(newGuard.assigned_plants, (names) => setNewGuard({ ...newGuard, assigned_plants: names }))}
+                <p className="mt-1 text-[11px] text-slate-500">Incident alerts for these plants reach this person. Leave empty for none.</p>
               </div>
 
 
