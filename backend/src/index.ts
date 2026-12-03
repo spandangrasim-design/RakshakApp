@@ -6,7 +6,7 @@ import { sign, verify } from 'hono/jwt'
 import { createClient } from '@supabase/supabase-js'
 import { registerGeofenceRoutes } from './geofence/routes'
 import { registerGroupRoutes } from './groups/routes'
-import { reportHtmlToPdfBase64, reportMailSummary } from './reports/pdf' // PHASE14_REPORT_PDF
+import { reportHtmlToPdfBase64, reportMailSummary, collectReportMaps } from './reports/pdf' // PHASE14_REPORT_PDF
 import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
@@ -3212,6 +3212,7 @@ async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, s
     const cfg = await loadTenantConfig(getSupabase(env), tenantId);
     if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
     const sum = reportMailSummary(html);
+    const maps = await collectReportMaps(html); // the patrol route map picture, drawn into the PDF
     const e = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const body = `<p>Hello,</p><p>${e(sum.title || subject)}${sum.sub ? '<br>' + e(sum.sub) : ''}</p>` +
       (sum.kpis.length ? `<p>${sum.kpis.map(e).join('<br>')}</p>` : '') +
@@ -3220,7 +3221,7 @@ async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, s
     const pdf: EmailAttachment = {
       filename: fname + '.pdf',
       contentType: 'application/pdf',
-      contentBase64: reportHtmlToPdfBase64(html, 'Rakshak Security Patrol'),
+      contentBase64: reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps),
       ...(attachment ? { also: [attachment] } : {}),
     };
     return await sendTenantEmailTo(env, tenantId, m, subject, body, pdf);

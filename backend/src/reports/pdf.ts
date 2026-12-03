@@ -4,6 +4,7 @@
 type Block =
   | { kind: 'h1' | 'h2' | 'h3'; text: string }
   | { kind: 'p'; text: string }
+  | { kind: 'img'; src: string }
   | { kind: 'table'; rows: { cells: { lines: string[]; span: number; head: boolean }[] }[] };
 
 const ENT: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', middot: '·', ndash: '–', mdash: '—', rsquo: '’', lsquo: '‘', ldquo: '“', rdquo: '”', hellip: '…', bull: '•' };
@@ -21,7 +22,7 @@ const clean = (s: string) => decode(s.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, 
 export function parseReportHtml(html: string): Block[] {
   const src = html.replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style|head)[\s\S]*?<\/\1>/gi, '');
   const blocks: Block[] = [];
-  const re = /<(\/?)(table|tr|th|td|h1|h2|h3|h4|p|li|br|div|thead|tbody)\b([^>]*)>/gi;
+  const re = /<(\/?)(table|tr|th|td|h1|h2|h3|h4|p|li|br|div|thead|tbody|img)\b([^>]*)>/gi;
   let tableDepth = 0;
   let rows: { cells: { lines: string[]; span: number; head: boolean }[] }[] = [];
   let row: { cells: { lines: string[]; span: number; head: boolean }[] } | null = null;
@@ -50,10 +51,86 @@ export function parseReportHtml(html: string): Block[] {
         if (!close) { if (!row) row = { cells: [] }; const sp = /colspan\s*=\s*"?(\d+)/i.exec(attrs); cell = { lines: [], span: sp ? Math.max(1, Math.min(12, +sp[1])) : 1, head: tag === 'th' }; }
       }
     } else if (/^h[1-4]$/.test(tag)) { flushText(); heading = close ? null : ((tag === 'h1' ? 'h1' : tag === 'h2' ? 'h2' : 'h3') as any); }
+    else if (tag === 'img') {
+      if (!close && tableDepth === 0) { flushText(); const sm = /src\s*=\s*"([^"]*)"/i.exec(attrs); if (sm) blocks.push({ kind: 'img', src: decode(sm[1]) }); }
+    }
     else if (tag === 'p' || tag === 'li' || tag === 'div' || tag === 'br') { flushText(); }
   }
   buf += src.slice(last); flushText();
   return blocks;
+}
+
+
+// ---- patrol route map (same picture the HTML mail shows, drawn natively so the PDF has it too)
+export interface PdfMap {
+  w: number; h: number;
+  tiles: { x: number; y: number; jpeg: Uint8Array }[];
+  rings: { x: number; y: number; r: number }[];
+  qrLine: { x: number; y: number }[]; capLine: { x: number; y: number }[];
+  drifts: { x1: number; y1: number; x2: number; y2: number; label: string }[];
+  qrMarkers: { x: number; y: number; label: string }[];
+  capMarkers: { x: number; y: number; label: string; far: boolean }[];
+}
+
+export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
+  try {
+    const u = new URL(src);
+    const parse = (raw: string | null) => String(raw || '').split(';').map((i) => i.trim()).filter(Boolean).map((i) => {
+      const [la, ln, dr, qi] = i.split(',');
+      return { lat: Number(la), lng: Number(ln), drift: dr != null ? Number(dr) : 0, qrIdx: qi != null ? Number(qi) : -1 };
+    }).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && p.lat !== 0 && p.lng !== 0);
+    const qr = parse(u.searchParams.get('qr')), cap = parse(u.searchParams.get('cap'));
+    const all = [...qr, ...cap];
+    if (all.length === 0) return null;
+    const W = 660, H = 300;
+    const cLat = all.reduce((a, p) => a + p.lat, 0) / all.length, cLng = all.reduce((a, p) => a + p.lng, 0) / all.length;
+    const zoom = Number(u.searchParams.get('z') || 17), n = Math.pow(2, zoom);
+    const wx = (lng: number) => ((lng + 180) / 360) * n * 256;
+    const wy = (lat: number) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n * 256; };
+    const tlx = wx(cLng) - W / 2, tly = wy(cLat) - H / 2;
+    const X = (lng: number) => Math.round(wx(lng) - tlx), Y = (lat: number) => Math.round(wy(lat) - tly);
+    const tiles: PdfMap['tiles'] = [];
+    const jobs: Promise<void>[] = [];
+    for (let tx = Math.floor(tlx / 256); tx <= Math.floor((tlx + W) / 256); tx++) {
+      for (let ty = Math.floor(tly / 256); ty <= Math.floor((tly + H) / 256); ty++) {
+        const dx = Math.round(tx * 256 - tlx), dy = Math.round(ty * 256 - tly);
+        jobs.push(fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${tx}`)
+          .then(async (r) => { if (!r.ok) return; const b = new Uint8Array(await r.arrayBuffer()); if (b[0] === 0xff && b[1] === 0xd8) tiles.push({ x: dx, y: dy, jpeg: b }); })
+          .catch(() => {}));
+      }
+    }
+    await Promise.all(jobs);
+    const ringR = Math.max(16, Math.round(50 * (256 / ((40075016.686 * Math.cos((cLat * Math.PI) / 180)) / n))));
+    const drifts: PdfMap['drifts'] = [];
+    cap.forEach((c, i) => {
+      const t = c.qrIdx >= 0 && c.qrIdx < qr.length ? c.qrIdx : i < qr.length ? i : -1;
+      if (t < 0) return;
+      const d = Math.round(c.drift);
+      drifts.push({ x1: X(qr[t].lng), y1: Y(qr[t].lat), x2: X(c.lng), y2: Y(c.lat), label: d >= 1000 ? (d / 1000).toFixed(1) + 'km' : d + 'm' });
+    });
+    return {
+      w: W, h: H, tiles,
+      rings: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat), r: ringR })),
+      qrLine: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat) })), capLine: cap.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
+      drifts,
+      qrMarkers: qr.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'QR #' + (i + 1) })),
+      capMarkers: cap.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'Cap #' + (i + 1), far: p.drift > 50 })),
+    };
+  } catch { return null; }
+}
+
+/** Finds every route-map picture in the report HTML and loads it (max 3), keyed by the same src the parser returns. */
+export async function collectReportMaps(html: string): Promise<Record<string, PdfMap>> {
+  const out: Record<string, PdfMap> = {};
+  const re = /<img\b[^>]*\bsrc\s*=\s*"([^"]*route-map\.svg[^"]*)"/gi;
+  let m: RegExpExecArray | null, n = 0;
+  while ((m = re.exec(html)) && n < 3) {
+    const src = decode(m[1]);
+    if (out[src]) continue;
+    const spec = await loadRouteMapSpec(src);
+    if (spec) { out[src] = spec; n++; }
+  }
+  return out;
 }
 
 // ---- Helvetica metrics (units per 1000) for chars 32..126
@@ -63,6 +140,7 @@ function toWin(s: string): string {
   let o = '';
   for (const ch of s) {
     const c = ch.codePointAt(0)!;
+    if (c >= 0x1f000 || c === 0xfe0f || c === 0x200d || c === 0x2197 || (c >= 0x2190 && c <= 0x21ff) || (c >= 0x2600 && c <= 0x27bf)) continue;
     if (c === 9 || c === 10 || c === 13) o += ' ';
     else if (c >= 32 && c < 127) o += ch;
     else if (c >= 0xa0 && c <= 0xff) o += String.fromCharCode(c);
@@ -90,12 +168,13 @@ function wrap(s: string, width: number, size: number, bold: boolean): string[] {
 }
 const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
 
-export function reportHtmlToPdfBase64(html: string, footerText = 'Rakshak'): string {
+export function reportHtmlToPdfBase64(html: string, footerText = 'Rakshak', maps: Record<string, PdfMap> = {}): string {
   const blocks = parseReportHtml(html);
   const PW = 595, PH = 842, M = 40, CWID = PW - 2 * M;
   const pages: string[][] = [[]];
   let y = PH - M;
   const ops = () => pages[pages.length - 1];
+  const images: Uint8Array[] = []; // JPEG map tiles (XObjects /Im1..), shared by all pages
   const newPage = () => { pages.push([]); y = PH - M; };
   const need = (h: number) => { if (y - h < M + 14) { newPage(); return true; } return false; };
   const text = (s: string, x: number, yy: number, size: number, bold: boolean, gray = 0.1) =>
@@ -119,6 +198,47 @@ export function reportHtmlToPdfBase64(html: string, footerText = 'Rakshak'): str
       const lines = wrap(b.text, CWID, 9, false);
       for (const l of lines) { need(13); y -= 12; text(l, M, y, 9, false, 0.3); }
       y -= 4;
+    } else if (b.kind === 'img') {
+      const mp = maps[b.src];
+      if (!mp) continue;
+      const sc = Math.min(1, CWID / mp.w), hh = mp.h * sc;
+      need(hh + 10);
+      const x0 = M, yb = y - hh;
+      const px = (v: number) => (x0 + v * sc).toFixed(2), py = (v: number) => (yb + (mp.h - v) * sc).toFixed(2);
+      const o = ops();
+      const circle = (cx: number, cy: number, rr: number) => {
+        const k = rr * 0.5523, f = (v: number) => v.toFixed(2);
+        return `${f(cx + rr)} ${f(cy)} m ${f(cx + rr)} ${f(cy + k)} ${f(cx + k)} ${f(cy + rr)} ${f(cx)} ${f(cy + rr)} c ${f(cx - k)} ${f(cy + rr)} ${f(cx - rr)} ${f(cy + k)} ${f(cx - rr)} ${f(cy)} c ${f(cx - rr)} ${f(cy - k)} ${f(cx - k)} ${f(cy - rr)} ${f(cx)} ${f(cy - rr)} c ${f(cx + k)} ${f(cy - rr)} ${f(cx + rr)} ${f(cy - k)} ${f(cx + rr)} ${f(cy)} c`;
+      };
+      o.push(`q 0.945 g ${x0} ${yb.toFixed(2)} ${(mp.w * sc).toFixed(2)} ${hh.toFixed(2)} re f ${x0} ${yb.toFixed(2)} ${(mp.w * sc).toFixed(2)} ${hh.toFixed(2)} re W n`);
+      for (const t of mp.tiles) {
+        images.push(t.jpeg);
+        o.push(`q ${(256 * sc).toFixed(3)} 0 0 ${(256 * sc).toFixed(3)} ${px(t.x)} ${py(t.y + 256)} cm /Im${images.length} Do Q`);
+      }
+      for (const r of mp.rings) o.push(`0.02 0.59 0.41 RG 1.2 w [4 3] 0 d ${circle(x0 + r.x * sc, yb + (mp.h - r.y) * sc, r.r * sc)} S [] 0 d`);
+      const poly = (pts: { x: number; y: number }[], rgb: string, dash: boolean, w: number) => {
+        if (pts.length < 2) return;
+        o.push(`${rgb} RG ${w} w ${dash ? '[6 4] 0 d' : '[] 0 d'} ${px(pts[0].x)} ${py(pts[0].y)} m ` + pts.slice(1).map((p) => `${px(p.x)} ${py(p.y)} l`).join(' ') + ' S [] 0 d');
+      };
+      poly(mp.qrLine, '0.02 0.59 0.41', true, 1.6);
+      poly(mp.capLine, '0.15 0.39 0.92', false, 1.6);
+      for (const d of mp.drifts) poly([{ x: d.x1, y: d.y1 }, { x: d.x2, y: d.y2 }], '0.86 0.15 0.15', true, 1.4);
+      const label = (cx: number, cy: number, w: number, h: number, txt: string, rgb: string, fs: number) => {
+        const bx = x0 + (cx - w / 2) * sc, by = yb + (mp.h - cy - h / 2) * sc;
+        o.push(`${rgb} rg 1 G 0.8 w ${bx.toFixed(2)} ${by.toFixed(2)} ${(w * sc).toFixed(2)} ${(h * sc).toFixed(2)} re B`);
+        const twd = tw(toWin(txt), fs * sc, true);
+        o.push(`BT /F2 ${(fs * sc).toFixed(2)} Tf 1 g ${(bx + (w * sc - twd) / 2).toFixed(2)} ${(by + (h * sc) / 2 - fs * sc * 0.35).toFixed(2)} Td (${esc(toWin(txt))}) Tj ET`);
+      };
+      for (const d of mp.drifts) label((d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2 + 14, Math.max(34, d.label.length * 6.5 + 10), 14, d.label, '0.57 0.25 0.05', 8.5);
+      for (const m of mp.qrMarkers) label(m.x, m.y, 44, 18, m.label, '0.02 0.59 0.41', 8.5);
+      for (const m of mp.capMarkers) {
+        const col = m.far ? '0.86 0.15 0.15' : '0.15 0.39 0.92';
+        label(m.x, m.y - 24, 46, 16, m.label, col, 8.5);
+        o.push(`${col} rg 1 G 0.8 w ${circle(x0 + m.x * sc, yb + (mp.h - m.y) * sc, 4 * sc)} B`);
+      }
+      o.push('Q');
+      o.push(`0.7 G 0.5 w ${x0} ${yb.toFixed(2)} ${(mp.w * sc).toFixed(2)} ${hh.toFixed(2)} re S`);
+      y = yb - 10;
     } else {
       const tb = b as Extract<Block, { kind: 'table' }>;
       const ncol = Math.max(1, ...tb.rows.map((r) => r.cells.reduce((a, c) => a + c.span, 0)));
@@ -157,14 +277,30 @@ export function reportHtmlToPdfBase64(html: string, footerText = 'Rakshak'): str
   // assemble PDF (latin1 string so offsets == byte counts)
   const objs: string[] = [];
   const pageIds: number[] = [];
+  const bin = (u: Uint8Array) => { let t = ''; for (let i = 0; i < u.length; i += 8192) t += String.fromCharCode(...u.subarray(i, i + 8192)); return t; };
+  const jpegInfo = (j: Uint8Array) => {
+    for (let p = 2; p + 10 < j.length;) {
+      if (j[p] !== 0xff) { p++; continue; }
+      const mk = j[p + 1];
+      if (mk >= 0xc0 && mk <= 0xc3) return { h: (j[p + 5] << 8) | j[p + 6], w: (j[p + 7] << 8) | j[p + 8], c: j[p + 9] };
+      p += 2 + ((j[p + 2] << 8) | j[p + 3]);
+    }
+    return { w: 256, h: 256, c: 3 };
+  };
   objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
   objs[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
   objs[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
-  let next = 5;
+  const imgBase = 5;
+  images.forEach((j, i) => {
+    const info = jpegInfo(j); // JPEG tiles go in untouched (DCTDecode)
+    objs[imgBase + i] = `<< /Type /XObject /Subtype /Image /Width ${info.w} /Height ${info.h} /ColorSpace ${info.c === 1 ? '/DeviceGray' : '/DeviceRGB'} /BitsPerComponent 8 /Filter /DCTDecode /Length ${j.length} >>\nstream\n${bin(j)}\nendstream`;
+  });
+  const xobj = images.length ? ` /XObject << ${images.map((_, i) => `/Im${i + 1} ${imgBase + i} 0 R`).join(' ')} >>` : '';
+  let next = imgBase + images.length;
   for (const p of pages) {
     const stream = p.join('\n'); const cid = next++, pid = next++;
     objs[cid] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`;
-    objs[pid] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${cid} 0 R >>`;
+    objs[pid] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>${xobj} >> /Contents ${cid} 0 R >>`;
     pageIds.push(pid);
   }
   objs[2] = `<< /Type /Pages /Kids [${pageIds.map((i) => i + ' 0 R').join(' ')}] /Count ${pageIds.length} >>`;
