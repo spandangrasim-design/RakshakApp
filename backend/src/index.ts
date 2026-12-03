@@ -6,6 +6,7 @@ import { sign, verify } from 'hono/jwt'
 import { createClient } from '@supabase/supabase-js'
 import { registerGeofenceRoutes } from './geofence/routes'
 import { registerGroupRoutes } from './groups/routes'
+import { reportHtmlToPdfBase64, reportMailSummary } from './reports/pdf' // PHASE14_REPORT_PDF
 import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
@@ -2685,7 +2686,7 @@ async function dispatchRouteCompletionReport(
     const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
     const filename = `Route_Completed_${roundName.replace(/[^a-zA-Z0-9]/g, '_')}_${(guard.full_name || 'Guard').replace(/[^a-zA-Z0-9]/g, '_')}_${dateStr}.xlsx`;
 
-    const res = await sendTenantEmailTo(env, tenantId, mail, subject, html, {
+    const res = await sendReportEmail(env, tenantId, mail, subject, html, {
       filename,
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       contentBase64: excelBase64,
@@ -2901,6 +2902,15 @@ interface EmailAttachment {
   filename: string;
   contentType: string;
   contentBase64: string;
+  also?: EmailAttachment[]; // more files in the same mail (PHASE14_REPORT_PDF)
+}
+
+function attachmentParts(boundary: string, att: EmailAttachment): string[] {
+  const out: string[] = [];
+  for (const a of [att, ...(att.also || [])]) {
+    out.push(`--${boundary}`, `Content-Type: ${a.contentType}; name="${a.filename}"`, 'Content-Transfer-Encoding: base64', `Content-Disposition: attachment; filename="${a.filename}"`, '', chunkBase64(a.contentBase64), '');
+  }
+  return out;
 }
 
 function chunkBase64(str: string, size = 76): string {
@@ -2956,7 +2966,6 @@ async function sendViaSmtp(
   if (params.attachment) {
     const boundary = '----=_Part_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
     const htmlBase64 = chunkBase64(utf8ToBase64(params.html));
-    const attachBase64 = chunkBase64(params.attachment.contentBase64);
     mimeBody = [
       fromHeader,
       ...mailHeaderLines(params.to, params.cc, params.bcc, false),
@@ -2970,13 +2979,7 @@ async function sendViaSmtp(
       '',
       htmlBase64,
       '',
-      `--${boundary}`,
-      `Content-Type: ${params.attachment.contentType}; name="${params.attachment.filename}"`,
-      'Content-Transfer-Encoding: base64',
-      `Content-Disposition: attachment; filename="${params.attachment.filename}"`,
-      '',
-      attachBase64,
-      '',
+      ...attachmentParts(boundary, params.attachment),
       `--${boundary}--`,
     ].join('\r\n');
   } else {
@@ -3168,6 +3171,30 @@ async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups,
   return sendTenantEmail(env, tenantId, m.to, subject, html, attachment, { cc: m.cc, bcc: m.bcc })
 }
 
+// PHASE14_REPORT_PDF: report mails = short message + PDF (+ the Excel that used to be attached). Falls back to the old HTML mail on any problem.
+async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment) {
+  try {
+    const cfg = await loadTenantConfig(getSupabase(env), tenantId);
+    if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
+    const sum = reportMailSummary(html);
+    const e = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const body = `<p>Hello,</p><p>${e(sum.title || subject)}${sum.sub ? '<br>' + e(sum.sub) : ''}</p>` +
+      (sum.kpis.length ? `<p>${sum.kpis.map(e).join('<br>')}</p>` : '') +
+      `<p>The full report is attached as a PDF${attachment ? ' (and as an Excel file)' : ''}.</p><p>Rakshak Security Patrol</p>`;
+    const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
+    const pdf: EmailAttachment = {
+      filename: fname + '.pdf',
+      contentType: 'application/pdf',
+      contentBase64: reportHtmlToPdfBase64(html, 'Rakshak Security Patrol'),
+      ...(attachment ? { also: [attachment] } : {}),
+    };
+    return await sendTenantEmailTo(env, tenantId, m, subject, body, pdf);
+  } catch (err) {
+    console.error('report PDF failed, sending HTML mail instead:', err);
+    return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
+  }
+}
+
 async function sendTenantEmail(
   env: Bindings,
   tenantId: string,
@@ -3199,7 +3226,6 @@ async function sendTenantEmail(
   if (attachment) {
     const boundary = '----=_Part_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
     const htmlBase64 = chunkBase64(utf8ToBase64(html));
-    const attachBase64 = chunkBase64(attachment.contentBase64);
 
     mimeRaw = [
       ...fromHeaders,
@@ -3214,13 +3240,7 @@ async function sendTenantEmail(
       '',
       htmlBase64,
       '',
-      `--${boundary}`,
-      `Content-Type: ${attachment.contentType}; name="${attachment.filename}"`,
-      'Content-Transfer-Encoding: base64',
-      `Content-Disposition: attachment; filename="${attachment.filename}"`,
-      '',
-      attachBase64,
-      '',
+      ...attachmentParts(boundary, attachment),
       `--${boundary}--`,
       ''
     ].join('\r\n');
@@ -3818,7 +3838,7 @@ async function runDailyReports(env: Bindings) {
           continue;
         }
         const report = await buildShiftReport(supabase, env, t.name, g, w.startMs, w.endMs, w.name);
-        const sent = await sendTenantEmailTo(env, t.id, mail, report.subject, report.html);
+        const sent = await sendReportEmail(env, t.id, mail, report.subject, report.html);
         await supabase.from('daily_report_log')
           .update({ status: sent.ok ? 'SENT' : 'FAILED', error: sent.error || null, recipients: mailLogText(mail), sent_at: sent.ok ? new Date().toISOString() : null })
           .match(key);
@@ -3858,7 +3878,7 @@ async function runDailyReports(env: Bindings) {
 
         const win = scheduledReportWindow(env, sendTime, rType, nowMs);
         const built = await generateTypedReport(supabase, env, t.id, t.name, rType, win.startMs, win.endMs, undefined, undefined, win.label);
-        const res = await sendTenantEmailTo(env, t.id, mail, built.subject, built.html, {
+        const res = await sendReportEmail(env, t.id, mail, built.subject, built.html, {
           filename: built.filename,
           contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           contentBase64: built.excelBase64,
@@ -3945,7 +3965,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       if (recips.length === 0) {
         return c.json({ success: false, message: `No recipient email configured for ${rType} report.` }, 400);
       }
-      const res = await sendTenantEmailTo(c.env, tenantId, mail, built.subject, built.html, {
+      const res = await sendReportEmail(c.env, tenantId, mail, built.subject, built.html, {
         filename: built.filename,
         contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         contentBase64: built.excelBase64,
@@ -4247,7 +4267,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
     const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
     const filename = `Daily_Patrol_Report_${reportDateStr}.xlsx`;
 
-    const res = await sendTenantEmailTo(c.env, tenantId, mail, subject, html, {
+    const res = await sendReportEmail(c.env, tenantId, mail, subject, html, {
       filename,
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       contentBase64: excelBase64

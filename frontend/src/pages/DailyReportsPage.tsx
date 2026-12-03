@@ -288,6 +288,7 @@ export const DailyReportsPage: React.FC = () => {
   const [delay, setDelay] = useState('15');
   const [emails, setEmails] = useState('');
   const [toSupervisor, setToSupervisor] = useState(true);
+  const [reportFormat, setReportFormat] = useState<'pdf' | 'html'>('pdf'); // PHASE14_REPORT_PDF
   const [schedules, setSchedules] = useState<Record<ReportCategory, ScheduleRule>>(DEFAULT_SCHEDULES);
   const [routeEmailsMap, setRouteEmailsMap] = useState<Record<string, string>>({});
   const [log, setLog] = useState<LogRow[]>([]);
@@ -337,6 +338,7 @@ export const DailyReportsPage: React.FC = () => {
         setDelay(cfg.DAILY_REPORT_DELAY_MIN || '15');
         setEmails(cfg.DAILY_REPORT_EMAILS || '');
         setToSupervisor(cfg.DAILY_REPORT_TO_SUPERVISOR !== 'false');
+        setReportFormat(String(cfg.REPORT_EMAIL_FORMAT || '').toLowerCase() === 'html' ? 'html' : 'pdf');
         if (cfg.REPORT_SCHEDULES_JSON) {
           try {
             const parsed = JSON.parse(cfg.REPORT_SCHEDULES_JSON);
@@ -395,6 +397,7 @@ export const DailyReportsPage: React.FC = () => {
         { key_name: 'DAILY_REPORT_DELAY_MIN', key_value: String(Math.max(0, Math.min(180, Number(delay) || 15))) },
         { key_name: 'DAILY_REPORT_EMAILS', key_value: emails.trim() },
         { key_name: 'DAILY_REPORT_TO_SUPERVISOR', key_value: toSupervisor ? 'true' : 'false' },
+        { key_name: 'REPORT_EMAIL_FORMAT', key_value: reportFormat },
         { key_name: 'REPORT_SCHEDULES_JSON', key_value: JSON.stringify(schedules) },
         { key_name: 'ROUTE_COMPLETION_EMAILS_JSON', key_value: JSON.stringify(routeEmailsMap) },
         { key_name: 'INCIDENT_ALERT_CC', key_value: incidentCc.trim() },
@@ -1045,6 +1048,20 @@ export const DailyReportsPage: React.FC = () => {
                 />
                 Also copy each guard&apos;s assigned supervisor on shift &amp; route-completion reports
               </label>
+              <div>
+                <div className="mb-1 text-xs font-bold text-slate-600">Report e-mail format</div>
+                <select
+                  value={reportFormat}
+                  onChange={(e) => {
+                    setReportFormat(e.target.value === 'html' ? 'html' : 'pdf');
+                    setDirty(true);
+                  }}
+                  className="w-full rounded-lg border border-slate-300 bg-white p-2 text-xs text-slate-800 outline-none"
+                >
+                  <option value="pdf">Short message + PDF attached (works in every mail system)</option>
+                  <option value="html">Full report inside the e-mail (HTML)</option>
+                </select>
+              </div>
               <div>
                 <div className="mb-1 text-xs font-bold text-slate-600">Fallback Recipient Email(s)</div>
                 <EmailTagInput
