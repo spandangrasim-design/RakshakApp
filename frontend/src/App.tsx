@@ -71,7 +71,7 @@ const AppRoutes: React.FC = () => {
         <Route
           path="/reports"
           element={
-            token && can('module_patrol') ? (
+            token && can('module_patrol') && user?.tier !== 'USER' ? (
               renderShell(<ReportsPage />)
             ) : (
               <Navigate to={token ? defaultRedirect : '/login'} replace />
@@ -126,7 +126,7 @@ const AppRoutes: React.FC = () => {
         <Route
           path="/guards"
           element={
-            token ? (
+            token && user?.tier !== 'USER' ? (
               renderShell(<GuardsView />)
             ) : (
               <Navigate to="/login" replace />

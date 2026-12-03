@@ -163,6 +163,7 @@ const createGuardSchema = z.object({
   reporting_to: sanitizeUuid,
   app_permissions: z.record(z.boolean()).optional().nullable(),
   limit_to_plants: z.boolean().optional(), // PHASE13_SUPERVISOR_SCOPE
+  web_console: z.boolean().optional(), // PHASE13_SUPERVISOR_WEB
   tenant_id: sanitizeUuid,
   tier: z.enum(['INDUSTRY_ADMIN', 'USER']).optional()
 })
@@ -182,6 +183,7 @@ const updateGuardSchema = z.object({
   reporting_to: sanitizeUuid,
   app_permissions: z.record(z.boolean()).optional().nullable(),
   limit_to_plants: z.boolean().optional(),
+  web_console: z.boolean().optional(),
   tier: z.enum(['INDUSTRY_ADMIN', 'USER']).optional(),   // Super Admin only
   tenant_id: sanitizeUuid                                // Super Admin only
 })
@@ -200,6 +202,7 @@ interface GuardExtendedProfile {
   assigned_plants?: string[];
   app_permissions?: Record<string, boolean> | null;
   limit_to_plants?: boolean;
+  web_console?: boolean;
 }
 
 async function getGuardExtendedProfilesMap(supabase: any): Promise<Record<string, GuardExtendedProfile>> {
@@ -231,6 +234,7 @@ async function saveGuardExtendedProfile(
     ...(updates.assigned_plants !== undefined ? { assigned_plants: updates.assigned_plants } : {}),
     ...(updates.app_permissions !== undefined ? { app_permissions: updates.app_permissions } : {}),
     ...(updates.limit_to_plants !== undefined ? { limit_to_plants: updates.limit_to_plants } : {}),
+    ...(updates.web_console !== undefined ? { web_console: updates.web_console } : {}),
   };
 
   await supabase
@@ -461,6 +465,31 @@ async function tenantFeaturesFor(supabase: any, tenantId: string | null | undefi
 const requireAuth = makeRequireAuth(getSupabase, loadUserPerms)
 const adminTiers = requireTier('SUPER_ADMIN', 'INDUSTRY_ADMIN')
 const superOnly = requireTier('SUPER_ADMIN')
+
+// PHASE13_SUPERVISOR_WEB: a supervisor with "web console" ticked may use the Incidents page; everything else stays admin-only.
+async function webSupervisorOk(supabase: any, a: any): Promise<boolean> {
+  if (a.tier !== 'USER') return false
+  const scope = await incidentScopeFor(supabase, a)
+  if (scope.kind === 'own') return false // guards (and anyone who is not a supervisor) never
+  const ext = (await getGuardExtendedProfilesMap(supabase))[a.guard_id] || {}
+  return ext.web_console === true
+}
+async function adminOrWebSupervisor(c: any, next: () => Promise<void>) {
+  const a = c.get('auth')
+  if (a.tier === 'SUPER_ADMIN' || a.tier === 'INDUSTRY_ADMIN') return next()
+  if (await webSupervisorOk(getSupabase(c.env), a)) return next()
+  return c.json({ success: false, message: 'Not Found' }, 404)
+}
+// same, and for a USER the incident itself must be inside their scope
+async function adminOrWebSupervisorOnIncident(c: any, next: () => Promise<void>) {
+  const a = c.get('auth')
+  if (a.tier !== 'USER') return adminOrWebSupervisor(c, next)
+  const supabase = getSupabase(c.env)
+  if (!(await webSupervisorOk(supabase, a))) return c.json({ success: false, message: 'Not Found' }, 404)
+  const inc = await resolveIncidentRecord(supabase, c.req.param('id'), scopeTenant(c))
+  if (!inc || !(await isMyIncident(supabase, a, inc))) return c.json({ success: false, message: 'Not Found' }, 404)
+  await next()
+}
 
 /** Row must belong to the caller's tenant, otherwise it "does not exist" (404). */
 function ownedRow(table: string, column: string, param: string) {
@@ -712,7 +741,7 @@ app.on('GET',    '/api/v1/field/routes', requireModule('module_patrol'), require
 app.on('POST',   '/api/v1/field/runs/start', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('POST',   '/api/v1/field/runs/:id/complete', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('GET',    '/api/v1/checkpoints/:id/qr', adminTiers, requireModule('module_qr_generator'), ownedRow('checkpoints', 'checkpoint_id', 'id'))
-app.on('GET',    '/api/v1/guards', adminTiers)
+app.on('GET',    '/api/v1/guards', adminOrWebSupervisor)
 app.on('POST',   '/api/v1/guards', adminTiers)
 app.on('PATCH',  '/api/v1/guards/:id', adminTiers)
 app.on('POST',   '/api/v1/plants', adminTiers, requireTenantFlag((f) => f.module_patrol.allow_plant_management))
@@ -723,8 +752,8 @@ app.on('POST',   '/api/v1/incidents', incidentsMod, requirePermission('report_in
 app.on('GET',    '/api/v1/incidents', incidentsMod, requirePermission('incident_tickets'))
 app.on('GET',    '/api/v1/incidents/:id', incidentsMod, requirePermission('incident_tickets'))
 app.on('POST',   '/api/v1/incidents/:id/updates', incidentsMod, requirePermission('incident_tickets'))
-app.on('PATCH',  '/api/v1/incidents/:id', adminTiers, incidentsMod)
-app.on('PATCH',  '/api/v1/incidents/:id/resolve', adminTiers, incidentsMod)
+app.on('PATCH',  '/api/v1/incidents/:id', adminOrWebSupervisorOnIncident, incidentsMod)
+app.on('PATCH',  '/api/v1/incidents/:id/resolve', adminOrWebSupervisorOnIncident, incidentsMod)
 app.on('DELETE', '/api/v1/incidents/:id', adminTiers, incidentsMod)
 
 app.on(['GET', 'POST'], '/api/v1/admin/configs', adminTiers)
@@ -806,6 +835,7 @@ app.post('/api/v1/auth/login', async (c) => {
     }
 
     const ctx = await buildAuthContext(supabase, guard, loadUserPerms)
+    const webConsole = ctx.tier === 'USER' ? await webSupervisorOk(supabase, { tier: 'USER', guard_id: guard.guard_id }) : false // PHASE13_SUPERVISOR_WEB
     if (ctx.tier !== 'SUPER_ADMIN' && !ctx.tenant_active) {
       return c.json({ error_code: 'TENANT_INACTIVE', message: 'Your organization is not active.' }, 403)
     }
@@ -834,6 +864,7 @@ app.post('/api/v1/auth/login', async (c) => {
         tenant_id: ctx.tenant_id,
         is_platform_super_admin: ctx.tier === 'SUPER_ADMIN',
         is_super_admin: ctx.tier !== 'USER', // legacy flag kept for older clients: "can use admin console"
+        web_console: webConsole,
         site_location: guard.site_location || 'Main Plant',
         assigned_round_id: guard.assigned_round_id || null,
         assigned_round_ids: guard.assigned_round_ids || [],
@@ -1706,6 +1737,18 @@ app.delete('/api/v1/rounds/:id', async (c) => {
 app.get('/api/v1/guards', async (c) => {
   try {
     const supabase = getSupabase(c.env);
+    if (c.get('auth').tier === 'USER') {
+      // PHASE13_SUPERVISOR_WEB: a web supervisor only gets who can be chosen as a responder (no emails, phones, permissions)
+      const [gr, extMap] = await Promise.all([
+        applyTenant(supabase.from('guards').select('guard_id, full_name, role, assigned_plants, is_active, tenant_id'), scopeTenant(c)).eq('tier', 'USER'),
+        getGuardExtendedProfilesMap(supabase),
+      ]);
+      const slim = (gr.data || []).filter((g: any) => g.is_active !== false).map((g: any) => ({
+        guard_id: g.guard_id, full_name: g.full_name, role: g.role, tenant_id: g.tenant_id, is_active: true, tier: 'USER',
+        assigned_plants: Array.isArray(g.assigned_plants) && g.assigned_plants.length > 0 ? g.assigned_plants : (extMap[g.guard_id]?.assigned_plants || []),
+      }));
+      return c.json({ success: true, guards: slim, tenants: [] });
+    }
     
     const [guardsRes, roundsRes, extProfilesMap] = await Promise.all([
       (() => {
@@ -1769,6 +1812,7 @@ app.get('/api/v1/guards', async (c) => {
         reporting_to: g.reporting_to,
         assigned_plants: uniquePlants,
         limit_to_plants: ext.limit_to_plants === true,
+        web_console: ext.web_console === true,
         assigned_round_id: uniqueRoundIds[0] || null,
         assigned_round_ids: uniqueRoundIds.filter((id) => roundsMap.has(id)), // never report deleted routes
         rounds: assignedRounds[0] || null,
@@ -4712,7 +4756,8 @@ app.post('/api/v1/guards', async (c) => {
         phone: cleanPhone,
         assigned_plants: parsed.assigned_plants || [],
         app_permissions: clampedPerms,
-        limit_to_plants: parsed.limit_to_plants === true
+        limit_to_plants: parsed.limit_to_plants === true,
+        web_console: parsed.web_console === true
       });
     }
 
@@ -4853,6 +4898,7 @@ app.patch('/api/v1/guards/:id', async (c) => {
       extUpdates.assigned_plants = parsed.assigned_plants;
     }
     if (parsed.limit_to_plants !== undefined) extUpdates.limit_to_plants = parsed.limit_to_plants;
+    if (parsed.web_console !== undefined) extUpdates.web_console = parsed.web_console;
 
     if (parsed.app_permissions !== undefined) {
       updates.app_permissions = parsed.app_permissions;

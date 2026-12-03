@@ -113,6 +113,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     },
   ];
 
+  // PHASE13_SUPERVISOR_WEB: a supervisor on the web sees the Incidents page only
+  if (user?.tier === 'USER') groups.forEach((g) => g.items.forEach((i) => { i.show = i.show && i.to === '/incidents'; }));
+
   const flat = useMemo(() => groups.flatMap((g) => g.items).filter((i) => i.show), [modules, isSuper]); // eslint-disable-line
   const needMore = flat.length > 5;
   const tabs = needMore ? flat.slice(0, 4) : flat;

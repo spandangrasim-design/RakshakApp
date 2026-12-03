@@ -122,7 +122,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const isSuper = user?.tier === 'SUPER_ADMIN';
   const isIndustryAdmin = user?.tier === 'INDUSTRY_ADMIN';
-  const defaultRedirect = isSuper ? '/platform' : '/overview';
+  const defaultRedirect = isSuper ? '/platform' : user?.tier === 'USER' ? '/incidents' : '/overview'; // PHASE13_SUPERVISOR_WEB
   const can = useCallback((flag: keyof VisibleModules) => modules[flag] === true, [modules]);
 
   return (
