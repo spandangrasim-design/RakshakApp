@@ -466,160 +466,6 @@ function ownedRow(table: string, column: string, param: string) {
   }
 }
 
-// ---------- RAKSHAK_GEOFENCE_RBAC_V1: Tenant Geofence & Hierarchical Read/Read-Write ----------
-type BoundaryPoint = { lat: number; lng: number };
-type ActiveGeofence = {
-  enforced: boolean;
-  source: 'NONE' | 'ROUND_OVERRIDE' | 'PLANT_DEFAULT';
-  mode?: 'POLYGON' | 'RADIUS';
-  polygon?: BoundaryPoint[];
-  center?: BoundaryPoint;
-  radiusMeters?: number;
-};
-
-function hasValidBoundaryCoords(lat: unknown, lng: unknown): boolean {
-  const nLat = Number(lat);
-  const nLng = Number(lng);
-  return (
-    Number.isFinite(nLat) &&
-    Number.isFinite(nLng) &&
-    Math.abs(nLat) <= 90 &&
-    Math.abs(nLng) <= 180 &&
-    !(nLat === 0 && nLng === 0)
-  );
-}
-
-function parseGeofencePolygon(raw: any): BoundaryPoint[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .map((pt: any) => {
-      if (Array.isArray(pt) && pt.length >= 2) return { lat: Number(pt[0]), lng: Number(pt[1]) };
-      if (pt && typeof pt === 'object') return { lat: Number(pt.lat ?? pt.latitude), lng: Number(pt.lng ?? pt.longitude) };
-      return { lat: NaN, lng: NaN };
-    })
-    .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180);
-}
-
-function pointInsideGeofencePolygon(lat: number, lng: number, poly: BoundaryPoint[]): boolean {
-  if (poly.length < 3) return false;
-  let inside = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const xi = poly[i].lng, yi = poly[i].lat;
-    const xj = poly[j].lng, yj = poly[j].lat;
-    const hit = yi > lat !== yj > lat && lng < ((xj - xi) * (lat - yi)) / (yj - yi || 1e-12) + xi;
-    if (hit) inside = !inside;
-  }
-  return inside;
-}
-
-function buildBoundaryFromRow(row: any, enabled: boolean, source: 'ROUND_OVERRIDE' | 'PLANT_DEFAULT'): ActiveGeofence | null {
-  if (!row || !enabled) return null;
-  const mode = String(row.geofence_mode || 'POLYGON').toUpperCase();
-  if (mode === 'RADIUS') {
-    const cLat = Number(row.geofence_center_lat);
-    const cLng = Number(row.geofence_center_lng);
-    const radiusMeters = Number(row.geofence_radius_m);
-    if (Number.isFinite(cLat) && Number.isFinite(cLng) && Number.isFinite(radiusMeters) && radiusMeters > 0) {
-      return { enforced: true, source, mode: 'RADIUS', center: { lat: cLat, lng: cLng }, radiusMeters };
-    }
-    return null;
-  }
-  const polygon = parseGeofencePolygon(row.geofence_polygon);
-  if (polygon.length >= 3) {
-    return { enforced: true, source, mode: 'POLYGON', polygon };
-  }
-  return null;
-}
-
-async function resolveTenantGeofence(
-  supabase: any,
-  tenantId: string | null | undefined,
-  opts: { roundId?: string | null; plantId?: string | null; plantName?: string | null } = {}
-): Promise<ActiveGeofence> {
-  if (!tenantId) return { enforced: false, source: 'NONE' };
-
-  // PHASE0: Level-1 master switch. The Super Admin entitlement must be ON before ANY fence
-  // (round override, tenant, plant) can apply. Missing/false/error => no enforcement.
-  const { data: gateRow } = await supabase.from('tenants').select('features').eq('id', tenantId).maybeSingle();
-  if (gateRow?.features?.module_patrol?.allow_industry_geofence !== true) return { enforced: false, source: 'NONE' };
-
-  if (opts.roundId) {
-    const { data: rRow } = await supabase
-      .from('rounds')
-      .select('id, tenant_id, geofence_override_enabled, geofence_mode, geofence_polygon, geofence_center_lat, geofence_center_lng, geofence_radius_m')
-      .eq('id', opts.roundId)
-      .eq('tenant_id', tenantId)
-      .maybeSingle();
-    const rFence = buildBoundaryFromRow(rRow, Boolean(rRow?.geofence_override_enabled), 'ROUND_OVERRIDE');
-    if (rFence) return rFence;
-  }
-
-  // Industry-level boundary: check tenant record first (if entitlement & boundary are enabled by Industry Admin)
-  const { data: tRow } = await supabase
-    .from('tenants')
-    .select('id, features, geofence_enabled, geofence_mode, geofence_polygon, geofence_center_lat, geofence_center_lng, geofence_radius_m')
-    .eq('id', tenantId)
-    .maybeSingle();
-
-  const industryEntitled = Boolean(tRow?.features?.module_patrol?.allow_industry_geofence);
-  if (industryEntitled && tRow?.geofence_enabled) {
-    const tFence = buildBoundaryFromRow(tRow, true, 'PLANT_DEFAULT');
-    if (tFence) return tFence;
-  }
-
-  // Fallback to any enabled tenant boundary row across the Industry (applies across all sub-plants of the tenant)
-  const { data: pRows } = await supabase
-    .from('plants')
-    .select('id, name, is_active, geofence_enabled, geofence_mode, geofence_polygon, geofence_center_lat, geofence_center_lng, geofence_radius_m')
-    .eq('tenant_id', tenantId)
-    .eq('geofence_enabled', true)
-    .limit(5);
-
-  for (const p of pRows || []) {
-    const pFence = buildBoundaryFromRow(p, Boolean(p.geofence_enabled), 'PLANT_DEFAULT');
-    if (pFence) return pFence;
-  }
-
-  return { enforced: false, source: 'NONE' };
-}
-
-function checkCoordsInGeofence(fence: ActiveGeofence, lat: unknown, lng: unknown): { allowed: boolean; code?: string; message?: string } {
-  if (!fence.enforced) return { allowed: true };
-  if (!hasValidBoundaryCoords(lat, lng)) {
-    return {
-      allowed: false,
-      code: 'GEOFENCE_MISSING_GPS',
-      message: 'Valid GPS coordinates are required while geofence enforcement is active.',
-    };
-  }
-  const nLat = Number(lat);
-  const nLng = Number(lng);
-  if (fence.mode === 'RADIUS' && fence.center && fence.radiusMeters) {
-    const dist = distanceMeters(nLat, nLng, fence.center.lat, fence.center.lng);
-    if (dist > fence.radiusMeters) {
-      return {
-        allowed: false,
-        code: 'OUTSIDE_GEOFENCE',
-        message: `Outside allowed geofence (${Math.round(dist)}m away; max ${fence.radiusMeters}m).`,
-      };
-    }
-    return { allowed: true };
-  }
-  if (fence.mode === 'POLYGON' && fence.polygon && fence.polygon.length >= 3) {
-    if (!pointInsideGeofencePolygon(nLat, nLng, fence.polygon)) {
-      return {
-        allowed: false,
-        code: 'OUTSIDE_GEOFENCE',
-        message: 'Outside allowed geofence boundary.',
-      };
-    }
-    return { allowed: true };
-  }
-  return { allowed: true };
-}
-
-
-
 function extractGuardCoordsFromScan(scan: any): { lat: number; lng: number } {
   const directLat = Number(scan.guard_lat ?? scan.lat ?? 0);
   const directLng = Number(scan.guard_lng ?? scan.lng ?? 0);
@@ -874,54 +720,6 @@ app.on('DELETE', '/api/v1/incidents/:id', adminTiers, incidentsMod)
 
 app.on(['GET', 'POST'], '/api/v1/admin/configs', adminTiers)
 
-app.get('/api/v1/tenant/geofence', adminTiers, requireTenantFlag((f) => f.module_patrol.allow_industry_geofence), async (c) => {
-  try {
-    const supabase = getSupabase(c.env);
-    const tenantId = scopeTenant(c);
-    if (!tenantId) return c.json({ success: false, error: 'Tenant context required' }, 400);
-    const { data, error } = await supabase
-      .from('tenants')
-      .select('id, name, geofence_enabled, geofence_mode, geofence_center_lat, geofence_center_lng, geofence_radius_m, geofence_polygon')
-      .eq('id', tenantId)
-      .maybeSingle();
-    if (error) throw error;
-    return c.json({ success: true, geofence: data || { geofence_enabled: false, geofence_mode: 'RADIUS' } });
-  } catch (e: any) {
-    return c.json({ success: false, error: errMsg(e, 'Failed to load industry geofence') }, 500);
-  }
-});
-
-app.patch('/api/v1/tenant/geofence', adminTiers, requireTenantFlag((f) => f.module_patrol.allow_industry_geofence), async (c) => {
-  try {
-    const supabase = getSupabase(c.env);
-    const tenantId = scopeTenant(c);
-    if (!tenantId) return c.json({ success: false, error: 'Tenant context required' }, 400);
-    const body = await c.req.json();
-    const enabled = Boolean(body.geofence_enabled);
-    const mode = String(body.geofence_mode || 'RADIUS').toUpperCase() === 'POLYGON' ? 'POLYGON' : 'RADIUS';
-    const centerLat = body.geofence_center_lat !== null && body.geofence_center_lat !== undefined && String(body.geofence_center_lat).trim() !== '' ? Number(body.geofence_center_lat) : null;
-    const centerLng = body.geofence_center_lng !== null && body.geofence_center_lng !== undefined && String(body.geofence_center_lng).trim() !== '' ? Number(body.geofence_center_lng) : null;
-    const radiusM = body.geofence_radius_m !== null && body.geofence_radius_m !== undefined && String(body.geofence_radius_m).trim() !== '' ? Number(body.geofence_radius_m) : null;
-    const polygon = Array.isArray(body.geofence_polygon) ? body.geofence_polygon : null;
-    const { data, error } = await supabase
-      .from('tenants')
-      .update({
-        geofence_enabled: enabled,
-        geofence_mode: mode,
-        geofence_center_lat: Number.isFinite(centerLat as number) ? centerLat : null,
-        geofence_center_lng: Number.isFinite(centerLng as number) ? centerLng : null,
-        geofence_radius_m: Number.isFinite(radiusM as number) && (radiusM as number) > 0 ? radiusM : null,
-        geofence_polygon: polygon,
-      })
-      .eq('id', tenantId)
-      .select('id, name, geofence_enabled, geofence_mode, geofence_center_lat, geofence_center_lng, geofence_radius_m, geofence_polygon')
-      .maybeSingle();
-    if (error) throw error;
-    return c.json({ success: true, geofence: data });
-  } catch (e: any) {
-    return c.json({ success: false, error: errMsg(e, 'Failed to update industry geofence') }, 500);
-  }
-});
 app.on('POST',   '/api/v1/admin/test-gmail', adminTiers, requireModule('module_integrations'),
        requireTenantFlag((f) => f.module_integrations.channels.gmail_oauth))
 app.on('GET',    '/api/v1/access-control/roles', adminTiers)
@@ -1108,11 +906,6 @@ app.post('/api/v1/scans', async (c) => {
     }
     if (!isGuardNearCheckpoint(c.env, cp, guard_lat, guard_lng)) {
       return c.json({ success: false, message: 'You are too far from this checkpoint to record a scan.' }, 403);
-    }
-    const scanFence = await resolveTenantGeofence(supabase, auth?.tenant_id, { roundId: (cp as any)?.round_id ?? body?.round_id ?? null });
-    const scanFenceCheck = checkCoordsInGeofence(scanFence, guard_lat, guard_lng);
-    if (!scanFenceCheck.allowed) {
-      return c.json({ success: false, code: scanFenceCheck.code, message: scanFenceCheck.message }, 403);
     }
 
     const origin = new URL(c.req.url).origin;
@@ -1304,11 +1097,6 @@ app.post('/api/v1/patrols/session/start', async (c) => {
     const supabase = getSupabase(c.env);
 
     const tenantId = c.get('auth').tenant_id;
-    const startFence = await resolveTenantGeofence(supabase, tenantId, { roundId: round_id });
-    const startFenceCheck = checkCoordsInGeofence(startFence, lat, lng);
-    if (!startFenceCheck.allowed) {
-      return c.json({ success: false, code: startFenceCheck.code, message: startFenceCheck.message }, 403);
-    }
 
     // Lock route if another guard currently holds an ACTIVE or PAUSED session
     const { data: otherActive } = await supabase
@@ -1429,11 +1217,6 @@ app.post('/api/v1/patrols/session/ping', async (c) => {
     }
     const validCoordinates = Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
     if (!validCoordinates) return c.json({ success: false, message: 'Invalid GPS coordinates.' }, 400);
-    const pingFence = await resolveTenantGeofence(supabase, tenantId, { roundId: round_id });
-    const pingFenceCheck = checkCoordsInGeofence(pingFence, lat, lng);
-    if (!pingFenceCheck.allowed) {
-      return c.json({ success: false, code: pingFenceCheck.code, message: pingFenceCheck.message }, 403);
-    }
     const now = new Date().toISOString();
     const { error: crumbError } = await supabase.from('patrol_breadcrumbs').insert([{
       session_id, round_id, guard_id: authenticatedGuardId, lat, lng
@@ -1522,12 +1305,6 @@ app.post('/api/v1/patrols/sync', async (c) => {
       }
       if (!isGuardNearCheckpoint(c.env, cp, scan.guard_lat, scan.guard_lng)) {
         results.push({ client_scan_id: clientScanId, status: 'failed', reason: 'Outside checkpoint range' });
-        continue;
-      }
-      const syncFence = await resolveTenantGeofence(supabase, auth?.tenant_id, { roundId: (cp as any)?.round_id ?? scan?.round_id ?? null });
-      const syncFenceCheck = checkCoordsInGeofence(syncFence, scan.guard_lat, scan.guard_lng);
-      if (!syncFenceCheck.allowed) {
-        results.push({ client_scan_id: clientScanId, status: 'failed', reason: syncFenceCheck.message || 'Outside geofence' });
         continue;
       }
       // PHASE2: work-zone policy for queued (offline) scans, judged by where the scan was taken.
@@ -1797,50 +1574,6 @@ app.post('/api/v1/rounds', async (c) => {
     const roundTenant = authCtx.tenant_id;
     if (!roundTenant) return c.json({ success: false, message: 'Select a tenant before creating routes.' }, 400);
 
-    // RAKSHAK_ROUND_GEOFENCE_CHECK_V1
-    const fenceOverrideEnabled = Boolean(body?.geofence_override_enabled);
-    const fenceCfg: ActiveGeofence = fenceOverrideEnabled
-      ? {
-          enforced: true,
-          source: 'ROUND_OVERRIDE',
-          mode: String(body?.geofence_mode || 'RADIUS').toUpperCase() === 'POLYGON' ? 'POLYGON' : 'RADIUS',
-          polygon: Array.isArray(body?.geofence_polygon) ? body.geofence_polygon : undefined,
-          center:
-            body?.geofence_center_lat != null &&
-            body?.geofence_center_lat !== '' &&
-            body?.geofence_center_lng != null &&
-            body?.geofence_center_lng !== ''
-              ? { lat: Number(body.geofence_center_lat), lng: Number(body.geofence_center_lng) }
-              : undefined,
-          radiusMeters: body?.geofence_radius_m != null && body?.geofence_radius_m !== '' ? Number(body.geofence_radius_m) : 250,
-        }
-      : await resolveTenantGeofence(supabase, roundTenant, { roundId: activeRoundId || null });
-
-    if (fenceCfg.enforced && Array.isArray(checkpoints)) {
-      for (const cp of checkpoints) {
-        const latNum = cp?.lat !== undefined && cp?.lat !== '' ? Number(cp.lat) : NaN;
-        const lngNum = cp?.lng !== undefined && cp?.lng !== '' ? Number(cp.lng) : NaN;
-        const verdict = checkCoordsInGeofence(fenceCfg, latNum, lngNum);
-        if (!verdict.allowed) {
-          return c.json({
-            success: false,
-            code: verdict.code,
-            message: `Checkpoint "${cp?.name || cp?.id || 'route'}" is outside the active geofence boundary.`,
-          }, 403);
-        }
-      }
-    }
-
-    const roundFenceColumns: Record<string, any> = {};
-    if (typeof body?.geofence_override_enabled === 'boolean') {
-      roundFenceColumns.geofence_override_enabled = body.geofence_override_enabled;
-      roundFenceColumns.geofence_mode = fenceOverrideEnabled ? (String(body?.geofence_mode || 'RADIUS').toUpperCase() === 'POLYGON' ? 'POLYGON' : 'RADIUS') : null;
-      roundFenceColumns.geofence_polygon = fenceOverrideEnabled ? (body?.geofence_polygon ?? null) : null;
-      roundFenceColumns.geofence_center_lat = fenceOverrideEnabled && body?.geofence_center_lat != null ? Number(body.geofence_center_lat) : null;
-      roundFenceColumns.geofence_center_lng = fenceOverrideEnabled && body?.geofence_center_lng != null ? Number(body.geofence_center_lng) : null;
-      roundFenceColumns.geofence_radius_m = fenceOverrideEnabled && body?.geofence_radius_m != null ? Number(body.geofence_radius_m) : null;
-    }
-
     if (activeRoundId) {
       const { data: existingRound } = await supabase.from('rounds').select('tenant_id').eq('id', activeRoundId).maybeSingle();
       if (!existingRound || (authCtx.tier !== 'SUPER_ADMIN' && existingRound.tenant_id !== roundTenant)) {
@@ -1848,7 +1581,7 @@ app.post('/api/v1/rounds', async (c) => {
       }
       const { error: updateError } = await supabase
         .from('rounds')
-        .update({ name, ...roundFenceColumns })
+        .update({ name })
         .eq('id', activeRoundId);
 
       if (updateError) return c.json({ success: false, message: errMsg(updateError) }, 500);
@@ -1857,7 +1590,7 @@ app.post('/api/v1/rounds', async (c) => {
     } else {
       const { data: newRound, error: insertError } = await supabase
         .from('rounds')
-        .insert([{ name, tenant_id: roundTenant, ...roundFenceColumns }])
+        .insert([{ name, tenant_id: roundTenant }])
         .select()
         .single();
 
@@ -2451,40 +2184,12 @@ app.get('/api/v1/field/routes', async (c) => {
   }
 });
 
-app.post('/api/v1/field/geofence-check', async (c) => {
-  try {
-    const a = c.get('auth');
-    const body = await c.req.json().catch(() => ({}));
-    const supabase = getSupabase(c.env);
-    const fence = await resolveTenantGeofence(supabase, a?.tenant_id, {
-      roundId: body?.round_id || null,
-      plantId: body?.plant_id || null,
-      plantName: body?.plant_name || null,
-    });
-    if (!fence.enforced) {
-      return c.json({ success: true, enforced: false, allowed: true });
-    }
-    const check = checkCoordsInGeofence(fence, body?.lat, body?.lng);
-    if (!check.allowed) {
-      return c.json({ success: false, enforced: true, allowed: false, code: check.code, message: check.message }, 403);
-    }
-    return c.json({ success: true, enforced: true, allowed: true, source: fence.source });
-  } catch (error) {
-    return c.json({ success: false, message: errMsg(error, 'Geofence check failed') }, 500);
-  }
-});
-
 app.post('/api/v1/field/runs/start', async (c) => {
   try {
     const a = c.get('auth');
     const { round_id, lat, lng } = z.object({ round_id: z.string().uuid(), lat: z.number().optional(), lng: z.number().optional() }).parse(await c.req.json());
     const supabase = getSupabase(c.env);
 
-    const runStartFence = await resolveTenantGeofence(supabase, a.tenant_id, { roundId: round_id });
-    const runStartFenceCheck = checkCoordsInGeofence(runStartFence, lat, lng);
-    if (!runStartFenceCheck.allowed) {
-      return c.json({ success: false, code: runStartFenceCheck.code, message: runStartFenceCheck.message }, 403);
-    }
     const board = await computeRouteBoard(supabase, c.env, a.tenant_id, a.guard_id, round_id);
     const route = board[0];
     if (!route) return c.json({ success: false, message: 'Not Found' }, 404);
@@ -5505,13 +5210,6 @@ app.post('/api/v1/incidents', async (c) => {
       : null;
 
     const targetPlant = String(plant_name || 'Test Plant').trim();
-    const incLat = body?.lat ?? body?.guard_lat ?? body?.latitude;
-    const incLng = body?.lng ?? body?.guard_lng ?? body?.longitude;
-    const incFence = await resolveTenantGeofence(supabase, authCtx?.tenant_id, { plantId: plant_id || null, plantName: targetPlant });
-    const incFenceCheck = checkCoordsInGeofence(incFence, incLat, incLng);
-    if (!incFenceCheck.allowed) {
-      return c.json({ success: false, code: incFenceCheck.code, message: incFenceCheck.message }, 403);
-    }
     const targetPlantCode = String(plant_code || '').trim() || null;
     const targetAssignee = assigned_to ? String(assigned_to).trim() : '';
     if (targetAssignee) {
