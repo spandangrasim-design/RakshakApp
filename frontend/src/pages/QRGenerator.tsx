@@ -99,13 +99,6 @@ const createNumberedStopIcon = (leaflet: any, num: number) =>
 
 const QRGenerator: React.FC = () => {
   const [roundName, setRoundName] = useState('');
-  // RAKSHAK_ROUND_GEOFENCE_OVERRIDE_UI_V1
-  const [roundFenceOverride, setRoundFenceOverride] = useState(false);
-  const [roundFenceMode, setRoundFenceMode] = useState<'RADIUS' | 'POLYGON'>('RADIUS');
-  const [roundFenceLat, setRoundFenceLat] = useState('');
-  const [roundFenceLng, setRoundFenceLng] = useState('');
-  const [roundFenceRadius, setRoundFenceRadius] = useState('250');
-  const [roundFencePolygon, setRoundFencePolygon] = useState('');
   const [editingRoundId, setEditingRoundId] = useState<string | null>(null);
 
   const [currentCheckpoints, setCurrentCheckpoints] = useState<Checkpoint[]>([]);
@@ -555,23 +548,11 @@ const QRGenerator: React.FC = () => {
       const res = await fetch(`${API_BASE}/api/v1/rounds`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify((() => {
-          let parsedPoly: any = null;
-          if (roundFenceOverride && roundFenceMode === 'POLYGON' && roundFencePolygon.trim()) {
-            parsedPoly = JSON.parse(roundFencePolygon.trim());
-          }
-          return {
-            id: editingRoundId || undefined,
-            name: roundName,
-            checkpoints: currentCheckpoints,
-            geofence_override_enabled: roundFenceOverride,
-            geofence_mode: roundFenceMode,
-            geofence_center_lat: roundFenceLat.trim() ? Number(roundFenceLat) : null,
-            geofence_center_lng: roundFenceLng.trim() ? Number(roundFenceLng) : null,
-            geofence_radius_m: roundFenceRadius.trim() ? Number(roundFenceRadius) : null,
-            geofence_polygon: parsedPoly,
-          };
-        })()),
+        body: JSON.stringify({
+          id: editingRoundId || undefined,
+          name: roundName,
+          checkpoints: currentCheckpoints,
+        }),
       });
 
       const data = await res.json();
@@ -970,41 +951,6 @@ const QRGenerator: React.FC = () => {
               className="w-full md:w-1/2 rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-semibold outline-none focus:border-brand-500"
             />
           </div>
-            <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-slate-700">Round Geofence Override</span>
-                <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={roundFenceOverride}
-                    onChange={(e) => setRoundFenceOverride(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-slate-300"
-                  />
-                  <span>{roundFenceOverride ? 'Override Active' : 'Use Plant / Default'}</span>
-                </label>
-              </div>
-              {roundFenceOverride && (
-                <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-4 gap-2">
-                  <select
-                    value={roundFenceMode}
-                    onChange={(e) => setRoundFenceMode(e.target.value === 'POLYGON' ? 'POLYGON' : 'RADIUS')}
-                    className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
-                  >
-                    <option value="RADIUS">Radius (m)</option>
-                    <option value="POLYGON">Polygon (JSON)</option>
-                  </select>
-                  {roundFenceMode === 'RADIUS' ? (
-                    <>
-                      <input type="text" value={roundFenceLat} onChange={(e) => setRoundFenceLat(e.target.value)} placeholder="Center Lat" className="rounded border border-slate-300 bg-white px-2 py-1 text-xs" />
-                      <input type="text" value={roundFenceLng} onChange={(e) => setRoundFenceLng(e.target.value)} placeholder="Center Lng" className="rounded border border-slate-300 bg-white px-2 py-1 text-xs" />
-                      <input type="number" min={10} value={roundFenceRadius} onChange={(e) => setRoundFenceRadius(e.target.value)} placeholder="Radius (m)" className="rounded border border-slate-300 bg-white px-2 py-1 text-xs" />
-                    </>
-                  ) : (
-                    <input type="text" value={roundFencePolygon} onChange={(e) => setRoundFencePolygon(e.target.value)} placeholder="[[lat,lng],[lat,lng],[lat,lng]]" className="sm:col-span-3 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs" />
-                  )}
-                </div>
-              )}
-            </div>
 
           <div className="space-y-2">
             <label className="block text-xs font-bold text-slate-700">

@@ -23,13 +23,6 @@ export interface PlantRecord {
   assigned_guard_ids?: string[];
   email_notifications_enabled?: boolean;
   is_active: boolean;
-  // RAKSHAK_PLANT_GEOFENCE_UI_V1
-  geofence_enabled?: boolean;
-  geofence_mode?: 'POLYGON' | 'RADIUS' | string | null;
-  geofence_polygon?: any;
-  geofence_center_lat?: number | null;
-  geofence_center_lng?: number | null;
-  geofence_radius_m?: number | null;
 }
 
 export interface PlantGuardOption {
@@ -62,12 +55,6 @@ export const PlantManagementPanel: React.FC<Props> = ({
   const [plantCode, setPlantCode] = useState('');
   const [emailNotificationsEnabled, setEmailNotificationsEnabled] = useState(true);
   const [selectedGuardIds, setSelectedGuardIds] = useState<string[]>([]);
-  const [geofenceEnabled, setGeofenceEnabled] = useState(false);
-  const [geofenceMode, setGeofenceMode] = useState<'POLYGON' | 'RADIUS'>('RADIUS');
-  const [geofenceCenterLat, setGeofenceCenterLat] = useState('');
-  const [geofenceCenterLng, setGeofenceCenterLng] = useState('');
-  const [geofenceRadiusM, setGeofenceRadiusM] = useState('250');
-  const [geofencePolygonJson, setGeofencePolygonJson] = useState('');
 
   // Keep callback ref stable to prevent infinite re-fetch loops
   const onPlantsChangedRef = useRef(onPlantsChanged);
@@ -110,12 +97,6 @@ export const PlantManagementPanel: React.FC<Props> = ({
     setPlantCode('');
     setEmailNotificationsEnabled(true);
     setSelectedGuardIds([]);
-    setGeofenceEnabled(false);
-    setGeofenceMode('RADIUS');
-    setGeofenceCenterLat('');
-    setGeofenceCenterLng('');
-    setGeofenceRadiusM('250');
-    setGeofencePolygonJson('');
   };
 
   const startEdit = (plant: PlantRecord) => {
@@ -124,12 +105,6 @@ export const PlantManagementPanel: React.FC<Props> = ({
     setPlantCode(plant.plant_code || '');
     setEmailNotificationsEnabled(plant.email_notifications_enabled !== false);
     setSelectedGuardIds(Array.isArray(plant.assigned_guard_ids) ? plant.assigned_guard_ids : []);
-    setGeofenceEnabled(Boolean(plant.geofence_enabled));
-    setGeofenceMode(String(plant.geofence_mode || 'RADIUS').toUpperCase() === 'POLYGON' ? 'POLYGON' : 'RADIUS');
-    setGeofenceCenterLat(plant.geofence_center_lat != null ? String(plant.geofence_center_lat) : '');
-    setGeofenceCenterLng(plant.geofence_center_lng != null ? String(plant.geofence_center_lng) : '');
-    setGeofenceRadiusM(plant.geofence_radius_m != null ? String(plant.geofence_radius_m) : '250');
-    setGeofencePolygonJson(plant.geofence_polygon ? JSON.stringify(plant.geofence_polygon) : '');
     setBanner(null);
   };
 
@@ -149,40 +124,15 @@ export const PlantManagementPanel: React.FC<Props> = ({
       const url = editingId ? `${API_BASE}/plants/${editingId}` : `${API_BASE}/plants`;
       const method = editingId ? 'PATCH' : 'POST';
 
-      if (geofenceEnabled && geofenceMode === 'POLYGON' && geofencePolygonJson.trim()) {
-        try {
-          JSON.parse(geofencePolygonJson.trim());
-        } catch {
-          setBanner({ type: 'err', text: 'Invalid polygon JSON. Provide an array of [lat, lng] or {lat, lng} points.' });
-          setSaving(false);
-          return;
-        }
-      }
       const res = await fetch(url, {
         method,
         headers: { 'Content-Type': 'application/json', ...authHeaders },
-        body: JSON.stringify((() => {
-          let parsedPolygon: any = null;
-          if (geofenceEnabled && geofenceMode === 'POLYGON' && geofencePolygonJson.trim()) {
-            try {
-              parsedPolygon = JSON.parse(geofencePolygonJson.trim());
-            } catch {
-              parsedPolygon = '__INVALID_POLYGON__';
-            }
-          }
-          return {
-            name: name.trim(),
+        body: JSON.stringify({
+          name: name.trim(),
           plant_code: plantCode.trim(),
           assigned_guard_ids: selectedGuardIds,
           email_notifications_enabled: emailNotificationsEnabled,
-            geofence_enabled: false,
-            geofence_mode: geofenceMode,
-            geofence_center_lat: geofenceCenterLat.trim() ? Number(geofenceCenterLat) : null,
-            geofence_center_lng: geofenceCenterLng.trim() ? Number(geofenceCenterLng) : null,
-            geofence_radius_m: geofenceRadiusM.trim() ? Number(geofenceRadiusM) : null,
-            geofence_polygon: parsedPolygon,
-          };
-        })()),
+        }),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {

@@ -64,61 +64,6 @@ export default function AdminConfigsPage() {
   const allowSmtp = visibleModules.integration_smtp === true;
   const allowWhatsapp = visibleModules.integration_whatsapp === true;
   const allowTelegram = visibleModules.integration_telegram === true;
-  const allowIndustryGeofence = visibleModules.industry_geofence === true || visibleModules.module_patrol?.allow_industry_geofence === true || visibleModules['module_patrol.allow_industry_geofence'] === true;
-  const [gfEnabled, setGfEnabled] = useState<boolean>(false);
-  const [gfMode, setGfMode] = useState<'RADIUS' | 'POLYGON'>('RADIUS');
-  const [gfLat, setGfLat] = useState<string>('');
-  const [gfLng, setGfLng] = useState<string>('');
-  const [gfRadius, setGfRadius] = useState<string>('500');
-  const [gfPolygon, setGfPolygon] = useState<string>('');
-  const [gfSaving, setGfSaving] = useState<boolean>(false);
-
-  useEffect(() => {
-    if (!allowIndustryGeofence) return;
-    fetch(`${API_BASE_URL}/api/v1/tenant/geofence`, { headers: getAuthHeaders() })
-      .then((r) => r.json())
-      .then((d) => {
-        if (d?.success && d.geofence) {
-          setGfEnabled(Boolean(d.geofence.geofence_enabled));
-          setGfMode(String(d.geofence.geofence_mode || 'RADIUS').toUpperCase() === 'POLYGON' ? 'POLYGON' : 'RADIUS');
-          setGfLat(d.geofence.geofence_center_lat != null ? String(d.geofence.geofence_center_lat) : '');
-          setGfLng(d.geofence.geofence_center_lng != null ? String(d.geofence.geofence_center_lng) : '');
-          setGfRadius(d.geofence.geofence_radius_m != null ? String(d.geofence.geofence_radius_m) : '500');
-          setGfPolygon(d.geofence.geofence_polygon ? JSON.stringify(d.geofence.geofence_polygon) : '');
-        }
-      })
-      .catch(() => {});
-  }, [allowIndustryGeofence]);
-
-  const saveIndustryGeofence = async () => {
-    setGfSaving(true);
-    try {
-      let parsedPolygon: any = null;
-      if (gfMode === 'POLYGON' && gfPolygon.trim()) {
-        parsedPolygon = JSON.parse(gfPolygon.trim());
-      }
-      const res = await fetch(`${API_BASE_URL}/api/v1/tenant/geofence`, {
-        method: 'PATCH',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({
-          geofence_enabled: gfEnabled,
-          geofence_mode: gfMode,
-          geofence_center_lat: gfLat.trim() ? Number(gfLat) : null,
-          geofence_center_lng: gfLng.trim() ? Number(gfLng) : null,
-          geofence_radius_m: gfRadius.trim() ? Number(gfRadius) : null,
-          geofence_polygon: parsedPolygon,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save geofence');
-      setMessage({ text: 'Industry geofence boundary saved (applies across all sub-plants of this industry).', type: 'success' });
-    } catch (err: any) {
-      setMessage({ text: err.message || 'Invalid geofence configuration', type: 'error' });
-    } finally {
-      setGfSaving(false);
-    }
-  };
-
   useEffect(() => {
     fetchConfigs();
   }, []);
@@ -1462,57 +1407,6 @@ export default function AdminConfigsPage() {
             </div>
           )}
         </div>
-      {allowIndustryGeofence && (
-        <div className="mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h2 className="text-sm font-extrabold text-slate-900">Industry Geofence Boundary</h2>
-              <p className="mt-0.5 text-xs text-slate-500">Disabled by default. Once enabled, applies across all sub-plants of this industry and blocks access outside the boundary.</p>
-            </div>
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
-              <input type="checkbox" checked={gfEnabled} onChange={(e) => setGfEnabled(e.target.checked)} className="h-4 w-4 rounded border-slate-300" />
-              <span>{gfEnabled ? 'Enabled' : 'Disabled'}</span>
-            </label>
-          </div>
-          {gfEnabled && (
-            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-4">
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600">Boundary Type</label>
-                <select value={gfMode} onChange={(e) => setGfMode(e.target.value === 'POLYGON' ? 'POLYGON' : 'RADIUS')} className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                  <option value="RADIUS">Radius (Meters)</option>
-                  <option value="POLYGON">Polygon (JSON)</option>
-                </select>
-              </div>
-              {gfMode === 'RADIUS' ? (
-                <>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-600">Center Latitude</label>
-                    <input type="text" value={gfLat} onChange={(e) => setGfLat(e.target.value)} placeholder="21.6500" className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs" />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-600">Center Longitude</label>
-                    <input type="text" value={gfLng} onChange={(e) => setGfLng(e.target.value)} placeholder="72.9900" className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs" />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-600">Radius (Meters)</label>
-                    <input type="number" min={10} value={gfRadius} onChange={(e) => setGfRadius(e.target.value)} placeholder="500" className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs" />
-                  </div>
-                </>
-              ) : (
-                <div className="sm:col-span-3">
-                  <label className="block text-[11px] font-semibold text-slate-600">Polygon Coordinates JSON</label>
-                  <input type="text" value={gfPolygon} onChange={(e) => setGfPolygon(e.target.value)} placeholder='[[21.65,72.99],[21.66,72.99],[21.66,73.00]]' className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs" />
-                </div>
-              )}
-            </div>
-          )}
-          <div className="mt-4 flex justify-end">
-            <button type="button" disabled={gfSaving} onClick={saveIndustryGeofence} className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50">
-              {gfSaving ? 'Saving Boundary...' : 'Save Industry Boundary'}
-            </button>
-          </div>
-        </div>
-      )}
       </form>
     </div>
   );
