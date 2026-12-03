@@ -18,7 +18,6 @@ export interface TenantFeatures {
     enabled: boolean
     allow_route_assignment: boolean
     allow_live_gps_trail: boolean
-    allow_geofence_audit: boolean
     allow_guest_enrollment: boolean // lets field guards join from the no-login Field app with a site code
     allow_daily_reports: boolean    // daily shift report emails to supervisors
     allow_plant_management: boolean
@@ -47,7 +46,7 @@ export interface TenantFeatures {
 
 // Nothing is licensed by default. A new tenant must be explicitly provisioned.
 export const NO_FEATURES: TenantFeatures = {
-  module_patrol: { enabled: false, allow_route_assignment: false, allow_live_gps_trail: false, allow_geofence_audit: false, allow_guest_enrollment: false, allow_daily_reports: false, allow_plant_management: false },
+  module_patrol: { enabled: false, allow_route_assignment: false, allow_live_gps_trail: false, allow_guest_enrollment: false, allow_daily_reports: false, allow_plant_management: false },
   module_incidents: {
     enabled: false,
     allow_web_ticket_queue: false,
@@ -82,7 +81,6 @@ export function normalizeTenantFeatures(raw: any): TenantFeatures {
       enabled: t(p.enabled),
       allow_route_assignment: t(p.enabled) && t(p.allow_route_assignment),
       allow_live_gps_trail: t(p.enabled) && t(p.allow_live_gps_trail),
-      allow_geofence_audit: t(p.enabled) && t(p.allow_geofence_audit),
       allow_guest_enrollment: t(p.enabled) && t(p.allow_guest_enrollment),
       allow_daily_reports: t(p.enabled) && t(p.allow_daily_reports),
       allow_plant_management: t(p.enabled) && t(p.allow_plant_management),
@@ -266,7 +264,7 @@ export async function buildAuthContext(
     // Platform owner bypasses tenant licensing entirely.
     access = resolveAccess(
       {
-        module_patrol: { enabled: true, allow_route_assignment: true, allow_live_gps_trail: true, allow_geofence_audit: true, allow_guest_enrollment: true, allow_daily_reports: true, allow_plant_management: true },
+        module_patrol: { enabled: true, allow_route_assignment: true, allow_live_gps_trail: true, allow_guest_enrollment: true, allow_daily_reports: true, allow_plant_management: true },
         module_incidents: {
           enabled: true, allow_web_ticket_queue: true, allow_mobile_incident_creation: true,
           allowed_creation_options: {

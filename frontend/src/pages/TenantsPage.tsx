@@ -19,7 +19,6 @@ const CATALOG: ModuleDef[] = [
     children: [
       { path: 'module_patrol.allow_route_assignment', label: 'Route assignment to guards' },
       { path: 'module_patrol.allow_live_gps_trail', label: 'Live GPS trail' },
-      { path: 'module_patrol.allow_geofence_audit', label: 'Geofence audit' },
       { path: 'module_patrol.allow_guest_enrollment', label: 'Field app: no-login guest enrolment' },
       { path: 'module_patrol.allow_daily_reports', label: 'Daily shift reports by email' },
       { path: 'module_patrol.allow_plant_management', label: 'Manage plants & sites' },
