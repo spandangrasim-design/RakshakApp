@@ -2434,7 +2434,8 @@ async function dispatchRouteCompletionReport(
         if (ok) recipSet.add(ok);
       }
     }
-    const recipients = [...recipSet];
+    const mail = await resolveMailGroups(supabase, tenantId, schedules.route_completion as MailRule, [...recipSet]);
+    const recipients = mail.to;
     if (recipients.length === 0) return;
 
     // Reverse-geocode the route center coordinate via OpenStreetMap Nominatim so the report displays the real street/area name
@@ -2629,7 +2630,7 @@ async function dispatchRouteCompletionReport(
     const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
     const filename = `Route_Completed_${roundName.replace(/[^a-zA-Z0-9]/g, '_')}_${(guard.full_name || 'Guard').replace(/[^a-zA-Z0-9]/g, '_')}_${dateStr}.xlsx`;
 
-    const res = await sendTenantEmail(env, tenantId, recipients, subject, html, {
+    const res = await sendTenantEmailTo(env, tenantId, mail, subject, html, {
       filename,
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       contentBase64: excelBase64,
@@ -2642,7 +2643,7 @@ async function dispatchRouteCompletionReport(
       report_date: dateStr,
       status: res.ok ? 'SENT' : 'FAILED',
       error: res.error || null,
-      recipients: recipients.join(', '),
+      recipients: mailLogText(mail),
       sent_at: res.ok ? new Date().toISOString() : null,
     });
   } catch (err) {
@@ -2874,6 +2875,8 @@ async function sendViaSmtp(
     senderName?: string;
     senderEmail?: string;
     attachment?: EmailAttachment;
+    cc?: string[];
+    bcc?: string[];
   }
 ): Promise<{ ok: boolean; error?: string }> {
   const host = String(cfg['SMTP_HOST'] || '').trim();
@@ -2901,7 +2904,7 @@ async function sendViaSmtp(
     const attachBase64 = chunkBase64(params.attachment.contentBase64);
     mimeBody = [
       fromHeader,
-      `To: ${params.to.join(', ')}`,
+      ...mailHeaderLines(params.to, params.cc, params.bcc, false),
       `Subject: =?utf-8?B?${utf8ToBase64(params.subject)}?=`,
       'MIME-Version: 1.0',
       `Content-Type: multipart/mixed; boundary="${boundary}"`,
@@ -2924,7 +2927,7 @@ async function sendViaSmtp(
   } else {
     mimeBody = [
       fromHeader,
-      `To: ${params.to.join(', ')}`,
+      ...mailHeaderLines(params.to, params.cc, params.bcc, false),
       `Subject: =?utf-8?B?${utf8ToBase64(params.subject)}?=`,
       'MIME-Version: 1.0',
       'Content-Type: text/html; charset=utf-8',
@@ -2998,7 +3001,7 @@ async function sendViaSmtp(
     }
 
     await sendCmd(`MAIL FROM:<${envelopeFrom}>`, ['250']);
-    for (const rcpt of params.to) {
+    for (const rcpt of [...params.to, ...(params.cc || []), ...(params.bcc || [])]) {
       await sendCmd(`RCPT TO:<${rcpt}>`, ['250', '251']);
     }
     await sendCmd('DATA', ['354']);
@@ -3022,13 +3025,102 @@ function buildFromHeader(senderName?: string, senderEmail?: string): string[] {
   return [`From: =?utf-8?B?${utf8ToBase64(name)}?= <${email}>`];
 }
 
+// ---------- PHASE10_MAIL_GROUPS: To / CC / BCC groups (industry lists + plant groups) ----------
+// One place decides who gets a mail. Same address is sent once only: To wins over CC, CC wins over BCC.
+type MailRule = { enabled?: boolean; emails?: string; cc?: string; bcc?: string; plants_to?: string[]; plants_cc?: string[]; plants_bcc?: string[] }
+type MailGroups = { to: string[]; cc: string[]; bcc: string[] }
+
+function splitEmails(raw: any): string[] {
+  const out: string[] = []
+  for (const e of String(raw || '').split(/[,;\s]+/)) { const ok = safeEmail(e); if (ok) out.push(ok) }
+  return out
+}
+
+function dedupeMailGroups(g: MailGroups): MailGroups {
+  const seen = new Set<string>()
+  const take = (list: string[]) => {
+    const out: string[] = []
+    for (const e of list || []) {
+      const k = String(e).trim().toLowerCase()
+      if (!k || seen.has(k)) continue
+      seen.add(k); out.push(String(e).trim())
+    }
+    return out
+  }
+  let to = take(g.to), cc = take(g.cc), bcc = take(g.bcc)
+  if (to.length === 0 && cc.length > 0) { to = cc; cc = [] }          // a mail needs at least one visible recipient
+  if (to.length === 0 && bcc.length > 0) { to = bcc; bcc = [] }
+  return { to, cc, bcc }
+}
+
+function mailHeaderLines(to: string[], cc?: string[], bcc?: string[], includeBcc = false): string[] {
+  const lines = [`To: ${to.join(', ')}`]
+  if (cc && cc.length) lines.push(`Cc: ${cc.join(', ')}`)
+  if (includeBcc && bcc && bcc.length) lines.push(`Bcc: ${bcc.join(', ')}`)   // SMTP never writes Bcc into the header
+  return lines
+}
+
+function mailLogText(m: MailGroups): string {
+  return [...m.to, ...m.cc.map((e) => `cc:${e}`), ...m.bcc.map((e) => `bcc:${e}`)].join(', ')
+}
+
+type PlantPeople = { name: string; users: string[]; to: string[]; cc: string[] }
+
+/** Everyone who belongs to a plant: assigned users that have an email address + the plant's own To/CC mail IDs. */
+async function loadPlantPeople(supabase: any, tenantId: string, plantIds: string[]): Promise<Map<string, PlantPeople>> {
+  const out = new Map<string, PlantPeople>()
+  const ids = [...new Set((plantIds || []).map((x) => String(x)).filter(Boolean))]
+  if (ids.length === 0) return out
+  let plantsRes: any = await supabase.from('plants').select('id, name, assigned_guard_ids, to_emails, cc_emails').eq('tenant_id', tenantId).in('id', ids)
+  if (plantsRes.error) plantsRes = await supabase.from('plants').select('id, name, assigned_guard_ids').eq('tenant_id', tenantId).in('id', ids)   // mail columns not created yet
+  const [guardsRes, blobRes] = await Promise.all([
+    supabase.from('guards').select('guard_id, email, assigned_plants, is_active').eq('tenant_id', tenantId),
+    supabase.from('admin_configurations').select('key_value').eq('key_name', 'GUARD_EXTENDED_PROFILES').maybeSingle(),
+  ])
+  let ext: Record<string, any> = {}
+  try { if (blobRes?.data?.key_value) ext = JSON.parse(blobRes.data.key_value) } catch (_) {}
+  for (const p of plantsRes.data || []) {
+    const wantedName = String(p.name || '').trim().toLowerCase()
+    const members = new Set((Array.isArray(p.assigned_guard_ids) ? p.assigned_guard_ids : []).map((x: any) => String(x)))
+    const users: string[] = []
+    for (const g of guardsRes.data || []) {
+      if (g.is_active === false) continue
+      const e = ext[g.guard_id] || {}
+      const names: string[] = Array.isArray(g.assigned_plants) && g.assigned_plants.length > 0 ? g.assigned_plants : (Array.isArray(e.assigned_plants) ? e.assigned_plants : [])
+      const inPlant = members.has(String(g.guard_id)) || names.some((n) => String(n || '').trim().toLowerCase() === wantedName)
+      const mail = safeEmail(g.email || e.email || '')
+      if (inPlant && mail) users.push(mail)
+    }
+    out.set(String(p.id), { name: String(p.name || ''), users, to: splitEmails(p.to_emails), cc: splitEmails(p.cc_emails) })
+  }
+  return out
+}
+
+/** Final To / CC / BCC for one report: typed mail IDs + whole plant groups, duplicates removed. */
+async function resolveMailGroups(supabase: any, tenantId: string, rule: MailRule | undefined | null, extraTo: string[] = []): Promise<MailGroups> {
+  const r: MailRule = rule || {}
+  const wanted = [...(r.plants_to || []), ...(r.plants_cc || []), ...(r.plants_bcc || [])]
+  const people = await loadPlantPeople(supabase, tenantId, wanted)
+  const fromPlants = (ids?: string[]) => (ids || []).flatMap((id) => { const p = people.get(String(id)); return p ? [...p.users, ...p.to, ...p.cc] : [] })
+  return dedupeMailGroups({
+    to: [...extraTo, ...splitEmails(r.emails), ...fromPlants(r.plants_to)],
+    cc: [...splitEmails(r.cc), ...fromPlants(r.plants_cc)],
+    bcc: [...splitEmails(r.bcc), ...fromPlants(r.plants_bcc)],
+  })
+}
+
+async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment) {
+  return sendTenantEmail(env, tenantId, m.to, subject, html, attachment, { cc: m.cc, bcc: m.bcc })
+}
+
 async function sendTenantEmail(
   env: Bindings,
   tenantId: string,
   recipients: string[],
   subject: string,
   html: string,
-  attachment?: EmailAttachment
+  attachment?: EmailAttachment,
+  extra?: { cc?: string[]; bcc?: string[] }
 ): Promise<{ ok: boolean; error?: string }> {
   const supabase = getSupabase(env);
   const cfg = await loadTenantConfig(supabase, tenantId);
@@ -3040,6 +3132,8 @@ async function sendTenantEmail(
       senderName: cfg['GMAIL_SENDER_NAME'],
       senderEmail: cfg['SMTP_FROM_EMAIL'] || cfg['SMTP_USER'] || cfg['GMAIL_SENDER_EMAIL'] || cfg['MANAGER_EMAIL'],
       attachment,
+      cc: extra?.cc,
+      bcc: extra?.bcc,
     });
   }
   const tokenResult = await getValidGmailAccessToken(supabase, cfg, `t:${tenantId}:`);
@@ -3054,7 +3148,7 @@ async function sendTenantEmail(
 
     mimeRaw = [
       ...fromHeaders,
-      `To: ${recipients.join(', ')}`,
+      ...mailHeaderLines(recipients, extra?.cc, extra?.bcc, true),
       `Subject: =?utf-8?B?${utf8ToBase64(subject)}?=`,
       'MIME-Version: 1.0',
       `Content-Type: multipart/mixed; boundary="${boundary}"`,
@@ -3078,7 +3172,7 @@ async function sendTenantEmail(
   } else {
     mimeRaw = [
       ...fromHeaders,
-      `To: ${recipients.join(', ')}`,
+      ...mailHeaderLines(recipients, extra?.cc, extra?.bcc, true),
       `Subject: =?utf-8?B?${utf8ToBase64(subject)}?=`,
       'MIME-Version: 1.0',
       'Content-Type: text/html; charset=utf-8',
@@ -3638,15 +3732,17 @@ async function runDailyReports(env: Bindings) {
         }
         budget--;
 
-        const recipients = await reportRecipients(supabase, cfg, g);
+        let shiftRule: MailRule | undefined; try { shiftRule = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}').shift } catch (_) {}
+        const mail = await resolveMailGroups(supabase, t.id, { ...(shiftRule || {}), emails: '' }, await reportRecipients(supabase, cfg, g));
+        const recipients = mail.to;
         if (recipients.length === 0) {
           await supabase.from('daily_report_log').update({ status: 'SKIPPED', error: 'No recipient configured' }).match(key);
           continue;
         }
         const report = await buildShiftReport(supabase, env, t.name, g, w.startMs, w.endMs, w.name);
-        const sent = await sendTenantEmail(env, t.id, recipients, report.subject, report.html);
+        const sent = await sendTenantEmailTo(env, t.id, mail, report.subject, report.html);
         await supabase.from('daily_report_log')
-          .update({ status: sent.ok ? 'SENT' : 'FAILED', error: sent.error || null, recipients: recipients.join(', '), sent_at: sent.ok ? new Date().toISOString() : null })
+          .update({ status: sent.ok ? 'SENT' : 'FAILED', error: sent.error || null, recipients: mailLogText(mail), sent_at: sent.ok ? new Date().toISOString() : null })
           .match(key);
       }
     }
@@ -3671,9 +3767,10 @@ async function runDailyReports(env: Bindings) {
 
       for (const rType of typesToCheck) {
         if (budget <= 0) break;
-        const rule = schedules[rType];
-        if (!rule || !rule.enabled || !rule.emails?.trim()) continue;
-        const recips = rule.emails.split(/[,;\s]+/).map((e) => safeEmail(e)).filter(Boolean) as string[];
+        const rule = schedules[rType] as MailRule;
+        if (!rule || !rule.enabled) continue;
+        const mail = await resolveMailGroups(supabase, t.id, rule);
+        const recips = mail.to;
         if (recips.length === 0) continue;
 
         const logKey = { tenant_id: t.id, guard_id: `AUTO_${rType.toUpperCase()}`, shift_name: `Scheduled ${rType.toUpperCase()} (${sendTime})`, report_date: todayStr };
@@ -3682,7 +3779,7 @@ async function runDailyReports(env: Bindings) {
         budget--;
 
         const built = await generateTypedReport(supabase, env, t.id, t.name, rType);
-        const res = await sendTenantEmail(env, t.id, recips, built.subject, built.html, {
+        const res = await sendTenantEmailTo(env, t.id, mail, built.subject, built.html, {
           filename: built.filename,
           contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           contentBase64: built.excelBase64,
@@ -3690,7 +3787,7 @@ async function runDailyReports(env: Bindings) {
         await supabase.from('daily_report_log').update({
           status: res.ok ? 'SENT' : 'FAILED',
           error: res.error || null,
-          recipients: recips.join(', '),
+          recipients: mailLogText(mail),
           sent_at: res.ok ? new Date().toISOString() : null,
         }).match(logKey);
       }
@@ -3760,11 +3857,16 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       let schedules: Record<string, { enabled: boolean; emails: string }> = {};
       try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
       const rawEmails = body?.recipients || schedules[rType]?.emails || cfg['DAILY_REPORT_EMAILS'] || '';
-      const recips = String(rawEmails).split(/[,;\s]+/).map((e) => safeEmail(e)).filter(Boolean) as string[];
+      const manualRule: MailRule = { ...(schedules[rType] || {}), emails: String(rawEmails) };
+      if (typeof body?.cc === 'string') manualRule.cc = body.cc;
+      if (typeof body?.bcc === 'string') manualRule.bcc = body.bcc;
+      for (const k of ['plants_to', 'plants_cc', 'plants_bcc'] as const) if (Array.isArray(body?.[k])) (manualRule as any)[k] = body[k].map((x: any) => String(x));
+      const mail = await resolveMailGroups(supabase, tenantId, manualRule);
+      const recips = mail.to;
       if (recips.length === 0) {
         return c.json({ success: false, message: `No recipient email configured for ${rType} report.` }, 400);
       }
-      const res = await sendTenantEmail(c.env, tenantId, recips, built.subject, built.html, {
+      const res = await sendTenantEmailTo(c.env, tenantId, mail, built.subject, built.html, {
         filename: built.filename,
         contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         contentBase64: built.excelBase64,
@@ -3777,7 +3879,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
           shift_name: `${rType.toUpperCase()} Report`,
           report_date: localDate(c.env, Date.now()),
           status: 'SENT',
-          recipients: recips.join(', '),
+          recipients: mailLogText(mail),
           sent_at: new Date().toISOString(),
         });
       } catch (_) {}
@@ -3798,7 +3900,9 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       const ok = safeEmail(e);
       if (ok) recipientsSet.add(ok);
     }
-    const recipients = [...recipientsSet];
+    let dailyRule: MailRule | undefined; try { dailyRule = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}').daily } catch (_) {}
+    const mail = await resolveMailGroups(supabase, tenantId, { ...(dailyRule || {}), emails: '' }, [...recipientsSet]);
+    const recipients = mail.to;
     if (recipients.length === 0) {
       return c.json({ success: false, message: 'No recipient email addresses configured in Daily Report settings.' }, 400);
     }
@@ -4064,7 +4168,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
     const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
     const filename = `Daily_Patrol_Report_${reportDateStr}.xlsx`;
 
-    const res = await sendTenantEmail(c.env, tenantId, recipients, subject, html, {
+    const res = await sendTenantEmailTo(c.env, tenantId, mail, subject, html, {
       filename,
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       contentBase64: excelBase64
@@ -4081,7 +4185,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
         shift_name: 'Consolidated Day Digest',
         report_date: reportDateStr,
         status: 'SENT',
-        recipients: recipients.join(', '),
+        recipients: mailLogText(mail),
         sent_at: new Date().toISOString()
       });
     } catch (_) {}
@@ -5093,10 +5197,13 @@ app.post('/api/v1/plants', async (c) => {
       : [];
     const email_notifications_enabled = body.email_notifications_enabled !== false;
     const is_active = body.is_active !== false;
+    const mailLists: Record<string, string> = {};
+    if (body.to_emails !== undefined) mailLists.to_emails = splitEmails(body.to_emails).join(', ');
+    if (body.cc_emails !== undefined) mailLists.cc_emails = splitEmails(body.cc_emails).join(', ');
 
     const { data, error } = await supabase
       .from('plants')
-      .insert([{ tenant_id: tenantId, name, plant_code, assigned_guard_ids, email_notifications_enabled, is_active }])
+      .insert([{ tenant_id: tenantId, name, plant_code, assigned_guard_ids, email_notifications_enabled, is_active, ...mailLists }])
       .select('*')
       .single();
 
@@ -5110,6 +5217,8 @@ app.post('/api/v1/plants', async (c) => {
 app.patch('/api/v1/plants/:id', async (c) => {
   try {
     const supabase = getSupabase(c.env);
+    const tenantId = await resolveAdminTenantId(c, supabase);
+    if (!tenantId) return c.json({ success: false, message: 'tenant_id is required.' }, 400);
     const body = await c.req.json();
     const updates: Record<string, any> = { updated_at: new Date().toISOString() };
 
@@ -5132,11 +5241,14 @@ app.patch('/api/v1/plants/:id', async (c) => {
       updates.email_notifications_enabled = Boolean(body.email_notifications_enabled);
     }
     if (body.is_active !== undefined) updates.is_active = Boolean(body.is_active);
+    if (body.to_emails !== undefined) updates.to_emails = splitEmails(body.to_emails).join(', ');
+    if (body.cc_emails !== undefined) updates.cc_emails = splitEmails(body.cc_emails).join(', ');
 
     const { data, error } = await supabase
       .from('plants')
       .update(updates)
       .eq('id', c.req.param('id'))
+      .eq('tenant_id', tenantId)
       .select('*')
       .single();
 
@@ -5150,7 +5262,9 @@ app.patch('/api/v1/plants/:id', async (c) => {
 app.delete('/api/v1/plants/:id', async (c) => {
   try {
     const supabase = getSupabase(c.env);
-    const { error } = await supabase.from('plants').delete().eq('id', c.req.param('id'));
+    const tenantId = await resolveAdminTenantId(c, supabase);
+    if (!tenantId) return c.json({ success: false, message: 'tenant_id is required.' }, 400);
+    const { error } = await supabase.from('plants').delete().eq('id', c.req.param('id')).eq('tenant_id', tenantId);
     if (error) throw error;
     return c.json({ success: true, message: 'Plant deleted' });
   } catch (error) {
@@ -6050,11 +6164,15 @@ async function sendPlantIncidentEmail(
 
   let plantGuardIds = new Set<string>();
   let matchedPlantCode = '';
+  let plantToEmails: string[] = [];
+  let plantCcEmails: string[] = [];
   if (targetPlantClean) {
-    const { data: plantRows } = await supabase
+    let plantQ: any = await supabase
       .from('plants')
-      .select('name, plant_code, assigned_guard_ids, email_notifications_enabled')
+      .select('name, plant_code, assigned_guard_ids, email_notifications_enabled, to_emails, cc_emails')
       .eq('tenant_id', params.tenantId);
+    if (plantQ.error) plantQ = await supabase.from('plants').select('name, plant_code, assigned_guard_ids, email_notifications_enabled').eq('tenant_id', params.tenantId);   // mail columns not created yet
+    const plantRows = plantQ.data;
     const matchedPlant = (plantRows || []).find(
       (p: any) => String(p.name || '').trim().toLowerCase() === targetPlantClean
     );
@@ -6063,6 +6181,8 @@ async function sendPlantIncidentEmail(
         return { ok: false, recipients: [], error: `Email notifications are disabled for plant "${matchedPlant.name}".` };
       }
       matchedPlantCode = matchedPlant.plant_code || '';
+      plantToEmails = splitEmails(matchedPlant.to_emails);
+      plantCcEmails = splitEmails(matchedPlant.cc_emails);
       if (Array.isArray(matchedPlant.assigned_guard_ids)) {
         plantGuardIds = new Set(matchedPlant.assigned_guard_ids.map((id: any) => String(id)));
       }
@@ -6097,7 +6217,14 @@ async function sendPlantIncidentEmail(
     }
   }
 
-  const recipients = Array.from(recipientSet);
+  for (const e of plantToEmails) recipientSet.add(e);   // the plant's own To mail IDs (no login needed)
+  const mailGroups = dedupeMailGroups({
+    to: Array.from(recipientSet),
+    cc: [...plantCcEmails, ...splitEmails(configMap['INCIDENT_ALERT_CC'])],
+    bcc: splitEmails(configMap['INCIDENT_ALERT_BCC']),
+  });
+  const recipients = mailGroups.to;
+  const extra = { cc: mailGroups.cc, bcc: mailGroups.bcc };
   if (recipients.length === 0) {
     return {
       ok: false,
@@ -6168,6 +6295,8 @@ async function sendPlantIncidentEmail(
       to: recipients,
       subject: subjectText,
       html: htmlBody,
+      cc: extra.cc,
+      bcc: extra.bcc,
       senderName: configMap['GMAIL_SENDER_NAME'],
       senderEmail: configMap['SMTP_FROM_EMAIL'] || configMap['SMTP_USER'] || configMap['GMAIL_SENDER_EMAIL'] || configMap['MANAGER_EMAIL'],
     });
@@ -6182,7 +6311,7 @@ async function sendPlantIncidentEmail(
 
   const emailLines = [
     ...incidentFromHeaders,
-      `To: ${recipients.join(', ')}`,
+      ...mailHeaderLines(recipients, extra?.cc, extra?.bcc, true),
     `Subject: ${encodedSubject}`,
     'MIME-Version: 1.0',
     'Content-Type: text/html; charset=utf-8',

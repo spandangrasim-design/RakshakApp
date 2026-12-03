@@ -22,6 +22,8 @@ export interface PlantRecord {
   plant_code?: string | null;
   assigned_guard_ids?: string[];
   email_notifications_enabled?: boolean;
+  to_emails?: string | null; // PHASE10_MAIL_GROUPS
+  cc_emails?: string | null;
   is_active: boolean;
 }
 
@@ -55,6 +57,8 @@ export const PlantManagementPanel: React.FC<Props> = ({
   const [plantCode, setPlantCode] = useState('');
   const [emailNotificationsEnabled, setEmailNotificationsEnabled] = useState(true);
   const [selectedGuardIds, setSelectedGuardIds] = useState<string[]>([]);
+  const [toEmails, setToEmails] = useState('');
+  const [ccEmails, setCcEmails] = useState('');
 
   // Keep callback ref stable to prevent infinite re-fetch loops
   const onPlantsChangedRef = useRef(onPlantsChanged);
@@ -97,6 +101,8 @@ export const PlantManagementPanel: React.FC<Props> = ({
     setPlantCode('');
     setEmailNotificationsEnabled(true);
     setSelectedGuardIds([]);
+    setToEmails('');
+    setCcEmails('');
   };
 
   const startEdit = (plant: PlantRecord) => {
@@ -105,6 +111,8 @@ export const PlantManagementPanel: React.FC<Props> = ({
     setPlantCode(plant.plant_code || '');
     setEmailNotificationsEnabled(plant.email_notifications_enabled !== false);
     setSelectedGuardIds(Array.isArray(plant.assigned_guard_ids) ? plant.assigned_guard_ids : []);
+    setToEmails(plant.to_emails || '');
+    setCcEmails(plant.cc_emails || '');
     setBanner(null);
   };
 
@@ -132,6 +140,8 @@ export const PlantManagementPanel: React.FC<Props> = ({
           plant_code: plantCode.trim(),
           assigned_guard_ids: selectedGuardIds,
           email_notifications_enabled: emailNotificationsEnabled,
+          to_emails: toEmails,
+          cc_emails: ccEmails,
         }),
       });
       const data = await res.json();
@@ -310,6 +320,37 @@ export const PlantManagementPanel: React.FC<Props> = ({
           </div>
         </div>
 
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-bold uppercase text-slate-600">
+              <Bell className="h-3.5 w-3.5 text-indigo-600" />
+              Alert &amp; report mail IDs: To
+            </label>
+            <input
+              type="text"
+              value={toEmails}
+              onChange={(e) => setToEmails(e.target.value)}
+              placeholder="manager@site.com, security@site.com"
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs outline-none focus:border-indigo-500 focus:bg-white"
+            />
+            <p className="mt-1 text-[11px] text-slate-400">No login needed. Separate several with commas.</p>
+          </div>
+          <div>
+            <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-bold uppercase text-slate-600">
+              <Bell className="h-3.5 w-3.5 text-indigo-600" />
+              Alert &amp; report mail IDs: CC
+            </label>
+            <input
+              type="text"
+              value={ccEmails}
+              onChange={(e) => setCcEmails(e.target.value)}
+              placeholder="head@site.com"
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs outline-none focus:border-indigo-500 focus:bg-white"
+            />
+            <p className="mt-1 text-[11px] text-slate-400">Incident alerts for this plant are copied here.</p>
+          </div>
+        </div>
+
         <div>
           <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-bold uppercase text-slate-600">
             <Users className="h-3.5 w-3.5 text-indigo-600" />
@@ -419,6 +460,12 @@ export const PlantManagementPanel: React.FC<Props> = ({
                           </div>
                         ) : (
                           <span className="text-amber-600 font-semibold">No users assigned</span>
+                        )}
+                        {(plant.to_emails || plant.cc_emails) && (
+                          <div className="mt-1 space-y-0.5 text-[11px] text-slate-500">
+                            {plant.to_emails && <div>To: {plant.to_emails}</div>}
+                            {plant.cc_emails && <div>CC: {plant.cc_emails}</div>}
+                          </div>
                         )}
                       </td>
                       <td className="px-3 py-3">
