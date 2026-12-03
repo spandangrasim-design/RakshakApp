@@ -803,6 +803,40 @@ app.get('/api/v1/media/*', async (c) => {
 // ==========================================
 // 1. AUTH ROUTES (WITH DUAL-LAYER FEATURE INJECTION)
 // ==========================================
+// PHASE15_CHANGE_PASSWORD: a signed-in person changes their own password (current password required)
+app.post('/api/v1/auth/change-password', async (c) => {
+  try {
+    const a = c.get('auth');
+    const supabase = getSupabase(c.env);
+    const { current_password, new_password } = z.object({
+      current_password: z.string().min(1),
+      new_password: z.string().min(8, 'The new password must be at least 8 characters.').max(128),
+    }).parse(await c.req.json());
+    if (current_password === new_password) return c.json({ success: false, message: 'The new password must be different from the current one.' }, 400);
+
+    const key = `chg:${a.guard_id}`;
+    const lockedFor = await isLoginLocked(supabase, key);
+    if (lockedFor > 0) {
+      c.header('Retry-After', String(lockedFor));
+      return c.json({ success: false, message: `Too many wrong attempts. Try again in ${Math.ceil(lockedFor / 60)} minute(s).` }, 429);
+    }
+    const { data: g } = await supabase.from('guards').select('guard_id, password_hash, is_guest').eq('guard_id', a.guard_id).maybeSingle();
+    if (!g || g.is_guest === true) return c.json({ success: false, message: 'Not Found' }, 404);
+    const pw = await verifyPassword(current_password, g.password_hash);
+    if (!pw.ok) {
+      await recordLoginFailure(supabase, key, 5);
+      return c.json({ success: false, message: 'The current password is not correct.' }, 400); // 400, not 401: the web app signs out on 401
+    }
+    await clearLoginFailures(supabase, key);
+    const { error } = await supabase.from('guards').update({ password_hash: await hashPassword(new_password) }).eq('guard_id', a.guard_id);
+    if (error) throw error;
+    return c.json({ success: true, message: 'Password changed.' });
+  } catch (error: any) {
+    if (error instanceof z.ZodError) return c.json({ success: false, message: error.errors[0]?.message || 'Invalid request.' }, 400);
+    return c.json({ success: false, message: 'Could not change the password.' }, 500);
+  }
+});
+
 app.post('/api/v1/auth/login', async (c) => {
   try {
     const { employee_code, password, device_id } = loginSchema.parse(await c.req.json())

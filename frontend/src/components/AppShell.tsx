@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { Link, useLocation } from 'react-router-dom';
+import ChangePasswordModal from './ChangePasswordModal'; // PHASE15_CHANGE_PASSWORD
 import {
   LayoutDashboard, FileText, AlertTriangle, Users, QrCode, Sliders, Building2,
-  LogOut, ChevronsLeft, ChevronsRight, Shield, Mail, MapPin, MoreHorizontal, X,
+  LogOut, Lock, ChevronsLeft, ChevronsRight, Shield, Mail, MapPin, MoreHorizontal, X,
 } from 'lucide-react';
 
 /**
@@ -53,6 +54,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [collapsed, setCollapsed] = useState<boolean>(() => localStorage.getItem('sidebar_collapsed') === '1');
   const [more, setMore] = useState(false);
   const [menu, setMenu] = useState(false);
+  const [pwOpen, setPwOpen] = useState(false);
   const [now, setNow] = useState(new Date());
 
   const [brandInfo, setBrandInfo] = useState<{ name: string; logoUrl: string | null; address?: string | null }>({
@@ -194,6 +196,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               <div className="truncate text-sm font-bold text-slate-900">{user?.full_name || 'Admin'}</div>
               <div className="truncate text-xs text-slate-500">{tierLabel(user)}</div>
             </div>
+            <button onClick={() => { setMenu(false); setPwOpen(true); }} className="flex w-full items-center gap-2 px-4 py-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-50" role="menuitem">
+              <Lock className="h-4 w-4" /> Change password
+            </button>
             <button onClick={onLogout} className="flex w-full items-center gap-2 px-4 py-3 text-sm font-semibold text-rose-600 transition hover:bg-rose-50" role="menuitem">
               <LogOut className="h-4 w-4" /> Sign out
             </button>
@@ -282,6 +287,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   {i.icon}{i.label}
                 </Link>
               ))}
+              <button onClick={() => { setMore(false); setPwOpen(true); }} className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 text-sm font-semibold text-slate-700 hover:bg-slate-100">
+                <Lock className={ic} /> Change password
+              </button>
               <button onClick={onLogout} className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 text-sm font-semibold text-rose-600 hover:bg-rose-50">
                 <LogOut className={ic} /> Sign out
               </button>
@@ -289,6 +297,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </div>
         </div>
       )}
+      {pwOpen && <ChangePasswordModal onClose={() => setPwOpen(false)} />}
     </div>
   );
 };
