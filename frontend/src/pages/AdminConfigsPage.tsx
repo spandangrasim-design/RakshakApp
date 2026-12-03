@@ -27,7 +27,7 @@ import {
 
 import { API_ROOT as API_BASE_URL } from '../lib/api';
 const MASK = "********";
-const DEFAULT_PLANTS = ['Test - P1', 'Test2 - P2'];
+// PHASE10_PLANT_SYNC: plants are managed on People & access (one place)
 
 export default function AdminConfigsPage() {
   const [configs, setConfigs] = useState<Record<string, string>>({});
@@ -37,19 +37,6 @@ export default function AdminConfigsPage() {
   const [message, setMessage] = useState<{ text: string; type: string }>({ text: '', type: '' });
   const [showTokens, setShowTokens] = useState<Record<string, boolean>>({});
   const [showOAuthGuide, setShowOAuthGuide] = useState<boolean>(false);
-
-  // Plant Name & User Assignment State
-  const [plantRecords, setPlantRecords] = useState<{ id: string; name: string; is_active?: boolean }[]>([]);
-  const [plants, setPlants] = useState<string[]>(DEFAULT_PLANTS);
-  const [newPlantInput, setNewPlantInput] = useState<string>('');
-  const [guards, setGuards] = useState<any[]>([]);
-  const [savingPlantUser, setSavingPlantUser] = useState<string | null>(null);
-  const [plantSectionOpen, setPlantSectionOpen] = useState<boolean>(false);
-  const [modalPlant, setModalPlant] = useState<string | null>(null);
-  const [checkedUserIds, setCheckedUserIds] = useState<string[]>([]);
-  const [bulkAddingUsers, setBulkAddingUsers] = useState<boolean>(false);
-  const [selectedPlant, setSelectedPlant] = useState<string>(DEFAULT_PLANTS[0]);
-  const [selectedUserId, setSelectedUserId] = useState<string>('');
 
   const visibleModules = React.useMemo(() => {
     try {
@@ -79,40 +66,15 @@ export default function AdminConfigsPage() {
   const fetchConfigs = async () => {
     try {
       setLoading(true);
-      const [cfgRes, guardsRes, plantsRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/api/v1/admin/configs`, { headers: getAuthHeaders() }),
-        fetch(`${API_BASE_URL}/api/v1/guards`, { headers: getAuthHeaders() }),
-        fetch(`${API_BASE_URL}/api/v1/plants`, { headers: getAuthHeaders() }),
-      ]);
-      const data = await cfgRes.json();
-      const gData = await guardsRes.json().catch(() => ({ guards: [] }));
-      const pData = await plantsRes.json().catch(() => ({ plants: [] }));
 
-      if (gData.success && Array.isArray(gData.guards)) {
-        setGuards(gData.guards);
-      }
+      const cfgRes = await fetch(`${API_BASE_URL}/api/v1/admin/configs`, { headers: getAuthHeaders() });
+      const data = await cfgRes.json();
 
       if (data.success) {
         const configMap: Record<string, string> = {};
         (data.configs || []).forEach((item: { key_name: string; key_value: string }) => {
           configMap[item.key_name] = item.key_value;
         });
-
-        if (pData.success && Array.isArray(pData.plants)) {
-          const activeRecords = pData.plants.filter((p: any) => p.is_active !== false);
-          const names = activeRecords.map((p: any) => String(p.name)).filter(Boolean);
-          setPlantRecords(activeRecords);
-          setPlants(names);
-          setSelectedPlant((prev) => (names.includes(prev) ? prev : (names[0] || '')));
-        } else if (configMap['CUSTOM_PLANTS'] !== undefined) {
-          try {
-            const parsed = JSON.parse(configMap['CUSTOM_PLANTS']);
-            if (Array.isArray(parsed)) {
-              setPlants(parsed);
-              setSelectedPlant((prev) => (parsed.includes(prev) ? prev : (parsed[0] || '')));
-            }
-          } catch {}
-        }
 
         if (allowGmail && configMap['ENABLE_GMAIL'] === undefined) {
           configMap['ENABLE_GMAIL'] =
@@ -145,158 +107,6 @@ export default function AdminConfigsPage() {
     setConfigs(prev => ({ ...prev, [key]: value }));
   };
 
-  const persistPlants = async (next: string[]) => {
-    setPlants(next);
-    handleChange('CUSTOM_PLANTS', JSON.stringify(next));
-    try {
-      await fetch(`${API_BASE_URL}/api/v1/admin/configs`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ configs: { CUSTOM_PLANTS: JSON.stringify(next) } }),
-      });
-    } catch {}
-  };
-
-
-  const handleAddPlant = async () => {
-    const trimmed = newPlantInput.trim();
-    if (!trimmed) {
-      setMessage({ text: 'Please enter a plant name first.', type: 'error' });
-      return;
-    }
-    const existing = plants.find((p) => p.toLowerCase() === trimmed.toLowerCase());
-    if (existing) {
-      setNewPlantInput('');
-      setModalPlant(existing);
-      setCheckedUserIds([]);
-      setMessage({ text: `Plant "${existing}" already exists.`, type: 'error' });
-      return;
-    }
-    setNewPlantInput('');
-    try {
-      const code = trimmed.replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase() || `P${plants.length + 1}`;
-      const res = await fetch(`${API_BASE_URL}/api/v1/plants`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ name: trimmed, plant_code: code, assigned_guard_ids: [], email_notifications_enabled: true }),
-      });
-      const created = await res.json().catch(() => ({}));
-      if (res.ok && created.success && created.plant) {
-        setPlantRecords((prev) => [...prev, created.plant]);
-      }
-    } catch {}
-    const next = [...plants, trimmed];
-    await persistPlants(next);
-    setModalPlant(trimmed);
-    setCheckedUserIds([]);
-    setMessage({ text: `Added plant "${trimmed}".`, type: 'success' });
-  };
-
-  const handleRemovePlant = async (plant: string) => {
-    const rec = plantRecords.find((p) => p.name.toLowerCase() === plant.toLowerCase());
-    if (rec?.id) {
-      try {
-        await fetch(`${API_BASE_URL}/api/v1/plants/${rec.id}`, {
-          method: 'DELETE',
-          headers: getAuthHeaders(),
-        });
-        setPlantRecords((prev) => prev.filter((p) => p.id !== rec.id));
-      } catch {}
-    }
-    const next = plants.filter((p) => p !== plant);
-    if (modalPlant === plant) {
-      setModalPlant(null);
-      setCheckedUserIds([]);
-    }
-    await persistPlants(next);
-    setMessage({ text: `Removed plant "${plant}".`, type: 'success' });
-  };
-
-  const getGuardId = (g: any): string => String(g?.guard_id ?? g?.id ?? '');
-
-  const handleToggleGuardPlant = async (guard: any, plant: string) => {
-    const gid = getGuardId(guard);
-    if (!gid || !plant) return;
-    setSavingPlantUser(gid);
-    const current: string[] = Array.isArray(guard.assigned_plants) ? guard.assigned_plants : [];
-    const adding = !current.includes(plant);
-    const next = adding ? [...current, plant] : current.filter((p) => p !== plant);
-
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/guards/${gid}`, {
-        method: 'PATCH',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({ assigned_plants: next }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.success !== false) {
-        setGuards((prev) =>
-          prev.map((g) => (getGuardId(g) === gid ? { ...g, assigned_plants: next } : g))
-        );
-        setCheckedUserIds((prev) => prev.filter((id) => id !== gid));
-        setMessage({
-          text: adding
-            ? `Added ${guard.full_name} to ${plant}.`
-            : `Removed ${guard.full_name} from ${plant}.`,
-          type: 'success',
-        });
-      } else {
-        setMessage({
-          text: data.message || `Could not update ${guard.full_name} for ${plant}.`,
-          type: 'error',
-        });
-      }
-    } catch {
-      setMessage({ text: 'Network error while updating plant alert recipients.', type: 'error' });
-    } finally {
-      setSavingPlantUser(null);
-    }
-  };
-
-  const handleAddCheckedUsersToPlant = async (plant: string, usersToAdd: any[]) => {
-    if (!plant || usersToAdd.length === 0) return;
-    setBulkAddingUsers(true);
-    let addedCount = 0;
-    let lastError = '';
-
-    try {
-      for (const user of usersToAdd) {
-        const gid = getGuardId(user);
-        if (!gid) continue;
-        const current: string[] = Array.isArray(user.assigned_plants) ? user.assigned_plants : [];
-        const next = current.includes(plant) ? current : [...current, plant];
-
-        const res = await fetch(`${API_BASE_URL}/api/v1/guards/${gid}`, {
-          method: 'PATCH',
-          headers: getAuthHeaders(),
-          body: JSON.stringify({ assigned_plants: next }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && data.success !== false) {
-          addedCount += 1;
-          setGuards((prev) =>
-            prev.map((g) => (getGuardId(g) === gid ? { ...g, assigned_plants: next } : g))
-          );
-        } else {
-          lastError = data.message || `Failed to assign ${user.full_name}.`;
-        }
-      }
-
-      setCheckedUserIds([]);
-      if (addedCount > 0) {
-        setMessage({
-          text: `Added ${addedCount} ${addedCount === 1 ? 'user' : 'users'} to ${plant}.`,
-          type: 'success',
-        });
-      } else if (lastError) {
-        setMessage({ text: lastError, type: 'error' });
-      }
-    } catch {
-      setMessage({ text: 'Network error while adding users to plant.', type: 'error' });
-    } finally {
-      setBulkAddingUsers(false);
-    }
-  };
 
   const handleToggleIntegration = (enableKey: string) => {
     setConfigs(prev => ({
@@ -388,7 +198,7 @@ export default function AdminConfigsPage() {
     }
   };
 
-  const [channelFilter, setChannelFilter] = useState<'ALL' | 'GMAIL' | 'SMTP' | 'WHATSAPP' | 'TELEGRAM' | 'PLANT_ALERTS'>('ALL');
+  const [channelFilter, setChannelFilter] = useState<'ALL' | 'GMAIL' | 'SMTP' | 'WHATSAPP' | 'TELEGRAM'>('ALL');
 
   if (loading) {
     return (
@@ -420,10 +230,10 @@ export default function AdminConfigsPage() {
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
           <div>
             <h1 className="text-xl font-extrabold tracking-tight text-slate-900">
-              Plant Routing, Notification Channels &amp; API Integrations
+              Notification Channels &amp; API Integrations
             </h1>
             <p className="mt-0.5 text-xs text-slate-500">
-              Manage Plant Names and user alert assignments, plus configure enterprise email, WhatsApp, and Telegram gateways.
+              Configure enterprise email, WhatsApp, and Telegram gateways. Plants and their users are managed on People & access.
             </p>
           </div>
 
@@ -442,7 +252,6 @@ export default function AdminConfigsPage() {
                   {allowSmtp && <option value="SMTP">Office 365 / SMTP</option>}
                   {allowWhatsapp && <option value="WHATSAPP">Meta WhatsApp API</option>}
                   {allowTelegram && <option value="TELEGRAM">Telegram Bot API</option>}
-                  <option value="PLANT_ALERTS">Plant Names &amp; Incident Email Alerts</option>
                 </select>
               </div>
             )}
@@ -569,26 +378,6 @@ export default function AdminConfigsPage() {
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => {
-              setChannelFilter('PLANT_ALERTS');
-              setPlantSectionOpen(true);
-            }}
-            className={`flex items-center justify-between rounded-2xl border p-4 text-left transition ${
-              channelFilter === 'PLANT_ALERTS'
-                ? 'border-indigo-500 bg-indigo-50/70 ring-2 ring-indigo-500/20'
-                : 'border-slate-200 bg-white hover:border-slate-300'
-            }`}
-          >
-            <div>
-              <div className="text-[11px] font-bold uppercase text-indigo-700">Plant Alerts</div>
-              <div className="mt-1 text-base font-extrabold text-slate-900">
-                {plants.length} {plants.length === 1 ? 'Plant' : 'Plants'}
-              </div>
-            </div>
-            <Building2 className={`h-5 w-5 ${plants.length > 0 ? 'text-indigo-600' : 'text-slate-400'}`} />
-          </button>
         </div>
 
         {message.text && (
@@ -603,290 +392,6 @@ export default function AdminConfigsPage() {
               <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
             )}
             <span>{message.text}</span>
-          </div>
-        )}
-
-        {/* Plant Names & Incident Email Alert Assignments (Collapsible + Plant Click Modal) */}
-        {(channelFilter === 'ALL' || channelFilter === 'PLANT_ALERTS') && (
-          <div className={`rounded-2xl border transition-all ${
-            plantSectionOpen ? 'border-indigo-200 bg-white shadow-xs' : 'border-slate-200 bg-white/80'
-          }`}>
-            <div className="flex flex-wrap items-center justify-between gap-4 p-5">
-              <button
-                type="button"
-                onClick={() => setPlantSectionOpen((prev) => !prev)}
-                className="flex items-center gap-3 text-left"
-              >
-                <span className={`h-2.5 w-2.5 rounded-full ${plantSectionOpen ? 'bg-indigo-600' : 'bg-slate-400'}`}></span>
-                <div>
-                  <h2 className="flex flex-wrap items-center gap-2 text-sm font-extrabold text-slate-900">
-                    Plant Names &amp; Incident Email Alert Assignments
-                    <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-indigo-700">
-                      {plants.length} {plants.length === 1 ? 'Plant' : 'Plants'}
-                    </span>
-                  </h2>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    Manage plant names and select users in a popup to receive automatic incident email alerts.
-                  </p>
-                </div>
-              </button>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPlantSectionOpen((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100"
-                >
-                  {plantSectionOpen ? (
-                    <>
-                      Close <ChevronUp className="h-4 w-4" />
-                    </>
-                  ) : (
-                    <>
-                      Open <ChevronDown className="h-4 w-4" />
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-
-            {plantSectionOpen && (
-              <div className="space-y-4 border-t border-slate-100 px-5 pb-5 pt-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                    Plant Names (Click a plant to manage users)
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={newPlantInput}
-                      onChange={(e) => setNewPlantInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleAddPlant();
-                        }
-                      }}
-                      placeholder="e.g. Test3 - P3"
-                      className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold outline-none focus:border-indigo-500 focus:bg-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleAddPlant}
-                      className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
-                    >
-                      <Plus className="h-3.5 w-3.5" /> Add Plant
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {plants.map((plant) => {
-                    const assignedCount = guards.filter(
-                      (g) => Array.isArray(g.assigned_plants) && g.assigned_plants.includes(plant)
-                    ).length;
-
-                    return (
-                      <div
-                        key={plant}
-                        className="flex items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5 transition hover:border-indigo-400 hover:bg-indigo-50"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setModalPlant(plant);
-                            setCheckedUserIds([]);
-                          }}
-                          className="flex flex-1 items-center justify-between gap-2 text-left"
-                        >
-                          <div>
-                            <div className="text-xs font-extrabold text-slate-900">{plant}</div>
-                            <div className="mt-0.5 flex items-center gap-1 text-[11px] font-semibold text-indigo-700">
-                              <Users className="h-3.5 w-3.5" />
-                              {assignedCount} {assignedCount === 1 ? 'user' : 'users'} assigned — Click to manage
-                            </div>
-                          </div>
-                        </button>
-
-                        {
-                          <button
-                            type="button"
-                            onClick={() => handleRemovePlant(plant)}
-                            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-100 hover:text-rose-600"
-                            title="Delete plant"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        }
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Popup Modal for Selected Plant with Multi-User Checkboxes */}
-            {modalPlant && (() => {
-              const assignedUsers = guards.filter(
-                (g) => Array.isArray(g.assigned_plants) && g.assigned_plants.includes(modalPlant)
-              );
-              const unassignedUsers = guards.filter(
-                (g) => !(Array.isArray(g.assigned_plants) && g.assigned_plants.includes(modalPlant))
-              );
-              const selectedBatchUsers = unassignedUsers.filter((u) =>
-                checkedUserIds.includes(getGuardId(u))
-              );
-
-              const toggleCheckbox = (gid: string) => {
-                setCheckedUserIds((prev) =>
-                  prev.includes(gid) ? prev.filter((id) => id !== gid) : [...prev, gid]
-                );
-              };
-
-              const toggleAllUnassigned = () => {
-                if (selectedBatchUsers.length === unassignedUsers.length) {
-                  setCheckedUserIds([]);
-                } else {
-                  setCheckedUserIds(unassignedUsers.map((u) => getGuardId(u)).filter(Boolean));
-                }
-              };
-
-              return (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
-                  <div className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-4">
-                    <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
-                      <div>
-                        <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-600">
-                          Plant Alert Recipients
-                        </div>
-                        <h3 className="text-base font-extrabold text-slate-900">{modalPlant}</h3>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setModalPlant(null);
-                          setCheckedUserIds([]);
-                        }}
-                        className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                        aria-label="Close popup"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
-
-                    {/* Multi-User Checkbox Selection to Add to Plant */}
-                    <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                          Select Users to Add ({selectedBatchUsers.length} selected)
-                        </span>
-                        <div className="flex items-center gap-2">
-                          {unassignedUsers.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={toggleAllUnassigned}
-                              className="text-[11px] font-bold text-indigo-600 hover:underline"
-                            >
-                              {selectedBatchUsers.length === unassignedUsers.length ? 'Clear All' : 'Select All'}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={selectedBatchUsers.length === 0 || bulkAddingUsers}
-                            onClick={() => handleAddCheckedUsersToPlant(modalPlant, selectedBatchUsers)}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-indigo-700 disabled:opacity-40"
-                          >
-                            <UserPlus className="h-3.5 w-3.5" />
-                            {bulkAddingUsers
-                              ? 'Adding...'
-                              : `Add Selected (${selectedBatchUsers.length})`}
-                          </button>
-                        </div>
-                      </div>
-
-                      {unassignedUsers.length === 0 ? (
-                        <p className="rounded-xl border border-dashed border-slate-200 bg-white py-3 text-center text-xs text-slate-400">
-                          All users are already assigned to {modalPlant}.
-                        </p>
-                      ) : (
-                        <div className="max-h-52 divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200 bg-white">
-                          {unassignedUsers.map((g) => {
-                            const gid = getGuardId(g);
-                            const isChecked = checkedUserIds.includes(gid);
-                            return (
-                              <label
-                                key={gid}
-                                className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2 text-xs transition hover:bg-indigo-50/50"
-                              >
-                                <div className="flex items-center gap-2.5">
-                                  <input
-                                    type="checkbox"
-                                    checked={isChecked}
-                                    disabled={bulkAddingUsers}
-                                    onChange={() => toggleCheckbox(gid)}
-                                    className="h-4 w-4 cursor-pointer accent-indigo-600"
-                                  />
-                                  <div>
-                                    <div className="font-bold text-slate-900">
-                                      {g.full_name}{' '}
-                                      <span className="font-mono text-[10px] text-slate-400">
-                                        ({g.employee_code})
-                                      </span>
-                                    </div>
-                                    <div className="text-[11px] text-slate-500">
-                                      {g.email || 'No email set'}
-                                    </div>
-                                  </div>
-                                </div>
-                              </label>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Users Already Part of This Plant */}
-                    <div className="space-y-2">
-                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                        Users in {modalPlant} ({assignedUsers.length})
-                      </div>
-                      {assignedUsers.length === 0 ? (
-                        <p className="rounded-xl border border-dashed border-slate-200 py-3 text-center text-xs text-slate-400">
-                          No users are part of {modalPlant} yet.
-                        </p>
-                      ) : (
-                        <div className="max-h-44 divide-y divide-slate-100 overflow-y-auto rounded-xl border border-slate-200">
-                          {assignedUsers.map((g) => {
-                            const gid = getGuardId(g);
-                            return (
-                              <div
-                                key={gid}
-                                className="flex items-center justify-between gap-2 px-3.5 py-2 text-xs"
-                              >
-                                <div>
-                                  <div className="font-bold text-slate-900">{g.full_name}</div>
-                                  <div className="text-[11px] text-slate-500">
-                                    {g.employee_code} • {g.email || 'No email set'}
-                                  </div>
-                                </div>
-                                <button
-                                  type="button"
-                                  disabled={savingPlantUser === gid}
-                                  onClick={() => handleToggleGuardPlant(g, modalPlant)}
-                                  className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-40"
-                                >
-                                  Remove
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
           </div>
         )}
 

@@ -5180,6 +5180,30 @@ app.patch('/api/v1/incident-categories/:id', async (c) => {
   }
 });
 
+// PHASE10_PLANT_SYNC: a user's plant list (guards.assigned_plants, by name) and a plant's user list (plants.assigned_guard_ids)
+// are two views of one fact. Every plant change updates both, so Integrations / People & access / incidents always agree.
+//   memberIds === null  -> only rename / remove: users keep (or lose) the plant as it was
+//   memberIds = [...]   -> exactly these users belong to the plant
+async function syncPlantMembersToGuards(supabase: any, tenantId: string, oldName: string | null, newName: string | null, memberIds: string[] | null): Promise<void> {
+  const lc = (v: any) => String(v ?? '').trim().toLowerCase()
+  const { data: rows, error } = await supabase.from('guards').select('guard_id, assigned_plants').eq('tenant_id', tenantId)
+  if (error) throw error
+  const members = memberIds ? new Set(memberIds.map((x) => String(x))) : null
+  for (const g of rows || []) {
+    const cur: string[] = Array.isArray(g.assigned_plants) ? g.assigned_plants : []
+    const had = cur.some((n) => lc(n) === lc(oldName))
+    const next = cur.filter((n) => lc(n) !== lc(oldName) && (newName === null || lc(n) !== lc(newName)))
+    if (newName !== null) {
+      const belongs = members ? members.has(String(g.guard_id)) : had
+      if (belongs) next.push(newName)
+    }
+    const same = next.length === cur.length && next.every((n, i) => n === cur[i])
+    if (same) continue
+    const { error: upErr } = await supabase.from('guards').update({ assigned_plants: next }).eq('guard_id', g.guard_id).eq('tenant_id', tenantId)
+    if (upErr) throw upErr
+  }
+}
+
 app.post('/api/v1/plants', async (c) => {
   try {
     const supabase = getSupabase(c.env);
@@ -5208,6 +5232,9 @@ app.post('/api/v1/plants', async (c) => {
       .single();
 
     if (error) return c.json({ success: false, message: 'A plant with this name may already exist.' }, 400);
+    if (assigned_guard_ids.length > 0) {
+      try { await syncPlantMembersToGuards(supabase, tenantId, null, name, assigned_guard_ids) } catch (e) { console.error('plant -> user sync failed', e) }
+    }
     return c.json({ success: true, plant: data }, 201);
   } catch (error) {
     return c.json({ success: false, message: errMsg(error, 'Failed to create plant') }, 500);
@@ -5220,6 +5247,8 @@ app.patch('/api/v1/plants/:id', async (c) => {
     const tenantId = await resolveAdminTenantId(c, supabase);
     if (!tenantId) return c.json({ success: false, message: 'tenant_id is required.' }, 400);
     const body = await c.req.json();
+    const { data: before } = await supabase.from('plants').select('name').eq('id', c.req.param('id')).eq('tenant_id', tenantId).maybeSingle();
+    if (!before) return c.json({ success: false, message: 'Plant not found.' }, 404);
     const updates: Record<string, any> = { updated_at: new Date().toISOString() };
 
     if (body.name !== undefined) {
@@ -5253,6 +5282,11 @@ app.patch('/api/v1/plants/:id', async (c) => {
       .single();
 
     if (error) throw error;
+    try {
+      const nameChanged = String(before.name || '').trim() !== String(data.name || '').trim();
+      if (body.assigned_guard_ids !== undefined) await syncPlantMembersToGuards(supabase, tenantId, before.name, data.name, (Array.isArray(data.assigned_guard_ids) ? data.assigned_guard_ids : []).map((x: any) => String(x)));
+      else if (nameChanged) await syncPlantMembersToGuards(supabase, tenantId, before.name, data.name, null);
+    } catch (e) { console.error('plant -> user sync failed', e) }
     return c.json({ success: true, plant: data });
   } catch (error) {
     return c.json({ success: false, message: errMsg(error, 'Failed to update plant') }, 500);
@@ -5264,8 +5298,10 @@ app.delete('/api/v1/plants/:id', async (c) => {
     const supabase = getSupabase(c.env);
     const tenantId = await resolveAdminTenantId(c, supabase);
     if (!tenantId) return c.json({ success: false, message: 'tenant_id is required.' }, 400);
+    const { data: gone } = await supabase.from('plants').select('name').eq('id', c.req.param('id')).eq('tenant_id', tenantId).maybeSingle();
     const { error } = await supabase.from('plants').delete().eq('id', c.req.param('id')).eq('tenant_id', tenantId);
     if (error) throw error;
+    if (gone?.name) { try { await syncPlantMembersToGuards(supabase, tenantId, gone.name, null, null) } catch (e) { console.error('plant -> user sync failed', e) } }
     return c.json({ success: true, message: 'Plant deleted' });
   } catch (error) {
     return c.json({ success: false, message: errMsg(error, 'Failed to delete plant') }, 500);
