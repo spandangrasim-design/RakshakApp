@@ -132,7 +132,7 @@ export const GuardsView: React.FC = () => {
   const [savingPerms, setSavingPerms] = useState(false);
 
   // Who is looking at this page? Only the platform Super Admin can change access level / industry.
-  const { user: me, isSuper, token: authToken } = useAuth();
+  const { user: me, isSuper, token: authToken, modules: authModules } = useAuth();
   const plantsAuthHeaders: Record<string, string> = (authToken || localStorage.getItem("token")) ? { Authorization: `Bearer ${authToken || localStorage.getItem("token")}` } : {};
 
   const [tenants, setTenants] = useState<{ id: string; name: string; code?: string }[]>([]);
@@ -384,7 +384,8 @@ export const GuardsView: React.FC = () => {
     }
   };
 
-  const shiftsOn = isSuper || (me as any)?.visible_modules?.shift_timing === true;
+  // PHASE13_SHIFT_FLAG_FIX
+  const shiftsOn = isSuper || (authModules as any)?.shift_timing === true;
   const shiftChoices = (current: string): string[] => {
     const base = shiftNames.length
       ? shiftNames
