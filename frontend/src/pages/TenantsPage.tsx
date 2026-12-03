@@ -22,6 +22,7 @@ const CATALOG: ModuleDef[] = [
       { path: 'module_patrol.allow_guest_enrollment', label: 'Field app: no-login guest enrolment' },
       { path: 'module_patrol.allow_daily_reports', label: 'Daily shift reports by email' },
       { path: 'module_patrol.allow_plant_management', label: 'Manage plants & sites' },
+      { path: 'module_patrol.allow_shift_timing', label: 'Shift for each person (Morning / Evening / Night)' },
     ],
   },
   {

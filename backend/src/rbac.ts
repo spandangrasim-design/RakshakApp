@@ -21,6 +21,7 @@ export interface TenantFeatures {
     allow_guest_enrollment: boolean // lets field guards join from the no-login Field app with a site code
     allow_daily_reports: boolean    // daily shift report emails to supervisors
     allow_plant_management: boolean
+    allow_shift_timing: boolean     // PHASE13_SHIFT_SWITCH: a shift can be set for each person
   }
   module_incidents: {
     enabled: boolean
@@ -48,7 +49,7 @@ export interface TenantFeatures {
 
 // Nothing is licensed by default. A new tenant must be explicitly provisioned.
 export const NO_FEATURES: TenantFeatures = {
-  module_patrol: { enabled: false, allow_route_assignment: false, allow_live_gps_trail: false, allow_guest_enrollment: false, allow_daily_reports: false, allow_plant_management: false },
+  module_patrol: { enabled: false, allow_route_assignment: false, allow_live_gps_trail: false, allow_guest_enrollment: false, allow_daily_reports: false, allow_plant_management: false, allow_shift_timing: false },
   module_incidents: {
     enabled: false,
     allow_web_ticket_queue: false,
@@ -88,6 +89,7 @@ export function normalizeTenantFeatures(raw: any): TenantFeatures {
       allow_guest_enrollment: t(p.enabled) && t(p.allow_guest_enrollment),
       allow_daily_reports: t(p.enabled) && t(p.allow_daily_reports),
       allow_plant_management: t(p.enabled) && t(p.allow_plant_management),
+      allow_shift_timing: t(p.enabled) && t(p.allow_shift_timing),
     },
     module_incidents: {
       enabled: t(i.enabled),
@@ -209,6 +211,7 @@ export function resolveAccess(tenantRaw: any, user: Partial<AppPermissions> | nu
       daily_reports: tf.module_patrol.allow_daily_reports,
       guest_enrollment: tf.module_patrol.allow_guest_enrollment,
       manage_plants: tf.module_patrol.allow_plant_management,
+      shift_timing: tf.module_patrol.allow_shift_timing,
     },
     incident_form_fields: fields,
   }
@@ -272,7 +275,7 @@ export async function buildAuthContext(
     // Platform owner bypasses tenant licensing entirely.
     access = resolveAccess(
       {
-        module_patrol: { enabled: true, allow_route_assignment: true, allow_live_gps_trail: true, allow_guest_enrollment: true, allow_daily_reports: true, allow_plant_management: true },
+        module_patrol: { enabled: true, allow_route_assignment: true, allow_live_gps_trail: true, allow_guest_enrollment: true, allow_daily_reports: true, allow_plant_management: true, allow_shift_timing: true },
         module_incidents: {
           enabled: true, allow_web_ticket_queue: true, allow_mobile_incident_creation: true,
           allow_assignment_groups: true, allow_plant_routing: true,

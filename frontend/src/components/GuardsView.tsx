@@ -106,6 +106,8 @@ export const GuardsView: React.FC = () => {
   const [guards, setGuards] = useState<Guard[]>([]);
   const [rounds, setRounds] = useState<RoundItem[]>([]);
   const [plants, setPlants] = useState<PlantItem[]>([]);
+  // PHASE13_SHIFT_SWITCH: shift names come from Daily Reports settings; box only shows when the industry has it switched on
+  const [shiftNames, setShiftNames] = useState<string[]>([]);
   const [plantAssignmentGuard, setPlantAssignmentGuard] = useState<Guard | null>(null);
   const [selectedPlantNames, setSelectedPlantNames] = useState<string[]>([]);
   const [savingPlantAssignment, setSavingPlantAssignment] = useState(false);
@@ -215,6 +217,17 @@ export const GuardsView: React.FC = () => {
       setTenants(guardsData.tenants || []);
       if (roundsData.success) setRounds(roundsData.rounds || []);
       if (plantsData.success) setPlants((plantsData.plants || []).filter((p: PlantItem) => p.is_active !== false));
+      try {
+        const cfgRes = await fetch(`${API_BASE_URL}/admin/configs`, { headers: requestHeaders });
+        const cfgData = await cfgRes.json();
+        const row = (cfgData.configs || []).find((r: any) => r.key_name === 'DAILY_REPORT_SHIFTS');
+        const list = row ? JSON.parse(row.key_value || '[]') : [];
+        setShiftNames(
+          (Array.isArray(list) ? list : [])
+            .filter((x: any) => x && x.name && x.start && x.end)
+            .map((x: any) => `${x.name} (${x.start} - ${x.end})`)
+        );
+      } catch { /* falls back to Morning / Evening / Night */ }
 
     } catch (err) {
       console.error('Failed to load guard records:', err);
@@ -323,7 +336,7 @@ export const GuardsView: React.FC = () => {
         password: newGuard.password,
         role: newGuard.role,
         site_location: newGuard.assigned_plants.length ? newGuard.assigned_plants.join(', ') : newGuard.site_location,
-        shift_timing: newGuard.shift_timing,
+        ...(shiftsOn ? { shift_timing: newGuard.shift_timing } : {}),
         assigned_round_ids: newGuard.assigned_round_ids,
         assigned_round_id: newGuard.assigned_round_ids[0] || null,
         tenant_id: resolvedTenantId,
@@ -369,6 +382,14 @@ export const GuardsView: React.FC = () => {
     } catch (err) {
       alert('Error creating guard.');
     }
+  };
+
+  const shiftsOn = isSuper || (me as any)?.visible_modules?.shift_timing === true;
+  const shiftChoices = (current: string): string[] => {
+    const base = shiftNames.length
+      ? shiftNames
+      : ['Morning (06:00 - 14:00)', 'Evening (14:00 - 22:00)', 'Night (22:00 - 06:00)'];
+    return current && !base.includes(current) ? [current, ...base] : base;
   };
 
   const renderPlantPicker = (selected: string[], onChange: (names: string[]) => void) => (
@@ -432,7 +453,7 @@ export const GuardsView: React.FC = () => {
         role: editForm.role,
         site_location: editForm.assigned_plants.length ? editForm.assigned_plants.join(', ') : editForm.site_location,
         assigned_plants: editForm.assigned_plants,
-        shift_timing: editForm.shift_timing,
+        ...(shiftsOn ? { shift_timing: editForm.shift_timing } : {}),
         assigned_round_ids: editForm.assigned_round_ids,
         assigned_round_id: editForm.assigned_round_ids[0] || null,
         reporting_to: editForm.reporting_to || null,
@@ -1437,18 +1458,20 @@ export const GuardsView: React.FC = () => {
                   </select>
                 </div>
 
-                <div>
-                  <label className="font-bold text-slate-700 block mb-1">Shift Timing</label>
-                  <select
-                    value={editForm.shift_timing}
-                    onChange={(e) => setEditForm({ ...editForm, shift_timing: e.target.value })}
-                    className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
-                  >
-                    <option>Morning (06:00 - 14:00)</option>
-                    <option>Evening (14:00 - 22:00)</option>
-                    <option>Night (22:00 - 06:00)</option>
-                  </select>
-                </div>
+                {shiftsOn && (
+                  <div>
+                    <label className="font-bold text-slate-700 block mb-1">Shift</label>
+                    <select
+                      value={editForm.shift_timing}
+                      onChange={(e) => setEditForm({ ...editForm, shift_timing: e.target.value })}
+                      className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
+                    >
+                      {shiftChoices(editForm.shift_timing).map((n) => (
+                        <option key={n} value={n}>{n}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -1654,18 +1677,20 @@ export const GuardsView: React.FC = () => {
                   </select>
                 </div>
 
-                <div>
-                  <label className="font-bold text-slate-700 block mb-1">Shift Timing</label>
-                  <select
-                    value={newGuard.shift_timing}
-                    onChange={(e) => setNewGuard({ ...newGuard, shift_timing: e.target.value })}
-                    className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
-                  >
-                    <option>Morning (06:00 - 14:00)</option>
-                    <option>Evening (14:00 - 22:00)</option>
-                    <option>Night (22:00 - 06:00)</option>
-                  </select>
-                </div>
+                {shiftsOn && (
+                  <div>
+                    <label className="font-bold text-slate-700 block mb-1">Shift</label>
+                    <select
+                      value={newGuard.shift_timing}
+                      onChange={(e) => setNewGuard({ ...newGuard, shift_timing: e.target.value })}
+                      className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
+                    >
+                      {shiftChoices(newGuard.shift_timing).map((n) => (
+                        <option key={n} value={n}>{n}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div>
