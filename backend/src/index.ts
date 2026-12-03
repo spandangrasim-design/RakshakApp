@@ -3312,6 +3312,24 @@ function buildStaticRouteMapSvg(checkpoints: any[], scans: any[], apiOrigin = 'h
   `;
 }
 
+// PHASE11_DAILY_WINDOW
+/** The period a SCHEDULED report covers, counted back from its send time (site time zone).
+ *  Send 09:00 -> 09:00 yesterday .. 08:59:59 today.  Send 14:00 -> 14:00 yesterday .. 13:59:59 today.
+ *  Weekly counts back 7 days and monthly 30 days from the same moment. Start is included, end is the last millisecond before the send time. */
+function scheduledReportWindow(env: Bindings, sendTime: string, kind: ReportCategory, nowMs: number): { startMs: number; endMs: number; label: string } {
+  const [h, m] = String(sendTime || '20:00').split(':').map((n) => parseInt(n, 10) || 0)
+  const off = siteOffsetMinutes(env) * MIN_MS
+  const dayStartLocal = Math.floor((nowMs + off) / 86400000) * 86400000
+  const targetMs = dayStartLocal + (h * 60 + m) * MIN_MS - off
+  const days = kind === 'weekly' ? 7 : kind === 'monthly' ? 30 : 1
+  const startMs = targetMs - days * 86400000
+  const endMs = targetMs - 1
+  const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+  const two = (n: number) => String(n).padStart(2, '0')
+  const fmt = (ms: number) => { const d = new Date(ms + off); return `${two(d.getUTCDate())} ${mon[d.getUTCMonth()]} ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}` }
+  return { startMs, endMs, label: `${fmt(startMs)} to ${fmt(endMs)}` }
+}
+
 async function generateTypedReport(
   supabase: any,
   env: Bindings,
@@ -3321,7 +3339,8 @@ async function generateTypedReport(
   customStartMs?: number,
   customEndMs?: number,
   shiftLabel?: string,
-  filterGuardId?: string
+  filterGuardId?: string,
+  windowLabel?: string
 ) {
   const nowMs = customEndMs || Date.now();
   const siteDayStartMs = new Date(startOfSiteDayISO(env)).getTime();
@@ -3333,7 +3352,7 @@ async function generateTypedReport(
 
   const startISO = new Date(startMs).toISOString();
   const endISO = new Date(nowMs).toISOString();
-  const dateLabel = `${localDate(env, startMs)}${localDate(env, startMs) !== localDate(env, nowMs) ? ' to ' + localDate(env, nowMs) : ''}`;
+  const dateLabel = windowLabel || `${localDate(env, startMs)}${localDate(env, startMs) !== localDate(env, nowMs) ? ' to ' + localDate(env, nowMs) : ''}`;
 
   const [guardsRes, roundsRes, cpsRes, sessionsRes, scansRes, incRes] = await Promise.all([
     supabase.from('guards').select('*').eq('tenant_id', tenantId),
@@ -3607,6 +3626,9 @@ async function generateTypedReport(
     `;
   }
 
+  const emptyNote = sessions.length + scans.length + incidents.length === 0
+    ? `<div style="margin:0 0 18px;padding:14px 18px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;color:#166534;font-size:13px;font-weight:700;">No patrol activity, QR scans or incidents were recorded in this period.</div>`
+    : '';
   const subject = `[${tenantName}] ${TITLES[reportType]} · ${dateLabel}`;
   const html = `
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;max-width:780px;margin:0 auto;padding:20px;background:#f1f5f9;color:#0f172a;">
@@ -3636,6 +3658,7 @@ async function generateTypedReport(
             </td>
           </tr>
         </table>
+        ${emptyNote}
         ${sectionHtml}
         <div style="margin-top:24px;padding-top:14px;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;display:flex;justify-content:space-between;">
           <span>Automated Report Engine · Powered by <strong>Spandan IT Professionals</strong></span>
@@ -3778,7 +3801,8 @@ async function runDailyReports(env: Bindings) {
         if (claim.error) continue;
         budget--;
 
-        const built = await generateTypedReport(supabase, env, t.id, t.name, rType);
+        const win = scheduledReportWindow(env, sendTime, rType, nowMs);
+        const built = await generateTypedReport(supabase, env, t.id, t.name, rType, win.startMs, win.endMs, undefined, undefined, win.label);
         const res = await sendTenantEmailTo(env, t.id, mail, built.subject, built.html, {
           filename: built.filename,
           contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',

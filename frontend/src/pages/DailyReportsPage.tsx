@@ -55,35 +55,35 @@ const REPORT_TYPES: {
     key: 'individual',
     title: 'Individual Guard Dossier Report',
     subtitle: 'All patrol runs, verified QR GPS coordinates, route map, and incidents for the selected guard.',
-    frequency: 'Daily at configured time or On-Demand',
+    frequency: 'Daily at the send time (previous 24 hours) or On-Demand',
     icon: Users,
   },
   {
     key: 'daily',
     title: 'Daily Consolidated Digest',
     subtitle: 'Complete 24-hour site overview with KPIs, route completion, GPS logs, and Excel workbook.',
-    frequency: 'Once daily (Default 8:00 PM)',
+    frequency: 'Once daily at the send time: covers the 24 hours before it',
     icon: Calendar,
   },
   {
     key: 'weekly',
     title: 'Weekly Management Summary',
     subtitle: '7-day or custom date-range compliance and patrol performance summary.',
-    frequency: 'Every Sunday at configured time',
+    frequency: 'Every Sunday at the send time (previous 7 days)',
     icon: FileSpreadsheet,
   },
   {
     key: 'monthly',
     title: 'Monthly Audit & Operations Report',
     subtitle: 'Full 30-day or custom month patrol attendance, GPS verification rate, and audit trail.',
-    frequency: '1st of every month at configured time',
+    frequency: '1st of every month at the send time (previous 30 days)',
     icon: FileSpreadsheet,
   },
   {
     key: 'incident',
     title: 'Incident & Exception Report',
     subtitle: 'All logged P1–P4 security, fire, safety, and equipment incidents in the selected date window.',
-    frequency: 'Daily at configured time',
+    frequency: 'Daily at the send time (previous 24 hours)',
     icon: ShieldAlert,
   },
 ];
@@ -109,6 +109,18 @@ const STATUS: Record<string, string> = {
   FAILED: 'bg-rose-50 text-rose-700 border-rose-200',
   SKIPPED: 'bg-slate-50 text-slate-600 border-slate-200',
   PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
+};
+
+// PHASE11_DAILY_WINDOW: show the report period for a send time, e.g. 09:00 -> "9:00 AM yesterday to 8:59 AM today"
+const clock12 = (t: string): string => {
+  const [h, m] = String(t || '20:00').split(':').map((n) => parseInt(n, 10) || 0);
+  return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+};
+const clockMinusOneMin = (t: string): string => {
+  let [h, m] = String(t || '20:00').split(':').map((n) => parseInt(n, 10) || 0);
+  m -= 1;
+  if (m < 0) { m = 59; h = (h + 23) % 24; }
+  return clock12(`${h}:${m}`);
 };
 
 const todayISO = () => new Date().toISOString().slice(0, 10);
@@ -958,6 +970,9 @@ export const DailyReportsPage: React.FC = () => {
                   }}
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-brand-500"
                 />
+                <p className="mt-1 text-xs text-slate-500">
+                  Scheduled reports sent at <strong>{clock12(sendTime)}</strong> cover <strong>{clock12(sendTime)} yesterday</strong> to <strong>{clockMinusOneMin(sendTime)} today</strong>. Shift reports are not affected.
+                </p>
               </div>
               <div>
                 <label className="mb-1 block text-xs font-bold text-slate-700">Post-Shift Buffer Delay (Minutes)</label>
