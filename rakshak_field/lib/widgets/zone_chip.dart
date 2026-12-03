@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../geofence/geofence_core.dart';
+import '../theme/app_theme.dart';
 
 /// Small status pill for the home screen: tells the guard at a glance whether they are inside the work zone.
 /// Invisible when the industry does not use geofencing or no GPS fix is available yet.
@@ -16,8 +17,8 @@ class ZoneChip extends StatelessWidget {
       builder: (context, z, _) {
         if (z == null) return const SizedBox.shrink();
         final ok = z.inside;
-        final color = ok ? const Color(0xFF15803D) : const Color(0xFFB45309);
-        final bg = ok ? const Color(0xFFDCFCE7) : const Color(0xFFFEF3C7);
+        final color = ok ? AppColors.okDark : const Color(0xFFB45309);
+        final bg = ok ? AppColors.okSoft : AppColors.warnSoft;
         final text = ok ? 'Inside work zone' : 'Outside work zone  -  ${_distance(z.distanceM ?? 0)} away';
         return Align(
           alignment: Alignment.centerLeft,

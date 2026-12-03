@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../theme/app_theme.dart';
 
 /// Full-screen confirmation after a verified scan: green tick, checkpoint, time, and a short buzz.
 /// Closes by itself after about 2 seconds; tapping anywhere closes it sooner.
@@ -64,7 +65,7 @@ class _ScanSuccessState extends State<_ScanSuccess> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const CircleAvatar(radius: 38, backgroundColor: Color(0xFFDCFCE7), child: Icon(Icons.check_rounded, size: 52, color: Color(0xFF15803D))),
+              const CircleAvatar(radius: 38, backgroundColor: AppColors.okSoft, child: Icon(Icons.check_rounded, size: 52, color: AppColors.okDark)),
               const SizedBox(height: 16),
               Text(widget.savedOffline ? 'Saved on this phone' : 'Checkpoint verified', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
               const SizedBox(height: 6),

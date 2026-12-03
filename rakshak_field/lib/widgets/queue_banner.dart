@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../offline/scan_queue.dart';
+import '../theme/app_theme.dart';
 
 /// Orange bar: scans saved on the phone that are still waiting for internet. Red bar: scans the server rejected.
 /// Disappears by itself once everything is uploaded. Tap: retry now (orange) / see the reason (red).
@@ -70,7 +71,7 @@ class QueueBanner extends StatelessWidget {
         if (p == 0 && f == 0) return const SizedBox.shrink();
         final bad = f > 0;
         return Material(
-          color: bad ? Colors.red.shade700 : Colors.orange.shade800,
+          color: bad ? AppColors.danger : AppColors.warnDark,
           child: InkWell(
             onTap: () => bad ? _showFailed(context) : q.flush(),
             child: Container(

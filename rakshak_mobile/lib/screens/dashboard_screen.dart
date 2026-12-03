@@ -208,14 +208,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(targetState ? 'Shift Started and logged online.' : 'Shift Ended and logged online.'),
-          backgroundColor: targetState ? Colors.green.shade700 : Colors.orange.shade800,
+          backgroundColor: targetState ? AppColors.ok : AppColors.warnDark,
         ),
       );
     } else {
       messenger.showSnackBar(
         SnackBar(
           content: Text('Shift ${targetState ? 'started' : 'ended'} on this device only. Server: ${outcome.describe}'),
-          backgroundColor: Colors.red.shade900,
+          backgroundColor: AppColors.dangerDark,
         ),
       );
     }
@@ -276,7 +276,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.qr_code_scanner,
           title: 'Scan Checkpoint',
           subtitle: 'QR verification',
-          color: const Color(0xFF2563EB),
+          color: AppColors.brand,
           onTap: () async {
             final result = await Navigator.push(
               context,
@@ -292,7 +292,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.map_outlined,
           title: 'Patrol Route',
           subtitle: 'Assigned stops',
-          color: const Color(0xFF0D9488),
+          color: AppColors.ok,
           onTap: () {
             Navigator.push(context, MaterialPageRoute(builder: (context) => const PatrolRouteScreen()));
           },
@@ -302,7 +302,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.warning_amber_rounded,
           title: 'Report Incident',
           subtitle: 'Log security issue',
-          color: const Color(0xFFDC2626),
+          color: AppColors.danger,
           onTap: _navigateToReportIncident,
         ),
       if (canViewTickets)
@@ -310,7 +310,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.assignment_outlined,
           title: 'Incident Tickets',
           subtitle: 'Active & resolved',
-          color: const Color(0xFFE11D48),
+          color: AppColors.danger,
           onTap: _navigateToIncidentList,
         ),
       if (canActivityLog)
@@ -318,7 +318,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           icon: Icons.history,
           title: 'Activity Log',
           subtitle: 'Recent scans',
-          color: const Color(0xFF475569),
+          color: AppColors.inkSoft,
           onTap: () {
             Navigator.push(context, MaterialPageRoute(builder: (context) => const ActivityLogScreen()));
           },
@@ -433,7 +433,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          colors: on ? const [Color(0xFF047857), Color(0xFF065F46)] : const [AppColors.brand, AppColors.brandDark],
+          colors: on ? const [AppColors.okDark, AppColors.okDark] : const [AppColors.brand, AppColors.brandDark],
           begin: Alignment.topLeft, end: Alignment.bottomRight,
         ),
         borderRadius: BorderRadius.circular(24),
@@ -523,7 +523,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
             const SizedBox(height: 2),
-            Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, color: AppColors.inkSoft)),
+            Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, color: AppColors.inkSoft)),
           ]),
         ],
       ),

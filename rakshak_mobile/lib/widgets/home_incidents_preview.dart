@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../services/incident_service.dart';
 import '../screens/incident_list_screen.dart';
 import '../screens/incident_thread_screen.dart';
+import '../theme/app_theme.dart';
 
 class HomeIncidentsPreview extends StatefulWidget {
   final String guardId;
@@ -93,13 +94,13 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
   Color _getPriorityColor(String priority) {
     switch (priority.toUpperCase()) {
       case 'P1':
-        return const Color(0xFFDC2626);
+        return AppColors.danger;
       case 'P2':
-        return const Color(0xFFEA580C);
+        return AppColors.warn;
       case 'P3':
-        return const Color(0xFF2563EB);
+        return AppColors.brand;
       default:
-        return const Color(0xFF475569);
+        return AppColors.inkSoft;
     }
   }
 
@@ -111,7 +112,7 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
         decoration: BoxDecoration(
           color: Colors.white,
           borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: const Color(0xFFE2E8F0)),
+          border: Border.all(color: AppColors.line),
         ),
         child: const Center(
           child: SizedBox(
@@ -136,7 +137,7 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
-                    color: Color(0xFF0F172A),
+                    color: AppColors.ink,
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -145,18 +146,18 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                       const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                   decoration: BoxDecoration(
                     color: totalActiveCount > 0
-                        ? const Color(0xFFFEE2E2)
-                        : const Color(0xFFE2E8F0),
+                        ? AppColors.dangerSoft
+                        : AppColors.line,
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
                     '$totalActiveCount',
                     style: TextStyle(
-                      fontSize: 11,
+                      fontSize: 12,
                       fontWeight: FontWeight.w800,
                       color: totalActiveCount > 0
-                          ? const Color(0xFFB91C1C)
-                          : const Color(0xFF475569),
+                          ? AppColors.dangerDark
+                          : AppColors.inkSoft,
                     ),
                   ),
                 ),
@@ -177,13 +178,12 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
               },
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                minimumSize: Size.zero,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                minimumSize: const Size(48, 48),
               ),
               icon: const Text(
                 'View All',
                 style: TextStyle(
-                  color: Color(0xFF1E3A8A),
+                  color: AppColors.brandDark,
                   fontWeight: FontWeight.w700,
                   fontSize: 13,
                 ),
@@ -191,7 +191,7 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
               label: const Icon(
                 Icons.arrow_forward_ios,
                 size: 12,
-                color: Color(0xFF1E3A8A),
+                color: AppColors.brandDark,
               ),
             ),
           ],
@@ -203,19 +203,19 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
             decoration: BoxDecoration(
               color: Colors.white,
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFFE2E8F0)),
+              border: Border.all(color: AppColors.line),
             ),
             child: Row(
               children: [
                 Container(
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: const Color(0xFFECFDF5),
+                    color: AppColors.okSoft,
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: const Icon(
                     Icons.verified_user_outlined,
-                    color: Color(0xFF059669),
+                    color: AppColors.ok,
                     size: 20,
                   ),
                 ),
@@ -229,14 +229,14 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
                           fontSize: 13,
-                          color: Color(0xFF0F172A),
+                          color: AppColors.ink,
                         ),
                       ),
                       SizedBox(height: 2),
                       Text(
                         'No active security incidents assigned to you right now.',
                         style: TextStyle(
-                          color: Color(0xFF64748B),
+                          color: AppColors.inkMid,
                           fontSize: 12,
                         ),
                       ),
@@ -290,7 +290,7 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                      border: Border.all(color: AppColors.line),
                       boxShadow: [
                         BoxShadow(
                           color: Colors.black.withValues(alpha: 0.02),
@@ -335,7 +335,7 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                                       vertical: 2,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: const Color(0xFFF1F5F9),
+                                      color: AppColors.surfaceAlt,
                                       borderRadius: BorderRadius.circular(5),
                                     ),
                                     child: Text(
@@ -343,8 +343,8 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                                       style: const TextStyle(
                                         fontFamily: 'monospace',
                                         fontWeight: FontWeight.w800,
-                                        fontSize: 10,
-                                        color: Color(0xFF1E3A8A),
+                                        fontSize: 12,
+                                        color: AppColors.brandDark,
                                       ),
                                     ),
                                   ),
@@ -355,17 +355,17 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
-                                        fontSize: 11,
+                                        fontSize: 12,
                                         fontWeight: FontWeight.w600,
-                                        color: Color(0xFF64748B),
+                                        color: AppColors.inkMid,
                                       ),
                                     ),
                                   ),
                                   Text(
                                     timeAgo,
                                     style: const TextStyle(
-                                      fontSize: 11,
-                                      color: Color(0xFF94A3B8),
+                                      fontSize: 12,
+                                      color: AppColors.inkMute,
                                       fontWeight: FontWeight.w600,
                                     ),
                                   ),
@@ -379,15 +379,15 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                                 style: const TextStyle(
                                   fontWeight: FontWeight.w800,
                                   fontSize: 14,
-                                  color: Color(0xFF0F172A),
+                                  color: AppColors.ink,
                                 ),
                               ),
                               const SizedBox(height: 4),
                               Row(
                                 children: [
-                                  const Icon(Icons.factory_outlined, size: 13, color: Color(0xFF059669)),
+                                  const Icon(Icons.factory_outlined, size: 13, color: AppColors.ok),
                                   const SizedBox(width: 4),
-                                  Expanded(child: Text(plantName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF059669)))),
+                                  Expanded(child: Text(plantName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.ok))),
                                 ],
                               ),
                             ],
@@ -396,7 +396,7 @@ class _HomeIncidentsPreviewState extends State<HomeIncidentsPreview> {
                         const SizedBox(width: 8),
                         const Icon(
                           Icons.chevron_right_rounded,
-                          color: Color(0xFF94A3B8),
+                          color: AppColors.inkMute,
                           size: 20,
                         ),
                       ],

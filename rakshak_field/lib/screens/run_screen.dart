@@ -19,6 +19,7 @@ import 'camera_capture_screen.dart';
 import 'completed_screen.dart';
 import 'incident_screen.dart';
 import 'scanner_screen.dart';
+import '../theme/app_theme.dart';
 
 /// One patrol run: scan every checkpoint's real QR code, with pause / end controls.
 /// Progress is shared: checkpoints scanned by another guard in this round are already ticked.
@@ -503,7 +504,7 @@ class _RunScreenState extends State<RunScreen> {
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Keep going')),
             FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: Colors.red.shade600),
+              style: FilledButton.styleFrom(backgroundColor: AppColors.danger),
               onPressed: () => Navigator.pop(ctx, _EndChoice(reason, note.text.trim())),
               child: const Text('End route'),
             ),
@@ -567,8 +568,8 @@ class _RunScreenState extends State<RunScreen> {
               padding: const EdgeInsets.only(right: 4),
               child: TextButton.icon(
                 style: TextButton.styleFrom(
-                  foregroundColor: Colors.red.shade700,
-                  backgroundColor: Colors.red.shade50,
+                  foregroundColor: AppColors.danger,
+                  backgroundColor: AppColors.dangerSoft,
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 ),
                 onPressed: () {
@@ -579,7 +580,7 @@ class _RunScreenState extends State<RunScreen> {
                   );
                 },
                 icon: const Icon(Icons.report_problem_rounded, size: 18),
-                label: const Text('Report', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5)),
+                label: const Text('Report', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
               ),
             ),
           if (!_starting && _error == null)
@@ -618,28 +619,28 @@ class _RunScreenState extends State<RunScreen> {
                     if (notice != null)
                       Container(
                         width: double.infinity,
-                        color: Colors.amber.shade100,
+                        color: AppColors.warnSoft,
                         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                         child: Row(
                           children: [
-                            Icon(Icons.schedule, color: Colors.amber.shade900, size: 20),
+                            Icon(Icons.schedule, color: AppColors.warnDark, size: 20),
                             const SizedBox(width: 10),
-                            Expanded(child: Text(notice, style: TextStyle(color: Colors.amber.shade900, fontSize: 13))),
+                            Expanded(child: Text(notice, style: TextStyle(color: AppColors.warnDark, fontSize: 13))),
                           ],
                         ),
                       ),
                     if (_paused)
                       Container(
                         width: double.infinity,
-                        color: Colors.blue.shade50,
+                        color: AppColors.brandSoft,
                         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                         child: Row(
                           children: [
-                            Icon(Icons.pause_circle, color: Colors.blue.shade700),
+                            Icon(Icons.pause_circle, color: AppColors.brand),
                             const SizedBox(width: 10),
                             Expanded(
                               child: Text('Route paused. Scanning is off until you resume.',
-                                  style: TextStyle(color: Colors.blue.shade800, fontWeight: FontWeight.w600)),
+                                  style: TextStyle(color: AppColors.brandDark, fontWeight: FontWeight.w600)),
                             ),
                           ],
                         ),
@@ -669,20 +670,20 @@ class _RunScreenState extends State<RunScreen> {
                           final at = fmtTime(cp['scanned_at']?.toString());
                           return Container(
                             decoration: BoxDecoration(
-                              color: ok ? Colors.green.shade50 : Colors.white,
+                              color: ok ? AppColors.okSoft : Colors.white,
                               borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: ok ? Colors.green.shade200 : Colors.grey.shade200),
+                              border: Border.all(color: ok ? AppColors.okSoft : AppColors.line),
                             ),
                             child: ListTile(
                               leading: CircleAvatar(
                                 radius: 16,
-                                backgroundColor: ok ? Colors.green.shade700 : Colors.blueGrey.shade100,
+                                backgroundColor: ok ? AppColors.ok : AppColors.line,
                                 child: ok
                                     ? const Icon(Icons.check, color: Colors.white, size: 18)
                                     : Text(
                                         '${i + 1}',
                                         style: TextStyle(
-                                          color: Colors.blueGrey.shade900,
+                                          color: AppColors.ink,
                                           fontWeight: FontWeight.w800,
                                           fontSize: 13,
                                         ),
@@ -727,7 +728,7 @@ class _RunScreenState extends State<RunScreen> {
                                 Expanded(
                                   child: OutlinedButton.icon(
                                     onPressed: _busy ? null : _end,
-                                    style: OutlinedButton.styleFrom(foregroundColor: Colors.red.shade700),
+                                    style: OutlinedButton.styleFrom(foregroundColor: AppColors.danger),
                                     icon: const Icon(Icons.stop_circle_outlined),
                                     label: const Text('End route'),
                                   ),

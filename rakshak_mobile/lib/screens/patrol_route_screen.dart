@@ -11,6 +11,7 @@ import '../config/api_config.dart';
 import 'locked_camera_screen.dart';
 import '../widgets/scan_success.dart';
 import '../geofence/geofence_core.dart';
+import '../theme/app_theme.dart';
 
 class PatrolRouteScreen extends StatefulWidget {
   const PatrolRouteScreen({super.key});
@@ -365,7 +366,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
           title: Row(
             children: [
               Icon(Icons.warning_amber_rounded,
-                  color: Colors.orange.shade800, size: 28),
+                  color: AppColors.warnDark, size: 28),
               const SizedBox(width: 8),
               const Expanded(
                 child: Text(
@@ -383,14 +384,14 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: Colors.red.shade50,
+                  color: AppColors.dangerSoft,
                   borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: Colors.red.shade200),
+                  border: Border.all(color: AppColors.dangerSoft),
                 ),
                 child: Text(
                   'You are ${distanceMeters.round()} meters away from "$checkpointName" (Allowed range: ${_maxAllowedDistanceMeters.round()}m).',
                   style: TextStyle(
-                    color: Colors.red.shade900,
+                    color: AppColors.dangerDark,
                     fontWeight: FontWeight.bold,
                     fontSize: 13,
                   ),
@@ -420,7 +421,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
             ),
             ElevatedButton(
               style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.orange.shade800,
+                backgroundColor: AppColors.warnDark,
                 foregroundColor: Colors.white,
               ),
               onPressed: () => Navigator.pop(ctx, true),
@@ -569,7 +570,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             duration: const Duration(seconds: 4),
-            backgroundColor: Colors.green.shade800,
+            backgroundColor: AppColors.okDark,
             content: Text(
               'Stop #${stopIndex + 1} Done! Next unlocked: Stop #${stopIndex + 2} ($nextName)',
             ),
@@ -600,7 +601,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: const Row(
           children: [
-            Icon(Icons.check_circle, color: Colors.green, size: 28),
+            Icon(Icons.check_circle, color: AppColors.ok, size: 28),
             SizedBox(width: 8),
             Text('Patrol Complete',
                 style: TextStyle(fontWeight: FontWeight.bold)),
@@ -612,7 +613,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
         actions: [
           ElevatedButton(
             style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF1E3A8A),
+              backgroundColor: AppColors.brandDark,
               foregroundColor: Colors.white,
             ),
             onPressed: () => Navigator.pop(ctx),
@@ -643,11 +644,11 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
     final isRoundFinished = totalStops > 0 && verifiedCount == totalStops;
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF8FAFC),
+      backgroundColor: AppColors.bg,
       appBar: AppBar(
         title: const Text('Patrol Routes',
             style: TextStyle(fontWeight: FontWeight.bold)),
-        backgroundColor: const Color(0xFF1E3A8A),
+        backgroundColor: AppColors.brandDark,
         foregroundColor: Colors.white,
         elevation: 0,
         actions: [
@@ -660,7 +661,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
       ),
       body: _isLoading
           ? const Center(
-              child: CircularProgressIndicator(color: Color(0xFF1E3A8A)))
+              child: CircularProgressIndicator(color: AppColors.brandDark))
           : Column(
               children: [
                 if (_isLiveTracking)
@@ -668,7 +669,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                     width: double.infinity,
                     padding: const EdgeInsets.symmetric(
                         horizontal: 16, vertical: 10),
-                    color: Colors.green.shade800,
+                    color: AppColors.okDark,
                     child: Row(
                       children: [
                         const Icon(Icons.my_location,
@@ -691,7 +692,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                 if (_assignedRoutes.length > 1)
                   Container(
                     width: double.infinity,
-                    color: const Color(0xFF0F172A),
+                    color: AppColors.ink,
                     padding: const EdgeInsets.symmetric(
                         horizontal: 12, vertical: 12),
                     child: SingleChildScrollView(
@@ -717,13 +718,13 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                                     horizontal: 14, vertical: 9),
                                 decoration: BoxDecoration(
                                   color: isSelected
-                                      ? const Color(0xFF2563EB)
-                                      : const Color(0xFF1E293B),
+                                      ? AppColors.brand
+                                      : AppColors.ink,
                                   borderRadius: BorderRadius.circular(10),
                                   border: Border.all(
                                     color: isSelected
                                         ? Colors.white
-                                        : const Color(0xFF475569),
+                                        : AppColors.inkSoft,
                                     width: isSelected ? 1.5 : 1,
                                   ),
                                 ),
@@ -737,7 +738,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                                       size: 15,
                                       color: isSelected
                                           ? Colors.white
-                                          : const Color(0xFF94A3B8),
+                                          : AppColors.inkMute,
                                     ),
                                     const SizedBox(width: 6),
                                     Text(
@@ -745,7 +746,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                                       style: TextStyle(
                                         color: isSelected
                                             ? Colors.white
-                                            : const Color(0xFFE2E8F0),
+                                            : AppColors.line,
                                         fontWeight: isSelected
                                             ? FontWeight.bold
                                             : FontWeight.w500,
@@ -766,7 +767,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                   width: double.infinity,
                   padding: const EdgeInsets.all(20),
                   decoration: const BoxDecoration(
-                    color: Color(0xFF1E3A8A),
+                    color: AppColors.brandDark,
                     borderRadius:
                         BorderRadius.vertical(bottom: Radius.circular(24)),
                   ),
@@ -804,7 +805,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                               label: const Text(
                                 'Reset Run',
                                 style: TextStyle(
-                                    color: Colors.white70, fontSize: 11),
+                                    color: Colors.white70, fontSize: 12),
                               ),
                             ),
                         ],
@@ -842,7 +843,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                               _statusMessage,
                               textAlign: TextAlign.center,
                               style: TextStyle(
-                                  fontSize: 14, color: Colors.grey.shade600),
+                                  fontSize: 14, color: AppColors.inkSoft),
                             ),
                           ),
                         )
@@ -874,14 +875,14 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                               decoration: BoxDecoration(
                                 color: isUnlocked || isDone
                                     ? Colors.white
-                                    : Colors.grey.shade100,
+                                    : AppColors.surfaceAlt,
                                 borderRadius: BorderRadius.circular(14),
                                 border: Border.all(
                                   color: isDone
-                                      ? Colors.green.shade400
+                                      ? AppColors.ok
                                       : isUnlocked
-                                          ? Colors.blue.shade200
-                                          : Colors.grey.shade300,
+                                          ? AppColors.brandSoft
+                                          : AppColors.lineStrong,
                                   width: isDone || isUnlocked ? 1.5 : 1,
                                 ),
                               ),
@@ -890,25 +891,25 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                                   CircleAvatar(
                                     radius: 18,
                                     backgroundColor: isDone
-                                        ? Colors.green.shade50
+                                        ? AppColors.okSoft
                                         : isUnlocked
-                                            ? const Color(0xFF1E3A8A)
+                                            ? AppColors.brandDark
                                                 .withOpacity(0.1)
-                                            : Colors.grey.shade200,
+                                            : AppColors.line,
                                     child: isDone
                                         ? const Icon(Icons.check,
-                                            color: Colors.green, size: 20)
+                                            color: AppColors.ok, size: 20)
                                         : isUnlocked
                                             ? Text(
                                                 '${index + 1}',
                                                 style: const TextStyle(
                                                   fontWeight: FontWeight.bold,
-                                                  color: Color(0xFF1E3A8A),
+                                                  color: AppColors.brandDark,
                                                   fontSize: 13,
                                                 ),
                                               )
                                             : const Icon(Icons.lock_outline,
-                                                color: Colors.grey, size: 16),
+                                                color: AppColors.inkMute, size: 16),
                                   ),
                                   const SizedBox(width: 14),
                                   Expanded(
@@ -921,14 +922,14 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                                               horizontal: 6, vertical: 2),
                                           decoration: BoxDecoration(
                                             color: isDone
-                                                ? Colors.green.shade50
+                                                ? AppColors.okSoft
                                                 : index == 0
-                                                    ? Colors.blue.shade50
+                                                    ? AppColors.brandSoft
                                                     : index ==
                                                             checkpoints.length -
                                                                 1
-                                                        ? Colors.purple.shade50
-                                                        : Colors.grey.shade100,
+                                                        ? AppColors.brandSoft
+                                                        : AppColors.surfaceAlt,
                                             borderRadius:
                                                 BorderRadius.circular(4),
                                           ),
@@ -937,12 +938,12 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                                                 ? 'QR CAPTURED ✓'
                                                 : roleBadge,
                                             style: TextStyle(
-                                              fontSize: 9,
+                                              fontSize: 12,
                                               fontWeight: FontWeight.bold,
                                               color: isDone
-                                                  ? Colors.green.shade800
+                                                  ? AppColors.okDark
                                                   : index == 0
-                                                      ? Colors.blue.shade800
+                                                      ? AppColors.brandDark
                                                       : index ==
                                                               checkpoints
                                                                       .length -
@@ -961,10 +962,10 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                                             fontWeight: FontWeight.bold,
                                             fontSize: 14,
                                             color: isDone
-                                                ? Colors.green.shade800
+                                                ? AppColors.okDark
                                                 : isUnlocked
-                                                    ? const Color(0xFF0F172A)
-                                                    : Colors.grey.shade500,
+                                                    ? AppColors.ink
+                                                    : AppColors.inkMute,
                                           ),
                                         ),
                                         const SizedBox(height: 2),
@@ -975,12 +976,12 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                                                   ? 'Step 1: Scan QR -> Step 2: GPS Check & Selfie'
                                                   : 'Locked — Complete Stop #$index first',
                                           style: TextStyle(
-                                            fontSize: 11,
+                                            fontSize: 12,
                                             color: isDone
-                                                ? Colors.green.shade600
+                                                ? AppColors.ok
                                                 : isUnlocked
-                                                    ? Colors.blueGrey.shade600
-                                                    : Colors.grey.shade400,
+                                                    ? AppColors.inkSoft
+                                                    : AppColors.inkMute,
                                           ),
                                         ),
                                       ],
@@ -990,8 +991,8 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                                     ElevatedButton.icon(
                                       style: ElevatedButton.styleFrom(
                                         backgroundColor: isUnlocked
-                                            ? const Color(0xFF1E3A8A)
-                                            : Colors.grey.shade300,
+                                            ? AppColors.brandDark
+                                            : AppColors.lineStrong,
                                         foregroundColor: Colors.white,
                                         padding: const EdgeInsets.symmetric(
                                             horizontal: 12, vertical: 8),
@@ -1034,11 +1035,11 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                     decoration: const BoxDecoration(
                       color: Colors.white,
                       border:
-                          Border(top: BorderSide(color: Color(0xFFE2E8F0))),
+                          Border(top: BorderSide(color: AppColors.line)),
                     ),
                     child: ElevatedButton.icon(
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.green.shade700,
+                        backgroundColor: AppColors.ok,
                         padding: const EdgeInsets.symmetric(vertical: 14),
                         shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12)),
@@ -1199,7 +1200,7 @@ class _RouteCheckpointQrScannerState extends State<_RouteCheckpointQrScanner> {
                     margin: const EdgeInsets.only(bottom: 12),
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
-                      color: Colors.red.shade800,
+                      color: AppColors.dangerDark,
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Text(

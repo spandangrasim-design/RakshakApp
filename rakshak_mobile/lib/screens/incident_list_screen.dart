@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../services/incident_service.dart';
 import 'incident_report_screen.dart';
 import 'incident_thread_screen.dart';
+import '../theme/app_theme.dart';
 
 class IncidentListScreen extends StatefulWidget {
   final String guardId;
@@ -78,13 +79,13 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
   Color _getPriorityColor(String? priority) {
     switch (priority?.toUpperCase()) {
       case 'P1':
-        return const Color(0xFFDC2626);
+        return AppColors.danger;
       case 'P2':
-        return const Color(0xFFEA580C);
+        return AppColors.warn;
       case 'P3':
-        return const Color(0xFF2563EB);
+        return AppColors.brand;
       default:
-        return const Color(0xFF64748B);
+        return AppColors.inkMid;
     }
   }
 
@@ -93,13 +94,13 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
     return DefaultTabController(
       length: 2,
       child: Scaffold(
-        backgroundColor: const Color(0xFFF8FAFC),
+        backgroundColor: AppColors.bg,
         appBar: AppBar(
           title: const Text(
             'Incident Tickets',
             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
           ),
-          backgroundColor: const Color(0xFF1E3A8A),
+          backgroundColor: AppColors.brandDark,
           foregroundColor: Colors.white,
           elevation: 0,
           bottom: TabBar(
@@ -123,7 +124,7 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
               ),
             ).then((_) => _loadAllIncidents());
           },
-          backgroundColor: const Color(0xFFDC2626),
+          backgroundColor: AppColors.danger,
           foregroundColor: Colors.white,
           icon: const Icon(Icons.add_alert_rounded, size: 18),
           label: const Text(
@@ -154,14 +155,14 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
                   ? Icons.assignment_turned_in_outlined
                   : Icons.inventory_2_outlined,
               size: 56,
-              color: Colors.grey.shade400,
+              color: AppColors.inkMute,
             ),
             const SizedBox(height: 12),
             Text(
               isActive
                   ? 'No active incidents pending.'
                   : 'No resolved incidents yet.',
-              style: TextStyle(color: Colors.grey.shade600, fontSize: 15),
+              style: TextStyle(color: AppColors.inkSoft, fontSize: 15),
             ),
           ],
         ),
@@ -190,7 +191,7 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
             decoration: BoxDecoration(
               color: Colors.white,
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFFE2E8F0)),
+              border: Border.all(color: AppColors.line),
               boxShadow: [
                 BoxShadow(
                   color: Colors.black.withValues(alpha: 0.02),
@@ -249,7 +250,7 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 6, vertical: 2),
                                 decoration: BoxDecoration(
-                                  color: const Color(0xFFF1F5F9),
+                                  color: AppColors.surfaceAlt,
                                   borderRadius: BorderRadius.circular(5),
                                 ),
                                 child: Text(
@@ -257,8 +258,8 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
                                   style: const TextStyle(
                                     fontFamily: 'monospace',
                                     fontWeight: FontWeight.w800,
-                                    fontSize: 11,
-                                    color: Color(0xFF1E3A8A),
+                                    fontSize: 12,
+                                    color: AppColors.brandDark,
                                   ),
                                 ),
                               ),
@@ -267,18 +268,18 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
                                     horizontal: 8, vertical: 2),
                                 decoration: BoxDecoration(
                                   color: status == 'RESOLVED'
-                                      ? Colors.green.shade50
-                                      : Colors.amber.shade50,
+                                      ? AppColors.okSoft
+                                      : AppColors.warnSoft,
                                   borderRadius: BorderRadius.circular(6),
                                 ),
                                 child: Text(
                                   status,
                                   style: TextStyle(
-                                    fontSize: 10,
+                                    fontSize: 12,
                                     fontWeight: FontWeight.bold,
                                     color: status == 'RESOLVED'
-                                        ? Colors.green.shade700
-                                        : Colors.amber.shade900,
+                                        ? AppColors.ok
+                                        : AppColors.warnDark,
                                   ),
                                 ),
                               ),
@@ -293,7 +294,7 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
                             style: const TextStyle(
                               fontWeight: FontWeight.w800,
                               fontSize: 15,
-                              color: Color(0xFF0F172A),
+                              color: AppColors.ink,
                             ),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -304,22 +305,22 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                                color: Color(0xFF64748B), fontSize: 12),
+                                color: AppColors.inkMid, fontSize: 12),
                           ),
                           const SizedBox(height: 8),
                           Row(
                             children: [
-                              const Icon(Icons.factory_outlined, size: 13, color: Color(0xFF059669)),
+                              const Icon(Icons.factory_outlined, size: 13, color: AppColors.ok),
                               const SizedBox(width: 4),
-                              Expanded(child: Text(plantName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Color(0xFF059669), fontWeight: FontWeight.w700, fontSize: 11))),
+                              Expanded(child: Text(plantName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: AppColors.ok, fontWeight: FontWeight.w700, fontSize: 12))),
                               if (photoUrl != null && photoUrl.isNotEmpty) ...[
                                 const Icon(Icons.photo_camera,
-                                    size: 12, color: Colors.blue),
+                                    size: 12, color: AppColors.brand),
                                 const SizedBox(width: 3),
                                 const Text('Photo',
                                     style: TextStyle(
-                                        color: Colors.blue,
-                                        fontSize: 11,
+                                        color: AppColors.brand,
+                                        fontSize: 12,
                                         fontWeight: FontWeight.w600)),
                               ]
                             ],
@@ -327,7 +328,7 @@ class _IncidentListScreenState extends State<IncidentListScreen> {
                         ],
                       ),
                     ),
-                    const Icon(Icons.chevron_right, color: Color(0xFF94A3B8)),
+                    const Icon(Icons.chevron_right, color: AppColors.inkMute),
                   ],
                 ),
               ),

@@ -122,7 +122,7 @@ class _RoutesScreenState extends State<RoutesScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(Session.industry.isEmpty ? 'Routes' : Session.industry, maxLines: 1, overflow: TextOverflow.ellipsis),
-            Text(Session.name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: AppColors.inkSoft)),
+            Text(Session.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: AppColors.inkSoft)),
           ],
         ),
         actions: [
@@ -231,7 +231,7 @@ class _RouteCard extends StatelessWidget {
       case 'PAUSED':
         color = AppColors.brand; label = 'Paused'; icon = Icons.pause_circle; break;
       case 'PARTIAL':
-        color = const Color(0xFFEA580C); label = 'Partly done'; icon = Icons.timelapse; break;
+        color = AppColors.warn; label = 'Partly done'; icon = Icons.timelapse; break;
       default:
         color = AppColors.inkSoft; label = 'Not started'; icon = Icons.radio_button_unchecked;
     }
@@ -276,7 +276,7 @@ class _RouteCard extends StatelessWidget {
                     style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
                 const SizedBox(height: 2),
                 Text(detail, maxLines: 1, overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12.5, color: AppColors.inkSoft)),
+                    style: const TextStyle(fontSize: 13, color: AppColors.inkSoft)),
               ]),
             ),
             const SizedBox(width: 8),
@@ -291,7 +291,7 @@ class _RouteCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 10),
-              Text('$done/$total', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5, color: AppColors.inkSoft)),
+              Text('$done/$total', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: AppColors.inkSoft)),
             ]),
         ],
       ),

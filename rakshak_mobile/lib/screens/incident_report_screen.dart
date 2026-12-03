@@ -13,6 +13,7 @@ import '../services/api_client.dart';
 import '../services/incident_service.dart';
 import '../services/local_db_service.dart';
 import '../services/sync_service.dart';
+import '../theme/app_theme.dart';
 
 class IncidentReportScreen extends StatefulWidget {
   const IncidentReportScreen({super.key});
@@ -69,7 +70,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       'sub': 'Intruder, Fire, Medical',
       'impact': '1 - High',
       'urgency': '1 - High',
-      'color': const Color(0xFFDC2626),
+      'color': AppColors.danger,
     },
     {
       'code': 'P2',
@@ -77,7 +78,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       'sub': 'Breach, Vandalism',
       'impact': '1 - High',
       'urgency': '2 - Medium',
-      'color': const Color(0xFFEA580C),
+      'color': AppColors.warn,
     },
     {
       'code': 'P3',
@@ -85,7 +86,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       'sub': 'Suspicious Activity',
       'impact': '2 - Medium',
       'urgency': '2 - Medium',
-      'color': const Color(0xFF2563EB),
+      'color': AppColors.brand,
     },
     {
       'code': 'P4',
@@ -93,7 +94,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       'sub': 'Maintenance / Light',
       'impact': '3 - Low',
       'urgency': '3 - Low',
-      'color': const Color(0xFF475569),
+      'color': AppColors.inkSoft,
     },
   ];
 
@@ -218,7 +219,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
     if (outcome.ok) {
       _showSnack(
         'Incident reported and routed to the selected plant.',
-        Colors.green.shade700,
+        AppColors.ok,
       );
       if (mounted) Navigator.pop(context, true);
       return;
@@ -253,7 +254,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       case ApiFailure.none:
         _showSnack(
           'Server rejected the report (${outcome.describe})',
-          Colors.red.shade700,
+          AppColors.danger,
           seconds: 8,
         );
         if (mounted) setState(() => _isSubmitting = false);
@@ -275,7 +276,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
     if (_selectedPriority == 'P1') {
       await _showP1EmergencyModal(p1Reason);
     } else {
-      _showSnack(toast, Colors.orange.shade800, seconds: 6);
+      _showSnack(toast, AppColors.warnDark, seconds: 6);
       if (mounted) Navigator.pop(context, true);
     }
   }
@@ -286,7 +287,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       barrierDismissible: false,
       builder: (BuildContext dialogContext) {
         return AlertDialog(
-          backgroundColor: Colors.red.shade700,
+          backgroundColor: AppColors.danger,
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
           title: const Row(
@@ -307,7 +308,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
             ElevatedButton(
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.white,
-                foregroundColor: Colors.red.shade700,
+                foregroundColor: AppColors.danger,
               ),
               onPressed: () {
                 Navigator.of(dialogContext).pop();
@@ -332,13 +333,13 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFFF8FAFC),
+      backgroundColor: AppColors.bg,
       appBar: AppBar(
         title: const Text(
           'Report Security Incident',
           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
         ),
-        backgroundColor: const Color(0xFF0F172A),
+        backgroundColor: AppColors.ink,
         foregroundColor: Colors.white,
       ),
       body: SingleChildScrollView(
@@ -353,7 +354,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
               style: TextStyle(
                 fontWeight: FontWeight.w800,
                 fontSize: 14,
-                color: Color(0xFF0F172A),
+                color: AppColors.ink,
               ),
             ),
             const SizedBox(height: 10),
@@ -385,7 +386,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                           : Colors.white,
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(
-                        color: isSelected ? color : const Color(0xFFE2E8F0),
+                        color: isSelected ? color : AppColors.line,
                         width: isSelected ? 2 : 1,
                       ),
                     ),
@@ -411,7 +412,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                                 fontSize: 13,
                                 color: isSelected
                                     ? color
-                                    : const Color(0xFF0F172A),
+                                    : AppColors.ink,
                               ),
                             ),
                           ],
@@ -422,8 +423,8 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            fontSize: 11,
-                            color: Color(0xFF64748B),
+                            fontSize: 12,
+                            color: AppColors.inkMid,
                           ),
                         ),
                       ],
@@ -448,7 +449,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                         style: TextStyle(
                           fontWeight: FontWeight.w800,
                           fontSize: 13,
-                          color: Color(0xFF0F172A),
+                          color: AppColors.ink,
                         ),
                       ),
                       const SizedBox(height: 6),
@@ -456,7 +457,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         decoration: BoxDecoration(
                           color: Colors.white,
-                          border: Border.all(color: const Color(0xFFCBD5E1)),
+                          border: Border.all(color: AppColors.lineStrong),
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: DropdownButtonHideUnderline(
@@ -466,7 +467,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                             style: const TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w600,
-                              color: Color(0xFF0F172A),
+                              color: AppColors.ink,
                             ),
                             items: _categories
                                 .map((c) => DropdownMenuItem(
@@ -498,7 +499,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
               style: TextStyle(
                 fontWeight: FontWeight.w800,
                 fontSize: 14,
-                color: Color(0xFF0F172A),
+                color: AppColors.ink,
               ),
             ),
             const SizedBox(height: 8),
@@ -511,21 +512,21 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                     padding: const EdgeInsets.only(right: 8.0),
                     child: ActionChip(
                       backgroundColor: active
-                          ? const Color(0xFF1E3A8A)
+                          ? AppColors.brandDark
                           : Colors.white,
                       side: BorderSide(
                         color: active
-                            ? const Color(0xFF1E3A8A)
-                            : const Color(0xFFCBD5E1),
+                            ? AppColors.brandDark
+                            : AppColors.lineStrong,
                       ),
                       label: Text(
                         tpl,
                         style: TextStyle(
-                          fontSize: 11,
+                          fontSize: 12,
                           fontWeight: FontWeight.w700,
                           color: active
                               ? Colors.white
-                              : const Color(0xFF334155),
+                              : AppColors.inkSoft,
                         ),
                       ),
                       onPressed: () {
@@ -549,11 +550,11 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: Color(0xFFCBD5E1)),
+                  borderSide: const BorderSide(color: AppColors.lineStrong),
                 ),
                 enabledBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: Color(0xFFCBD5E1)),
+                  borderSide: const BorderSide(color: AppColors.lineStrong),
                 ),
               ),
             ),
@@ -566,7 +567,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
               style: TextStyle(
                 fontWeight: FontWeight.w800,
                 fontSize: 14,
-                color: Color(0xFF0F172A),
+                color: AppColors.ink,
               ),
             ),
             const SizedBox(height: 8),
@@ -580,11 +581,11 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                 fillColor: Colors.white,
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: Color(0xFFCBD5E1)),
+                  borderSide: const BorderSide(color: AppColors.lineStrong),
                 ),
                 enabledBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: Color(0xFFCBD5E1)),
+                  borderSide: const BorderSide(color: AppColors.lineStrong),
                 ),
               ),
             ),
@@ -598,7 +599,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
               style: TextStyle(
                 fontWeight: FontWeight.w800,
                 fontSize: 14,
-                color: Color(0xFF0F172A),
+                color: AppColors.ink,
               ),
             ),
             const SizedBox(height: 8),
@@ -607,7 +608,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                 decoration: BoxDecoration(
                   color: Colors.white,
                   borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: const Color(0xFF10B981), width: 1.5),
+                  border: Border.all(color: AppColors.ok, width: 1.5),
                 ),
                 child: Column(
                   children: [
@@ -630,14 +631,14 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                           const Row(
                             children: [
                               Icon(Icons.check_circle,
-                                  color: Color(0xFF059669), size: 18),
+                                  color: AppColors.ok, size: 18),
                               SizedBox(width: 6),
                               Text(
                                 'Evidence Photo Attached',
                                 style: TextStyle(
                                   fontWeight: FontWeight.w700,
                                   fontSize: 12,
-                                  color: Color(0xFF059669),
+                                  color: AppColors.ok,
                                 ),
                               ),
                             ],
@@ -663,20 +664,20 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                   decoration: BoxDecoration(
                     color: Colors.white,
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: const Color(0xFFCBD5E1)),
+                    border: Border.all(color: AppColors.lineStrong),
                   ),
                   child: const Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       Icon(Icons.add_a_photo_outlined,
-                          size: 32, color: Color(0xFF2563EB)),
+                          size: 32, color: AppColors.brand),
                       SizedBox(height: 8),
                       Text(
                         'Tap to Capture Evidence Photo',
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
                           fontSize: 13,
-                          color: Color(0xFF1E293B),
+                          color: AppColors.ink,
                         ),
                       ),
                     ],
@@ -689,7 +690,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
             ElevatedButton.icon(
               onPressed: _isSubmitting ? null : _submitIncident,
               style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFFDC2626),
+                backgroundColor: AppColors.danger,
                 foregroundColor: Colors.white,
                 padding: const EdgeInsets.symmetric(vertical: 16),
                 shape: RoundedRectangleBorder(
