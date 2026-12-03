@@ -199,8 +199,9 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
   Future<void> _startLivePatrolSession(
       String roundId, double startLat, double startLng) async {
     try {
-      double initLat = startLat;
-      double initLng = startLng;
+      // Never use the QR code's coordinates as the guard's position: without a real GPS fix, send none.
+      double? initLat;
+      double? initLng;
 
       try {
         final pos = await Geolocator.getCurrentPosition(
@@ -218,8 +219,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
         },
         body: jsonEncode({
           'round_id': roundId,
-          'lat': initLat,
-          'lng': initLng,
+          if (initLat != null && initLng != null) ...{'lat': initLat, 'lng': initLng},
         }),
       );
 

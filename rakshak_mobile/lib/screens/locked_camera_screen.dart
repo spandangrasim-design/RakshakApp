@@ -231,14 +231,46 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
           await TokenStore.read();
       final clientScanId = const Uuid().v4();
 
+      // Never invent the guard's position: without a real GPS fix the scan cannot be proven, so it is not sent.
+      var guardPos = _guardPosition;
+      if (guardPos == null) {
+        try {
+          guardPos = await Geolocator.getCurrentPosition(
+            desiredAccuracy: LocationAccuracy.high,
+            timeLimit: const Duration(seconds: 8),
+          );
+          _guardPosition = guardPos;
+        } catch (_) {}
+      }
+      if (guardPos == null) {
+        _showSnack('Location is not available. Turn on GPS, wait a few seconds and try again.', Colors.red, seconds: 5);
+        return;
+      }
+
+      // Never invent the guard's position: without a real GPS fix the scan cannot be proven, so it is not sent.
+      var guardPos = _guardPosition;
+      if (guardPos == null) {
+        try {
+          guardPos = await Geolocator.getCurrentPosition(
+            desiredAccuracy: LocationAccuracy.high,
+            timeLimit: const Duration(seconds: 8),
+          );
+          _guardPosition = guardPos;
+        } catch (_) {}
+      }
+      if (guardPos == null) {
+        _showSnack('Location is not available. Turn on GPS, wait a few seconds and try again.', Colors.red, seconds: 5);
+        return;
+      }
+
       final payload = <String, dynamic>{
         'client_scan_id': clientScanId,
         'checkpoint_id': widget.checkpointId,
         'qr_lat': widget.expectedLat.toString(),
         'qr_lng': widget.expectedLng.toString(),
         'signature': widget.signature,
-        'guard_lat': _guardPosition?.latitude ?? widget.expectedLat,
-        'guard_lng': _guardPosition?.longitude ?? widget.expectedLng,
+        'guard_lat': guardPos.latitude,
+        'guard_lng': guardPos.longitude,
         'uptime_seconds': uptime.inSeconds,
         'selfie_url': _selfieBase64,
         'location_photo_url': _locationBase64,
