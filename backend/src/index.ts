@@ -429,6 +429,7 @@ const MASK = '********'
 /** Which keys may this tenant even see or write? Unpurchased channel keys do not exist for them. */
 function configKeyAllowed(key: string, f: ReturnType<typeof normalizeTenantFeatures>): boolean {
   if (key === 'GUARD_EXTENDED_PROFILES') return false // legacy global blob, never exposed
+  if (key === 'DAILY_REPORT_SHIFTS') return f.module_patrol.allow_daily_reports || f.module_patrol.allow_shift_timing // PHASE13_SHIFT_DEFINE
   if (key.startsWith('DAILY_REPORT_')) return f.module_patrol.allow_daily_reports
   if (key === 'RENEW_ON_NEW_GUARD') return f.module_patrol.allow_guest_enrollment
   const ch = f.module_integrations.channels

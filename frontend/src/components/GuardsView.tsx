@@ -107,7 +107,10 @@ export const GuardsView: React.FC = () => {
   const [rounds, setRounds] = useState<RoundItem[]>([]);
   const [plants, setPlants] = useState<PlantItem[]>([]);
   // PHASE13_SHIFT_SWITCH: shift names come from Daily Reports settings; box only shows when the industry has it switched on
-  const [shiftNames, setShiftNames] = useState<string[]>([]);
+  const [shiftDefs, setShiftDefs] = useState<{ name: string; start: string; end: string }[]>([]); // PHASE13_SHIFT_DEFINE
+  const [showShiftModal, setShowShiftModal] = useState(false);
+  const [shiftDraft, setShiftDraft] = useState<{ name: string; start: string; end: string }[]>([]);
+  const [savingShifts, setSavingShifts] = useState(false);
   const [plantAssignmentGuard, setPlantAssignmentGuard] = useState<Guard | null>(null);
   const [selectedPlantNames, setSelectedPlantNames] = useState<string[]>([]);
   const [savingPlantAssignment, setSavingPlantAssignment] = useState(false);
@@ -222,10 +225,10 @@ export const GuardsView: React.FC = () => {
         const cfgData = await cfgRes.json();
         const row = (cfgData.configs || []).find((r: any) => r.key_name === 'DAILY_REPORT_SHIFTS');
         const list = row ? JSON.parse(row.key_value || '[]') : [];
-        setShiftNames(
+        setShiftDefs(
           (Array.isArray(list) ? list : [])
             .filter((x: any) => x && x.name && x.start && x.end)
-            .map((x: any) => `${x.name} (${x.start} - ${x.end})`)
+            .map((x: any) => ({ name: String(x.name), start: String(x.start), end: String(x.end) }))
         );
       } catch { /* falls back to Morning / Evening / Night */ }
 
@@ -336,7 +339,7 @@ export const GuardsView: React.FC = () => {
         password: newGuard.password,
         role: newGuard.role,
         site_location: newGuard.assigned_plants.length ? newGuard.assigned_plants.join(', ') : newGuard.site_location,
-        ...(shiftsOn ? { shift_timing: newGuard.shift_timing } : {}),
+        ...(shiftsOn ? { shift_timing: (() => { const defs = shiftDefs.length ? shiftDefs : DEFAULT_SHIFTS; const nm = shiftNameOf(newGuard.shift_timing); return defs.some((d) => d.name === nm) ? nm : defs[0].name; })() } : {}),
         assigned_round_ids: newGuard.assigned_round_ids,
         assigned_round_id: newGuard.assigned_round_ids[0] || null,
         tenant_id: resolvedTenantId,
@@ -386,11 +389,50 @@ export const GuardsView: React.FC = () => {
 
   // PHASE13_SHIFT_FLAG_FIX
   const shiftsOn = isSuper || (authModules as any)?.shift_timing === true;
-  const shiftChoices = (current: string): string[] => {
-    const base = shiftNames.length
-      ? shiftNames
-      : ['Morning (06:00 - 14:00)', 'Evening (14:00 - 22:00)', 'Night (22:00 - 06:00)'];
-    return current && !base.includes(current) ? [current, ...base] : base;
+  const DEFAULT_SHIFTS = [
+    { name: 'Morning', start: '06:00', end: '14:00' },
+    { name: 'Evening', start: '14:00', end: '22:00' },
+    { name: 'Night', start: '22:00', end: '06:00' },
+  ];
+  // a person stores just the shift name; older values like "Morning (06:00 - 14:00)" are reduced to "Morning"
+  const shiftNameOf = (v: string) => String(v || '').replace(/\s*\(.*\)\s*$/, '').trim();
+  const shiftOptions = (current: string): { value: string; label: string }[] => {
+    const defs = shiftDefs.length ? shiftDefs : DEFAULT_SHIFTS;
+    const opts = defs.map((d) => ({ value: d.name, label: `${d.name} (${d.start} - ${d.end})` }));
+    const cur = shiftNameOf(current);
+    return cur && !opts.some((o) => o.value === cur) ? [{ value: cur, label: `${cur} (not in the list now)` }, ...opts] : opts;
+  };
+  const openShiftModal = () => {
+    setShiftDraft((shiftDefs.length ? shiftDefs : DEFAULT_SHIFTS).map((d) => ({ ...d })));
+    setShowShiftModal(true);
+  };
+  const saveShifts = async () => {
+    const clean = shiftDraft.map((d) => ({ name: d.name.trim(), start: d.start, end: d.end }));
+    if (clean.some((d) => !d.name || !/^\d{2}:\d{2}$/.test(d.start) || !/^\d{2}:\d{2}$/.test(d.end))) {
+      alert('Every shift needs a name, a start time and an end time.');
+      return;
+    }
+    if (new Set(clean.map((d) => d.name.toLowerCase())).size !== clean.length) {
+      alert('Two shifts have the same name.');
+      return;
+    }
+    setSavingShifts(true);
+    try {
+      const token = authToken || localStorage.getItem('token') || '';
+      const res = await fetch(`${API_BASE_URL}/admin/configs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify([{ key_name: 'DAILY_REPORT_SHIFTS', key_value: JSON.stringify(clean) }]),
+      });
+      const data = await res.json();
+      if (!data.success) throw new Error(data.message || 'Could not save shifts.');
+      setShiftDefs(clean);
+      setShowShiftModal(false);
+    } catch (err: any) {
+      alert(err?.message || 'Could not save shifts.');
+    } finally {
+      setSavingShifts(false);
+    }
   };
 
   const renderPlantPicker = (selected: string[], onChange: (names: string[]) => void) => (
@@ -454,7 +496,7 @@ export const GuardsView: React.FC = () => {
         role: editForm.role,
         site_location: editForm.assigned_plants.length ? editForm.assigned_plants.join(', ') : editForm.site_location,
         assigned_plants: editForm.assigned_plants,
-        ...(shiftsOn ? { shift_timing: editForm.shift_timing } : {}),
+        ...(shiftsOn ? { shift_timing: shiftNameOf(editForm.shift_timing) } : {}),
         assigned_round_ids: editForm.assigned_round_ids,
         assigned_round_id: editForm.assigned_round_ids[0] || null,
         reporting_to: editForm.reporting_to || null,
@@ -678,6 +720,15 @@ export const GuardsView: React.FC = () => {
               >
                 <Building2 className="h-3.5 w-3.5" />
                 {showPlantsPanel ? '← Back to Personnel' : `Manage Plants (${plants.length})`}
+              </button>
+            )}
+            {shiftsOn && !isSuper && (
+              <button
+                type="button"
+                onClick={openShiftModal}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-bold text-indigo-800 transition hover:bg-indigo-100"
+              >
+                Manage shifts ({shiftDefs.length || 3})
               </button>
             )}
             <button
@@ -1463,12 +1514,12 @@ export const GuardsView: React.FC = () => {
                   <div>
                     <label className="font-bold text-slate-700 block mb-1">Shift</label>
                     <select
-                      value={editForm.shift_timing}
+                      value={shiftNameOf(editForm.shift_timing)}
                       onChange={(e) => setEditForm({ ...editForm, shift_timing: e.target.value })}
                       className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
                     >
-                      {shiftChoices(editForm.shift_timing).map((n) => (
-                        <option key={n} value={n}>{n}</option>
+                      {shiftOptions(editForm.shift_timing).map((o) => (
+                        <option key={o.value} value={o.value}>{o.label}</option>
                       ))}
                     </select>
                   </div>
@@ -1512,6 +1563,78 @@ export const GuardsView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* PHASE13_SHIFT_DEFINE: shift editor */}
+      {showShiftModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex justify-between items-center border-b pb-3">
+              <h3 className="text-base font-bold text-slate-900">Shifts</h3>
+              <button onClick={() => setShowShiftModal(false)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Define the shifts your people work. Changing the times of a shift updates everyone on it. If you rename a shift, people on the old name keep it until you edit them. The same list is used for Daily Reports.
+            </p>
+            <div className="space-y-2">
+              {shiftDraft.map((d, i) => (
+                <div key={i} className="grid grid-cols-[1fr_auto_auto_auto] items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="Shift name"
+                    maxLength={30}
+                    value={d.name}
+                    onChange={(e) => setShiftDraft(shiftDraft.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))}
+                    className="border border-slate-300 rounded-lg p-2 text-xs outline-none focus:border-blue-500 text-slate-800"
+                  />
+                  <input
+                    type="time"
+                    value={d.start}
+                    onChange={(e) => setShiftDraft(shiftDraft.map((x, j) => (j === i ? { ...x, start: e.target.value } : x)))}
+                    className="border border-slate-300 rounded-lg p-2 text-xs outline-none text-slate-800"
+                  />
+                  <input
+                    type="time"
+                    value={d.end}
+                    onChange={(e) => setShiftDraft(shiftDraft.map((x, j) => (j === i ? { ...x, end: e.target.value } : x)))}
+                    className="border border-slate-300 rounded-lg p-2 text-xs outline-none text-slate-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShiftDraft(shiftDraft.filter((_, j) => j !== i))}
+                    className="text-xs font-bold text-red-600 hover:text-red-700 px-1"
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+              {shiftDraft.length === 0 && <p className="text-xs text-slate-500">No shifts. Add one below.</p>}
+            </div>
+            <button
+              type="button"
+              disabled={shiftDraft.length >= 6}
+              onClick={() => setShiftDraft([...shiftDraft, { name: '', start: '09:00', end: '17:00' }])}
+              className="text-xs font-bold text-indigo-700 hover:text-indigo-900 disabled:opacity-40"
+            >
+              + Add shift {shiftDraft.length >= 6 ? '(up to 6)' : ''}
+            </button>
+            <div className="flex justify-end gap-2 pt-3 border-t">
+              <button type="button" onClick={() => setShowShiftModal(false)} className="px-4 py-2 border rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingShifts}
+                onClick={saveShifts}
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 rounded-xl text-xs font-bold text-white shadow disabled:opacity-50"
+              >
+                {savingShifts ? 'Saving…' : 'Save shifts'}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1682,12 +1805,12 @@ export const GuardsView: React.FC = () => {
                   <div>
                     <label className="font-bold text-slate-700 block mb-1">Shift</label>
                     <select
-                      value={newGuard.shift_timing}
+                      value={shiftNameOf(newGuard.shift_timing)}
                       onChange={(e) => setNewGuard({ ...newGuard, shift_timing: e.target.value })}
                       className="w-full border border-slate-300 rounded-lg p-2 outline-none bg-white text-slate-800"
                     >
-                      {shiftChoices(newGuard.shift_timing).map((n) => (
-                        <option key={n} value={n}>{n}</option>
+                      {shiftOptions(newGuard.shift_timing).map((o) => (
+                        <option key={o.value} value={o.value}>{o.label}</option>
                       ))}
                     </select>
                   </div>
