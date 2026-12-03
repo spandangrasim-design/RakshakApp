@@ -162,6 +162,7 @@ const createGuardSchema = z.object({
   assigned_round_ids: sanitizeUuidArray,
   reporting_to: sanitizeUuid,
   app_permissions: z.record(z.boolean()).optional().nullable(),
+  limit_to_plants: z.boolean().optional(), // PHASE13_SUPERVISOR_SCOPE
   tenant_id: sanitizeUuid,
   tier: z.enum(['INDUSTRY_ADMIN', 'USER']).optional()
 })
@@ -180,6 +181,7 @@ const updateGuardSchema = z.object({
   assigned_round_ids: sanitizeUuidArray,
   reporting_to: sanitizeUuid,
   app_permissions: z.record(z.boolean()).optional().nullable(),
+  limit_to_plants: z.boolean().optional(),
   tier: z.enum(['INDUSTRY_ADMIN', 'USER']).optional(),   // Super Admin only
   tenant_id: sanitizeUuid                                // Super Admin only
 })
@@ -197,6 +199,7 @@ interface GuardExtendedProfile {
   phone?: string | null;
   assigned_plants?: string[];
   app_permissions?: Record<string, boolean> | null;
+  limit_to_plants?: boolean;
 }
 
 async function getGuardExtendedProfilesMap(supabase: any): Promise<Record<string, GuardExtendedProfile>> {
@@ -227,6 +230,7 @@ async function saveGuardExtendedProfile(
     ...(updates.phone !== undefined ? { phone: updates.phone } : {}),
     ...(updates.assigned_plants !== undefined ? { assigned_plants: updates.assigned_plants } : {}),
     ...(updates.app_permissions !== undefined ? { app_permissions: updates.app_permissions } : {}),
+    ...(updates.limit_to_plants !== undefined ? { limit_to_plants: updates.limit_to_plants } : {}),
   };
 
   await supabase
@@ -1764,6 +1768,7 @@ app.get('/api/v1/guards', async (c) => {
         created_at: g.created_at,
         reporting_to: g.reporting_to,
         assigned_plants: uniquePlants,
+        limit_to_plants: ext.limit_to_plants === true,
         assigned_round_id: uniqueRoundIds[0] || null,
         assigned_round_ids: uniqueRoundIds.filter((id) => roundsMap.has(id)), // never report deleted routes
         rounds: assignedRounds[0] || null,
@@ -4706,7 +4711,8 @@ app.post('/api/v1/guards', async (c) => {
         email: cleanEmail,
         phone: cleanPhone,
         assigned_plants: parsed.assigned_plants || [],
-        app_permissions: clampedPerms
+        app_permissions: clampedPerms,
+        limit_to_plants: parsed.limit_to_plants === true
       });
     }
 
@@ -4846,6 +4852,7 @@ app.patch('/api/v1/guards/:id', async (c) => {
       updates.assigned_plants = parsed.assigned_plants;
       extUpdates.assigned_plants = parsed.assigned_plants;
     }
+    if (parsed.limit_to_plants !== undefined) extUpdates.limit_to_plants = parsed.limit_to_plants;
 
     if (parsed.app_permissions !== undefined) {
       updates.app_permissions = parsed.app_permissions;
@@ -5570,10 +5577,11 @@ app.get('/api/v1/incidents', async (c) => {
     const guardsList = guardsRes.data || [];
     const guardsMap = new Map(guardsList.map((g: any) => [g.guard_id, g]));
     const myName = a.tier === 'USER' ? String((guardsMap.get(a.guard_id) as any)?.full_name || '') : '';
+    const scopeOr = a.tier === 'USER' ? scopeOrFilter(await incidentScopeFor(supabase, a), a.guard_id, myName) : null;
 
     // Lightweight aggregate status/priority counts across all matching tenant incidents
     let summaryQuery: any = applyTenant(supabase.from('incidents').select('status, priority'), tenant);
-    if (a.tier === 'USER') summaryQuery = summaryQuery.or(mineFilter(a.guard_id, myName));
+    if (scopeOr) summaryQuery = summaryQuery.or(scopeOr);
     const summaryRes = await summaryQuery;
     const allRows = summaryRes.data || [];
     const counts = {
@@ -5590,7 +5598,7 @@ app.get('/api/v1/incidents', async (c) => {
       supabase.from('incidents').select('*', { count: 'exact' }),
       tenant
     );
-    if (a.tier === 'USER') incQuery = incQuery.or(mineFilter(a.guard_id, myName));
+    if (scopeOr) incQuery = incQuery.or(scopeOr);
 
     if (statusFilter === 'OPEN') {
       incQuery = incQuery.neq('status', 'RESOLVED');
@@ -6293,8 +6301,39 @@ function mineFilter(guardId: string, name: string): string {
   return parts.join(',');
 }
 
+// PHASE13_SUPERVISOR_SCOPE: which incidents an app user may see.
+//   guard -> own (reported by / assigned to them); supervisor -> whole industry, or only their ticked plants when limited.
+const SUPERVISOR_ROLES = ['shift supervisor', 'security manager'];
+type IncidentScope = { kind: 'own' } | { kind: 'all' } | { kind: 'plants'; plants: string[] };
+
+async function incidentScopeFor(supabase: any, a: any): Promise<IncidentScope> {
+  if (a.tier !== 'USER') return { kind: 'all' };
+  const { data: g } = await supabase.from('guards').select('role, assigned_plants').eq('guard_id', a.guard_id).maybeSingle();
+  if (!g || !SUPERVISOR_ROLES.includes(String(g.role || '').trim().toLowerCase())) return { kind: 'own' };
+  const ext = (await getGuardExtendedProfilesMap(supabase))[a.guard_id] || {};
+  if (ext.limit_to_plants !== true) return { kind: 'all' };
+  const raw: string[] = Array.isArray(g.assigned_plants) && g.assigned_plants.length > 0 ? g.assigned_plants : (Array.isArray(ext.assigned_plants) ? ext.assigned_plants : []);
+  return { kind: 'plants', plants: Array.from(new Set<string>(raw.map((n: any) => String(n).trim()).filter(Boolean))) };
+}
+
+// PostgREST .or() filter for the scope, or null when nothing needs filtering
+function scopeOrFilter(scope: IncidentScope, guardId: string, name: string): string | null {
+  if (scope.kind === 'all') return null;
+  let f = mineFilter(guardId, name);
+  if (scope.kind === 'plants' && scope.plants.length > 0) {
+    f += `,plant_name.in.(${scope.plants.map((p) => `"${p.replace(/[\\"]/g, '\\$&')}"`).join(',')})`;
+  }
+  return f;
+}
+
 async function isMyIncident(supabase: any, a: any, inc: any): Promise<boolean> {
   if (inc.guard_id === a.guard_id) return true;
+  const scope = await incidentScopeFor(supabase, a);
+  if (scope.kind === 'all') return true;
+  if (scope.kind === 'plants') {
+    const pn = String(inc.plant_name || '').trim().toLowerCase();
+    if (pn && scope.plants.some((p) => p.toLowerCase() === pn)) return true;
+  }
   const assigned = String(inc.assigned_to || '').trim().toLowerCase();
   if (!assigned) return false;
   const { data } = await supabase.from('guards').select('full_name').eq('tenant_id', inc.tenant_id).eq('guard_id', a.guard_id).maybeSingle();

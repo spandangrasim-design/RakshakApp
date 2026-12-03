@@ -100,6 +100,7 @@ interface Guard {
   app_permissions?: Partial<AppPermissions>;
   is_custom_override?: boolean;
   assigned_plants?: string[];
+  limit_to_plants?: boolean;
 }
 
 export const GuardsView: React.FC = () => {
@@ -156,6 +157,7 @@ export const GuardsView: React.FC = () => {
     shift_timing: 'Morning (06:00 - 14:00)',
     assigned_round_ids: [] as string[],
     assigned_plants: [] as string[], // PHASE13_PEOPLE_PLANTS
+    limit_to_plants: false,
     tier: 'USER' as string,
     tenant_id: '' as string,
   });
@@ -170,6 +172,7 @@ export const GuardsView: React.FC = () => {
     shift_timing: 'Morning (06:00 - 14:00)',
     assigned_round_ids: [] as string[],
     assigned_plants: [] as string[],
+    limit_to_plants: false,
     tier: 'USER' as string,
     tenant_id: '' as string,
     reporting_to: '' as string,
@@ -343,6 +346,7 @@ export const GuardsView: React.FC = () => {
         assigned_round_ids: newGuard.assigned_round_ids,
         assigned_round_id: newGuard.assigned_round_ids[0] || null,
         tenant_id: resolvedTenantId,
+        limit_to_plants: newGuard.limit_to_plants,
         ...(isSuper ? { tier: newGuard.tier } : {}),
       };
 
@@ -375,6 +379,7 @@ export const GuardsView: React.FC = () => {
           shift_timing: 'Morning (06:00 - 14:00)',
           assigned_round_ids: [],
           assigned_plants: [],
+          limit_to_plants: false,
           tier: 'USER',
           tenant_id: newGuard.tenant_id,
         });
@@ -478,6 +483,7 @@ export const GuardsView: React.FC = () => {
       shift_timing: guard.shift_timing || 'Morning (06:00 - 14:00)',
       assigned_round_ids: getGuardRoundIds(guard),
       assigned_plants: Array.isArray(guard.assigned_plants) ? [...guard.assigned_plants] : [],
+      limit_to_plants: guard.limit_to_plants === true,
       tier: guard.tier === 'INDUSTRY_ADMIN' ? 'INDUSTRY_ADMIN' : 'USER',
       tenant_id: guard.tenant_id || '',
       reporting_to: guard.reporting_to || '',
@@ -496,6 +502,7 @@ export const GuardsView: React.FC = () => {
         role: editForm.role,
         site_location: editForm.assigned_plants.length ? editForm.assigned_plants.join(', ') : editForm.site_location,
         assigned_plants: editForm.assigned_plants,
+        limit_to_plants: editForm.limit_to_plants,
         ...(shiftsOn ? { shift_timing: shiftNameOf(editForm.shift_timing) } : {}),
         assigned_round_ids: editForm.assigned_round_ids,
         assigned_round_id: editForm.assigned_round_ids[0] || null,
@@ -1532,6 +1539,19 @@ export const GuardsView: React.FC = () => {
                 </label>
                 {renderPlantPicker(editForm.assigned_plants, (names) => setEditForm({ ...editForm, assigned_plants: names }))}
                 <p className="mt-1 text-[11px] text-slate-500">Incident alerts for these plants reach this person. Leave empty for none.</p>
+                {['Shift Supervisor', 'Security Manager'].includes(editForm.role) && (
+                  <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-lg border border-indigo-100 bg-indigo-50/60 p-2.5">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={editForm.limit_to_plants}
+                      onChange={(e) => setEditForm({ ...editForm, limit_to_plants: e.target.checked })}
+                    />
+                    <span className="text-[11px] text-slate-700">
+                      <strong>Limit this supervisor to the plants ticked above.</strong> Unticked (default): sees every incident of the industry. Ticked: sees only incidents of these plants, plus the ones they reported or are assigned to.
+                    </span>
+                  </label>
+                )}
               </div>
 
 
@@ -1823,6 +1843,19 @@ export const GuardsView: React.FC = () => {
                 </label>
                 {renderPlantPicker(newGuard.assigned_plants, (names) => setNewGuard({ ...newGuard, assigned_plants: names }))}
                 <p className="mt-1 text-[11px] text-slate-500">Incident alerts for these plants reach this person. Leave empty for none.</p>
+                {['Shift Supervisor', 'Security Manager'].includes(newGuard.role) && (
+                  <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-lg border border-indigo-100 bg-indigo-50/60 p-2.5">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={newGuard.limit_to_plants}
+                      onChange={(e) => setNewGuard({ ...newGuard, limit_to_plants: e.target.checked })}
+                    />
+                    <span className="text-[11px] text-slate-700">
+                      <strong>Limit this supervisor to the plants ticked above.</strong> Unticked (default): sees every incident of the industry. Ticked: sees only incidents of these plants, plus the ones they reported or are assigned to.
+                    </span>
+                  </label>
+                )}
               </div>
 
 
