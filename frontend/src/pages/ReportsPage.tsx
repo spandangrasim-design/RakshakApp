@@ -382,12 +382,14 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
       : 0;
 
     const isNewGuard = currentBucket.length > 0 && scan.guard_id && prevScan?.guard_id && scan.guard_id !== prevScan.guard_id;
+    // PHASE14_DUP_SCAN: the same checkpoint scanned again within 10 minutes by the same guard is a double scan, not a new run
+    const isQuickRepeat = !!prevScan && prevScan.checkpoint_id === scan.checkpoint_id && prevScan.guard_id === scan.guard_id && gapHours < 10 / 60;
 
     if (
       currentBucket.length > 0 &&
       (scanDate !== currentDateKey ||
         isNewGuard ||
-        seenCheckpoints.has(scan.checkpoint_id) ||
+        (seenCheckpoints.has(scan.checkpoint_id) && !isQuickRepeat) ||
         seenCheckpoints.size >= totalStops ||
         gapHours > 4)
     ) {

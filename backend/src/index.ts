@@ -974,6 +974,18 @@ app.post('/api/v1/scans', async (c) => {
       return c.json({ success: false, message: 'You are too far from this checkpoint to record a scan.' }, 403);
     }
 
+    // PHASE14_DUP_SCAN: the same guard scanning the same checkpoint again within 2 minutes is one visit, not two.
+    if (!(queued_for_seconds && queued_for_seconds > 30)) {
+      const { data: recentSame } = await supabase.from('scans').select('*')
+        .eq('guard_id', guard_id).eq('checkpoint_id', cp.checkpoint_id)
+        .gte('scan_time', new Date(Date.now() - 120000).toISOString())
+        .neq('client_scan_id', client_scan_id)
+        .order('scan_time', { ascending: false }).limit(1);
+      if (recentSame && recentSame.length > 0) {
+        return c.json({ success: true, duplicate: true, verification: recentSame[0], route_completed: false });
+      }
+    }
+
     const origin = new URL(c.req.url).origin;
     const finalSelfieUrl = await storeImage(c.env.R2_BUCKET, origin, 'scans', 'selfie', selfie_url || photo_url);
     const finalLocationUrl = (await storeImage(c.env.R2_BUCKET, origin, 'scans', 'location', location_photo_url)) || finalSelfieUrl;
