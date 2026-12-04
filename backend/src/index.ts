@@ -3248,14 +3248,18 @@ function extractR2StorageKey(rawUrl?: string | null): string | null {
   if (!trimmed || trimmed === 'null' || trimmed === 'undefined' || trimmed.length < 4) return null;
   if (trimmed.startsWith('data:image/')) return null;
 
-  if (trimmed.includes('/api/v1/media/')) {
-    return decodeURIComponent(trimmed.split('/api/v1/media/')[1].split('?')[0]).replace(/^\/+/, '');
-  }
-  if (trimmed.includes('.r2.dev/')) {
-    return decodeURIComponent(trimmed.split('.r2.dev/')[1].split('?')[0]).replace(/^\/+/, '');
-  }
-  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
-    return decodeURIComponent(trimmed.split('?')[0]).replace(/^\/+/, '');
+  try {
+    if (trimmed.includes('/api/v1/media/')) {
+      return decodeURIComponent(trimmed.split('/api/v1/media/')[1].split('?')[0]).replace(/^\/+/, '');
+    }
+    if (trimmed.includes('.r2.dev/')) {
+      return decodeURIComponent(trimmed.split('.r2.dev/')[1].split('?')[0]).replace(/^\/+/, '');
+    }
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+      return decodeURIComponent(trimmed.split('?')[0]).replace(/^\/+/, '');
+    }
+  } catch {
+    return trimmed.replace(/^\/+/, '').split('?')[0];
   }
   return null;
 }
@@ -3280,7 +3284,7 @@ async function loadImageAssetFromR2OrUrl(
       return await parseImageAsset(bytes);
     }
 
-    // 2. Direct R2 bucket binding read (0 fetch subrequests!)
+    // 2. Direct R2 bucket binding read (0 fetch subrequests — ideal for background cron)
     const r2Key = extractR2StorageKey(trimmed);
     if (r2Key && env.R2_BUCKET) {
       const obj = await env.R2_BUCKET.get(r2Key);
@@ -3291,7 +3295,7 @@ async function loadImageAssetFromR2OrUrl(
       }
     }
 
-    // 3. Single external HTTP fetch (only if fetchBudget allows)
+    // 3. Single HTTP fallback (for static branding PNGs on Pages or cross-bucket media)
     if (fetchBudget && fetchBudget.remaining <= 0) return null;
 
     const targetUrl = (trimmed.startsWith('http://') || trimmed.startsWith('https://'))
@@ -3305,21 +3309,28 @@ async function loadImageAssetFromR2OrUrl(
 
     const res = await fetch(targetUrl, {
       headers: {
-        'User-Agent': 'Rakshak-PDF-Report-Engine/1.0',
+        'User-Agent': 'Rakshak-Cron-PDF-Engine/1.0',
         'Accept': 'image/jpeg,image/png,image/*,*/*',
       },
     });
     if (!res.ok) return null;
     const bytes = new Uint8Array(await res.arrayBuffer());
     return await parseImageAsset(bytes);
-  } catch {
+  } catch (err) {
+    console.error('Cron R2/URL asset load error:', trimmed.slice(0, 64), err);
     return null;
   }
 }
 
-async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tenantId: string, html: string): Promise<PdfBrandingAssets> {
-  // Reserve max 18 external HTTP fetches for logos + photos so total Worker invocation stays well under 50 subrequests
-  const fetchBudget = { remaining: 18 };
+async function collectReportBrandingAndPhotos(
+  env: Bindings,
+  supabase: any,
+  tenantId: string,
+  html: string,
+  directPhotoUrls: string[] = []
+): Promise<PdfBrandingAssets> {
+  // Keep external HTTP fetches <= 16 so multi-report cron runs never hit the 50-subrequest limit
+  const fetchBudget = { remaining: 16 };
   const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
   const pagesOrigin = 'https://rakshakapp.pages.dev';
 
@@ -3335,7 +3346,9 @@ async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tena
   const spandanLogo = await loadImageAssetFromR2OrUrl(env, `${pagesOrigin}/branding/spandan-it-logo.png`, fetchBudget);
 
   const photosByUrl: Record<string, PdfImageAsset> = {};
-  const urls = new Set<string>();
+  const urls = new Set<string>(directPhotoUrls.filter(Boolean));
+
+  // Also extract any photo URLs embedded in data-pdf-photos attributes
   const re = /data-pdf-photos="([^"]*)"/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(html))) {
@@ -3354,8 +3367,8 @@ async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tena
     } catch {}
   }
 
-  // R2_BUCKET.get() calls are free; external HTTP fallbacks automatically stop once fetchBudget hits 0
-  for (const u of [...urls].slice(0, 24)) {
+  // R2_BUCKET.get() calls cost 0 fetch subrequests; HTTP fallbacks stop cleanly when fetchBudget reaches 0
+  for (const u of [...urls].slice(0, 36)) {
     const asset = await loadImageAssetFromR2OrUrl(env, u, fetchBudget);
     if (asset) photosByUrl[u] = asset;
   }
