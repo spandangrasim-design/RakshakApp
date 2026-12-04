@@ -16,7 +16,7 @@ if (keystorePropsFile.exists()) {
 
 android {
     namespace = "com.rakshak.field"
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
