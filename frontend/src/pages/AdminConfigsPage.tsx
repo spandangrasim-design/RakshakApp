@@ -198,6 +198,52 @@ export default function AdminConfigsPage() {
     }
   };
 
+  const [testingSmtp, setTestingSmtp] = useState(false);
+  const [smtpTestTo, setSmtpTestTo] = useState('');
+
+  const handleTestSmtp = async () => {
+    setTestingSmtp(true);
+    setMessage({ text: '', type: '' });
+
+    // Auto-fill Office 365 host if user left placeholder visible without clicking preset
+    if (!configs['SMTP_HOST']) {
+      handleChange('SMTP_HOST', 'smtp.office365.com');
+    }
+    if (!configs['EMAIL_PROVIDER']) {
+      handleChange('EMAIL_PROVIDER', 'SMTP');
+    }
+
+    const savedOk = await handleSave();
+    if (!savedOk) {
+      setTestingSmtp(false);
+      return;
+    }
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/admin/test-smtp`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ to: smtpTestTo.trim() }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setMessage({
+          text: `Office 365 test email sent successfully to ${(data.recipients || []).join(', ')}!`,
+          type: 'success',
+        });
+      } else {
+        setMessage({
+          text: `Office 365 SMTP Test Failed: ${data.message || 'Verify SMTP AUTH is enabled in M365 Admin Center'}`,
+          type: 'error',
+        });
+      }
+    } catch {
+      setMessage({ text: 'Network error calling test-smtp endpoint.', type: 'error' });
+    } finally {
+      setTestingSmtp(false);
+    }
+  };
+
   const [channelFilter, setChannelFilter] = useState<'ALL' | 'GMAIL' | 'SMTP' | 'WHATSAPP' | 'TELEGRAM'>('ALL');
 
   if (loading) {
@@ -762,7 +808,31 @@ export default function AdminConfigsPage() {
                       </div>
                     </div>
                   </div>
-                </div>
+                
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-100 bg-violet-50/50 p-3.5">
+                    <div className="flex flex-1 flex-wrap items-center gap-2 min-w-[240px]">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-violet-900">
+                        Test Recipient:
+                      </span>
+                      <input
+                        type="email"
+                        value={smtpTestTo}
+                        onChange={(e) => setSmtpTestTo(e.target.value)}
+                        placeholder={configs['SMTP_FROM_EMAIL'] || configs['SMTP_USER'] || 'recipient@company.com'}
+                        className="w-64 rounded-xl border border-violet-200 bg-white px-3 py-1.5 text-xs font-semibold outline-none focus:border-violet-500"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleTestSmtp}
+                      disabled={testingSmtp || saving}
+                      className="inline-flex items-center gap-2 rounded-xl bg-violet-700 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-violet-800 disabled:opacity-50"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      {testingSmtp ? 'Saving & Sending Test Email...' : 'Save & Send Test Email'}
+                    </button>
+                  </div>
+</div>
               )}
             </div>
           )}

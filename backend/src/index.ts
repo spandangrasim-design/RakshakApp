@@ -761,6 +761,7 @@ app.on(['GET', 'POST'], '/api/v1/admin/configs', adminTiers)
 
 app.on('POST',   '/api/v1/admin/test-gmail', adminTiers, requireModule('module_integrations'),
        requireTenantFlag((f) => f.module_integrations.channels.gmail_oauth))
+app.on('POST',   '/api/v1/admin/test-smtp', adminTiers, requireModule('module_integrations'))
 app.on('GET',    '/api/v1/access-control/roles', adminTiers)
 app.on('PUT',    '/api/v1/access-control/roles/:role', superOnly)
 app.on('PATCH',  '/api/v1/access-control/guards/:id', adminTiers)
@@ -6493,6 +6494,43 @@ app.post('/api/v1/admin/test-gmail', async (c) => {
     includeManagerFallback: true,
     tenantId,
   });
+
+app.post('/api/v1/admin/test-smtp', async (c) => {
+  const supabase = getSupabase(c.env);
+  const tenantId = await resolveAdminTenantId(c, supabase);
+  const body = await c.req.json().catch(() => ({}));
+  const cfg = await loadTenantConfig(supabase, tenantId);
+
+  const customRecipient = String(body?.to || '').trim();
+  const fallbackRecipient = String(cfg['SMTP_FROM_EMAIL'] || cfg['SMTP_USER'] || cfg['MANAGER_EMAIL'] || '').trim();
+  const recipients = customRecipient
+    ? customRecipient.split(/[;,\s]+/).filter((e) => e.includes('@'))
+    : fallbackRecipient
+      ? [fallbackRecipient]
+      : [];
+
+  if (recipients.length === 0) {
+    return c.json({ success: false, message: 'Enter a test recipient email address or set From / Sender Email first.' }, 400);
+  }
+
+  const smtpHost = String(cfg['SMTP_HOST'] || '').trim();
+  if (!smtpHost) {
+    return c.json({ success: false, message: 'SMTP Host is empty. Click "Office 365 Preset" (smtp.office365.com) and save first.' }, 400);
+  }
+
+  const res = await sendViaSmtp(cfg, {
+    to: recipients,
+    subject: '[Rakshak Patrol] Office 365 / SMTP Configuration Test',
+    html: '<div style="font-family:Arial,sans-serif;padding:16px;border:1px solid #e2e8f0;border-radius:8px;"><h3 style="margin:0 0 8px;color:#0f172a;">Office 365 / SMTP Connection Verified</h3><p style="margin:0;color:#334155;">This test email confirms that your Microsoft Office 365 SMTP gateway is configured and delivering emails from Rakshak Security Patrol.</p></div>',
+    senderName: cfg['GMAIL_SENDER_NAME'] || 'Rakshak Security Patrol',
+    senderEmail: cfg['SMTP_FROM_EMAIL'] || cfg['SMTP_USER'],
+  });
+
+  if (!res.ok) {
+    return c.json({ success: false, message: res.error || 'Office 365 SMTP delivery failed.' }, 400);
+  }
+  return c.json({ success: true, recipients });
+});
 
   if (!result.ok) {
     return c.json({ success: false, message: result.error }, 400);
