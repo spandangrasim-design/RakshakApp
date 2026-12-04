@@ -1,12 +1,7 @@
 import { pdf } from '@react-pdf/renderer';
 import PatrolReportPDF from '../components/PatrolReportPDF';
 import React, { useCallback, useEffect, useState } from 'react';
-import {
-  Mail, Plus, Trash2, Eye, Send, Save, X, Clock, CheckCircle2,
-  AlertTriangle, Loader2, Download, MapPin, Users, Calendar, ShieldAlert,
-  FileSpreadsheet, Filter, ChevronDown, ChevronUp, RefreshCw, Check,
-  ChevronLeft, ChevronRight, Layers, SlidersHorizontal
-} from 'lucide-react';
+import { Mail, Plus, Trash2, Eye, Send, Save, X, Clock, CheckCircle2, AlertTriangle, Loader2, Download, MapPin, Users, Calendar, ShieldAlert, FileSpreadsheet, Filter, ChevronDown, ChevronUp, RefreshCw, Check, ChevronLeft, ChevronRight, Layers, SlidersHorizontal, FileText } from 'lucide-react';
 
 import { API_V1 as API } from '../lib/api';
 
