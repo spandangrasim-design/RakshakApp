@@ -6,7 +6,6 @@ import 'package:uuid/uuid.dart';
 
 import '../api.dart';
 import '../session.dart';
-import '../util.dart';
 import 'camera_capture_screen.dart';
 
 /// Shows only the fields this guard is allowed to fill, numbered 1..n with no gaps.
@@ -102,7 +101,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
 
     setState(() => _sending = true);
     try {
-      await Api.sendIncident(payload);
+      await Api.loadIncidentCategories(payload);
       if (!mounted) return;
       _toast('Incident reported.');
       Navigator.pop(context, true);

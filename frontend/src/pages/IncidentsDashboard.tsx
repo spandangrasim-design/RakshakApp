@@ -1173,19 +1173,32 @@ export const IncidentsDashboard: React.FC = () => {
               {showPhoto && (
                 <div>
                   <input
-                    ref={fileInputRef}
                     type="file"
                     accept="image/*"
-                    onChange={handlePhotoSelect}
+                    multiple
+                    onChange={async (e) => {
+                      const picked = Array.from(e.target.files || []).slice(0, 5 - newPhotoUrls.length);
+                      if (!picked.length) return;
+                      const toB64 = (f: File) =>
+                        new Promise<string>((res, rej) => {
+                          const r = new FileReader();
+                          r.onload = () => res(String(r.result || ''));
+                          r.onerror = rej;
+                          r.readAsDataURL(f);
+                        });
+                      const urls = await Promise.all(picked.map(toB64));
+                      setNewPhotoUrls((prev) => [...prev, ...urls.filter(Boolean)].slice(0, 5));
+                      e.target.value = '';
+                    }}
                     className="hidden"
-                  multiple />
+                  />
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
                   >
                     <Paperclip className="h-3.5 w-3.5 text-brand-600" />
-                    {newPhotoName ? `Attached: ${newPhotoName}` : 'Attach Photo Evidence (Optional)'}
+                    {newPhotoName ? `Attached: ${newPhotoName}` : 'Attach Photo Evidence ({newPhotoUrls.length}/5)'}
                   </button>
                 </div>
               )}
