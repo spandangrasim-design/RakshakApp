@@ -101,7 +101,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
 
     setState(() => _sending = true);
     try {
-      await Api.loadIncidentCategories(payload);
+      await Api.createIncident(payload);
       if (!mounted) return;
       _toast('Incident reported.');
       Navigator.pop(context, true);
