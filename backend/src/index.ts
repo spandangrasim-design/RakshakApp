@@ -3242,41 +3242,76 @@ async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups,
 
 // PHASE14_REPORT_PDF: report mails = short message + PDF (+ the Excel that used to be attached). Falls back to the old HTML mail on any problem.
 
-async function loadImageAssetFromR2OrUrl(env: Bindings, url?: string | null): Promise<PdfImageAsset | null> {
-  if (!url) return null;
-  
+function extractR2StorageKey(rawUrl?: string | null): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === 'null' || trimmed === 'undefined' || trimmed.length < 4) return null;
+  if (trimmed.startsWith('data:image/')) return null;
+
+  if (trimmed.includes('/api/v1/media/')) {
+    return decodeURIComponent(trimmed.split('/api/v1/media/')[1].split('?')[0]).replace(/^\/+/, '');
+  }
+  if (trimmed.includes('.r2.dev/')) {
+    return decodeURIComponent(trimmed.split('.r2.dev/')[1].split('?')[0]).replace(/^\/+/, '');
+  }
+  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+    return decodeURIComponent(trimmed.split('?')[0]).replace(/^\/+/, '');
+  }
+  return null;
+}
+
+async function loadImageAssetFromR2OrUrl(env: Bindings, rawUrl?: string | null): Promise<PdfImageAsset | null> {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return null;
+
   try {
-    const mediaIdx = url.indexOf('/api/v1/media/');
-    if (mediaIdx !== -1 && env.R2_BUCKET) {
-      const key = url.slice(mediaIdx + '/api/v1/media/'.length);
-      const obj = await env.R2_BUCKET.get(key);
+    // 1. Handle inline Base64 data URIs
+    if (trimmed.startsWith('data:image/')) {
+      const b64 = trimmed.split(',')[1];
+      if (!b64) return null;
+      const binStr = atob(b64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+      return parseImageAsset(bytes);
+    }
+
+    // 2. Direct R2 bucket lookup (handles relative keys like "scans/selfie_123.jpg", ".r2.dev/...", and "/api/v1/media/...")
+    const r2Key = extractR2StorageKey(trimmed);
+    if (r2Key && env.R2_BUCKET) {
+      const obj = await env.R2_BUCKET.get(r2Key);
       if (obj) {
         const bytes = new Uint8Array(await obj.arrayBuffer());
         const parsed = parseImageAsset(bytes);
         if (parsed) return parsed;
       }
     }
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    return parseImageAsset(bytes);
-  } catch {
-    return null;
+
+    // 3. Fallback HTTP fetch for external URLs (e.g. Pages branding logos)
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      const res = await fetch(trimmed);
+      if (!res.ok) return null;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      return parseImageAsset(bytes);
+    }
+  } catch (e) {
+    console.error('loadImageAssetFromR2OrUrl failed for:', trimmed.slice(0, 80), e);
   }
+  return null;
 }
 
 async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tenantId: string, html: string): Promise<PdfBrandingAssets> {
   const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
   const basePagesUrl = 'https://rakshakapp.pages.dev';
 
-  // Top-Left: Grasim Logo (tenant logo_url or frontend/public/branding/grasim.png)
+  // Top-Left: Grasim Logo
   const clientLogo = (await loadImageAssetFromR2OrUrl(env, tenant?.logo_url))
     || (await loadImageAssetFromR2OrUrl(env, `${basePagesUrl}/branding/grasim.png`));
 
-  // Top-Right: Rakshak App Logo (frontend/public/branding/rakshak-logo.png)
+  // Top-Right: Rakshak App Logo
   const appLogo = await loadImageAssetFromR2OrUrl(env, `${basePagesUrl}/branding/rakshak-logo.png`);
 
-  // Bottom-Right: Spandan IT Logo (frontend/public/branding/spandan-it-logo.png)
+  // Bottom-Right: Spandan IT Logo
   const spandanLogo = await loadImageAssetFromR2OrUrl(env, `${basePagesUrl}/branding/spandan-it-logo.png`);
 
   const photosByUrl: Record<string, PdfImageAsset> = {};
@@ -3285,16 +3320,23 @@ async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tena
   let m: RegExpExecArray | null;
   while ((m = re.exec(html))) {
     try {
-      const decoded = m[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+      const decoded = m[1]
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
       const arr = JSON.parse(decoded);
       for (const item of arr) {
         if (item.img1) urls.add(item.img1);
         if (item.img2) urls.add(item.img2);
       }
-    } catch {}
+    } catch (err) {
+      console.error('Failed to parse data-pdf-photos JSON:', err);
+    }
   }
 
-  const targetUrls = [...urls].slice(0, 42);
+  const targetUrls = [...urls].slice(0, 48);
   await Promise.all(
     targetUrls.map(async (u) => {
       const asset = await loadImageAssetFromR2OrUrl(env, u);
@@ -3510,7 +3552,7 @@ function buildSingleRouteSectionHtml(
       };
     });
 
-  const encodedPhotos = esc(JSON.stringify(photoItems));
+  const encodedPhotos = JSON.stringify(photoItems).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
   const htmlPhotoCards = photoItems.length > 0 ? `
     <div data-html-only="1" style="margin-top:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:left;">
@@ -3722,7 +3764,7 @@ async function generateTypedReport(
         </div>
       `).join('')}
     </div><!--end-html-only-->
-    <div data-pdf-photos="${esc(JSON.stringify(incidentPhotoItems))}" data-variant="incident"></div>
+    <div data-pdf-photos="${JSON.stringify(incidentPhotoItems).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}" data-variant="incident"></div>
   ` : '';
 
   const formatSessionStatus = (s: any) => {
