@@ -3260,13 +3260,17 @@ function extractR2StorageKey(rawUrl?: string | null): string | null {
   return null;
 }
 
-async function loadImageAssetFromR2OrUrl(env: Bindings, rawUrl?: string | null): Promise<PdfImageAsset | null> {
+async function loadImageAssetFromR2OrUrl(
+  env: Bindings,
+  rawUrl?: string | null,
+  fetchBudget?: { remaining: number }
+): Promise<PdfImageAsset | null> {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return null;
 
   try {
-    // 1. Handle inline Base64 data URIs
+    // 1. Inline Base64 data URI (0 subrequests)
     if (trimmed.startsWith('data:image/')) {
       const b64 = trimmed.split(',')[1];
       if (!b64) return null;
@@ -3276,7 +3280,7 @@ async function loadImageAssetFromR2OrUrl(env: Bindings, rawUrl?: string | null):
       return await parseImageAsset(bytes);
     }
 
-    // 2. Direct R2 bucket lookup
+    // 2. Direct R2 bucket binding read (0 fetch subrequests!)
     const r2Key = extractR2StorageKey(trimmed);
     if (r2Key && env.R2_BUCKET) {
       const obj = await env.R2_BUCKET.get(r2Key);
@@ -3287,54 +3291,48 @@ async function loadImageAssetFromR2OrUrl(env: Bindings, rawUrl?: string | null):
       }
     }
 
-    // 3. Build candidate HTTP URLs (handles relative keys + cross-environment production media URLs)
-    const candidateUrls: string[] = [];
-    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-      candidateUrls.push(trimmed);
-    }
-    if (r2Key) {
-      candidateUrls.push(`https://rakshak-api.spandangrasim.workers.dev/api/v1/media/${r2Key}`);
-      candidateUrls.push(`https://dev-rakshak-api.spandangrasim.workers.dev/api/v1/media/${r2Key}`);
-    }
+    // 3. Single external HTTP fetch (only if fetchBudget allows)
+    if (fetchBudget && fetchBudget.remaining <= 0) return null;
 
-    for (const targetUrl of [...new Set(candidateUrls)]) {
-      try {
-        const res = await fetch(targetUrl, {
-          headers: {
-            'User-Agent': 'Rakshak-PDF-Report-Engine/1.0',
-            'Accept': 'image/jpeg,image/png,image/*,*/*',
-          },
-        });
-        if (res.ok) {
-          const bytes = new Uint8Array(await res.arrayBuffer());
-          const parsed = await parseImageAsset(bytes);
-          if (parsed) return parsed;
-        }
-      } catch {}
-    }
-  } catch (e) {
-    console.error('loadImageAssetFromR2OrUrl failed for:', trimmed.slice(0, 80), e);
+    const targetUrl = (trimmed.startsWith('http://') || trimmed.startsWith('https://'))
+      ? trimmed
+      : r2Key
+        ? `https://rakshak-api.spandangrasim.workers.dev/api/v1/media/${r2Key}`
+        : null;
+
+    if (!targetUrl) return null;
+    if (fetchBudget) fetchBudget.remaining--;
+
+    const res = await fetch(targetUrl, {
+      headers: {
+        'User-Agent': 'Rakshak-PDF-Report-Engine/1.0',
+        'Accept': 'image/jpeg,image/png,image/*,*/*',
+      },
+    });
+    if (!res.ok) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return await parseImageAsset(bytes);
+  } catch {
+    return null;
   }
-  return null;
 }
 
 async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tenantId: string, html: string): Promise<PdfBrandingAssets> {
+  // Reserve max 18 external HTTP fetches for logos + photos so total Worker invocation stays well under 50 subrequests
+  const fetchBudget = { remaining: 18 };
   const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
-  const prodPages = 'https://rakshakapp.pages.dev';
-  const devPages = 'https://dev.rakshakapp.pages.dev';
+  const pagesOrigin = 'https://rakshakapp.pages.dev';
 
   // Top-Left: Grasim Logo
-  const clientLogo = (await loadImageAssetFromR2OrUrl(env, tenant?.logo_url))
-    || (await loadImageAssetFromR2OrUrl(env, `${devPages}/branding/grasim.png`))
-    || (await loadImageAssetFromR2OrUrl(env, `${prodPages}/branding/grasim.png`));
+  const clientLogo = tenant?.logo_url
+    ? await loadImageAssetFromR2OrUrl(env, tenant.logo_url, fetchBudget)
+    : await loadImageAssetFromR2OrUrl(env, `${pagesOrigin}/branding/grasim.png`, fetchBudget);
 
   // Top-Right: Rakshak App Logo
-  const appLogo = (await loadImageAssetFromR2OrUrl(env, `${devPages}/branding/rakshak-logo.png`))
-    || (await loadImageAssetFromR2OrUrl(env, `${prodPages}/branding/rakshak-logo.png`));
+  const appLogo = await loadImageAssetFromR2OrUrl(env, `${pagesOrigin}/branding/rakshak-logo.png`, fetchBudget);
 
   // Bottom-Right: Spandan IT Logo
-  const spandanLogo = (await loadImageAssetFromR2OrUrl(env, `${devPages}/branding/spandan-it-logo.png`))
-    || (await loadImageAssetFromR2OrUrl(env, `${prodPages}/branding/spandan-it-logo.png`));
+  const spandanLogo = await loadImageAssetFromR2OrUrl(env, `${pagesOrigin}/branding/spandan-it-logo.png`, fetchBudget);
 
   const photosByUrl: Record<string, PdfImageAsset> = {};
   const urls = new Set<string>();
@@ -3353,18 +3351,14 @@ async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tena
         if (item.img1) urls.add(item.img1);
         if (item.img2) urls.add(item.img2);
       }
-    } catch (err) {
-      console.error('Failed to parse data-pdf-photos JSON:', err);
-    }
+    } catch {}
   }
 
-  const targetUrls = [...urls].slice(0, 48);
-  await Promise.all(
-    targetUrls.map(async (u) => {
-      const asset = await loadImageAssetFromR2OrUrl(env, u);
-      if (asset) photosByUrl[u] = asset;
-    })
-  );
+  // R2_BUCKET.get() calls are free; external HTTP fallbacks automatically stop once fetchBudget hits 0
+  for (const u of [...urls].slice(0, 24)) {
+    const asset = await loadImageAssetFromR2OrUrl(env, u, fetchBudget);
+    if (asset) photosByUrl[u] = asset;
+  }
 
   return { clientLogo, appLogo, spandanLogo, photosByUrl };
 }

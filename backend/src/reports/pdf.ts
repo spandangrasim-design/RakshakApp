@@ -360,7 +360,7 @@ export async function collectReportMaps(html: string): Promise<Record<string, Pd
   const out: Record<string, PdfMap> = {};
   const re = /<img\b[^>]*\bsrc\s*=\s*"([^"]*route-map\.svg[^"]*)"/gi;
   let m: RegExpExecArray | null, n = 0;
-  while ((m = re.exec(html)) && n < 15) {
+  while ((m = re.exec(html)) && n < 4) {
     const src = decode(m[1]);
     if (out[src]) continue;
     const spec = await loadRouteMapSpec(src);
