@@ -381,8 +381,8 @@ export const PatrolReportPDF: React.FC<PatrolReportPDFProps> = ({
             {rt.photos.length > 0 ? (
               <View style={styles.photoGrid}>
                 {rt.photos.map((p, pIdx) => {
-                  const sUrl = getSecureMediaUrl(p.img1);
-                  const lUrl = getSecureMediaUrl(p.img2);
+                  const sUrl = p.img1?.startsWith('data:image/') ? p.img1 : getSecureMediaUrl(p.img1);
+                  const lUrl = p.img2?.startsWith('data:image/') ? p.img2 : getSecureMediaUrl(p.img2);
                   return (
                     <View key={pIdx} style={styles.photoCard} wrap={false}>
                       <Text style={styles.photoCardTitle}>{p.label}</Text>
@@ -460,7 +460,7 @@ export const PatrolReportPDF: React.FC<PatrolReportPDFProps> = ({
             </Text>
             <View style={styles.photoGrid}>
               {incidentPhotos.map((inc, idx) => {
-                const incImgUrl = getSecureMediaUrl(inc.photo_url);
+                const incImgUrl = inc.photo_url?.startsWith('data:image/') ? inc.photo_url : getSecureMediaUrl(inc.photo_url);
                 return (
                   <View key={idx} style={[styles.photoCard, { borderColor: '#fed7aa' }]} wrap={false}>
                     <Text style={styles.photoCardTitle}>

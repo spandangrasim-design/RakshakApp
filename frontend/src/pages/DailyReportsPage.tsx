@@ -1,3 +1,4 @@
+import { getSecureMediaUrl } from '../utils/secureMedia';
 import { pdf } from '@react-pdf/renderer';
 import PatrolReportPDF from '../components/PatrolReportPDF';
 import React, { useCallback, useEffect, useState } from 'react';
@@ -411,10 +412,19 @@ export const DailyReportsPage: React.FC = () => {
   };
 
   
-  const rasterizeUrlToPngDataUri = async (url?: string | null): Promise<string | null> => {
-    if (!url) return null;
+  const compressImageToDataUri = async (
+    rawUrl?: string | null,
+    maxW = 160,
+    maxH = 120,
+    quality = 0.52,
+    asPng = false
+  ): Promise<string | null> => {
+    if (!rawUrl) return null;
+    const resolvedUrl = rawUrl.startsWith('/') || rawUrl.startsWith('data:image/')
+      ? rawUrl
+      : (getSecureMediaUrl(rawUrl) || rawUrl);
     try {
-      const res = await fetch(url);
+      const res = await fetch(resolvedUrl);
       if (!res.ok) return null;
       const blob = await res.blob();
       const objUrl = URL.createObjectURL(blob);
@@ -422,17 +432,24 @@ export const DailyReportsPage: React.FC = () => {
         const img = new window.Image();
         img.crossOrigin = 'anonymous';
         img.onload = () => {
+          const nw = img.naturalWidth || maxW;
+          const nh = img.naturalHeight || maxH;
+          const scale = Math.min(1, maxW / nw, maxH / nh);
+          const cw = Math.max(1, Math.round(nw * scale));
+          const ch = Math.max(1, Math.round(nh * scale));
           const canvas = document.createElement('canvas');
-          canvas.width = img.naturalWidth || 660;
-          canvas.height = img.naturalHeight || 250;
+          canvas.width = cw;
+          canvas.height = ch;
           const ctx = canvas.getContext('2d');
           if (ctx) {
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            if (!asPng) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, cw, ch);
+            }
+            ctx.drawImage(img, 0, 0, cw, ch);
           }
           URL.revokeObjectURL(objUrl);
-          resolve(canvas.toDataURL('image/png'));
+          resolve(asPng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', quality));
         };
         img.onerror = () => {
           URL.revokeObjectURL(objUrl);
@@ -443,6 +460,57 @@ export const DailyReportsPage: React.FC = () => {
     } catch {
       return null;
     }
+  };
+
+  const buildCompressedPdfBlob = async (reportData: any): Promise<Blob> => {
+    const origin = window.location.origin;
+    const [clientLogoUri, appLogoUri, spandanLogoUri] = await Promise.all([
+      compressImageToDataUri(`${origin}/branding/grasim.png`, 140, 120, 0.85, true),
+      compressImageToDataUri(`${origin}/branding/rakshak-logo.png`, 140, 120, 0.85, true),
+      compressImageToDataUri(`${origin}/branding/spandan-it-logo.png`, 180, 72, 0.85, true),
+    ]);
+
+    // Compress route maps (660x250 JPEG @ 0.65 -> ~35 KB each) and checkpoint photos (160x120 JPEG @ 0.52 -> ~6 KB each)
+    const routesWithCompressedMedia = await Promise.all(
+      (reportData.routes || []).map(async (rt: any) => {
+        const [mapDataUri, compressedPhotos] = await Promise.all([
+          rt.mapSvgUrl ? compressImageToDataUri(rt.mapSvgUrl, 660, 250, 0.65, false) : Promise.resolve(null),
+          Promise.all(
+            (rt.photos || []).map(async (p: any) => {
+              const [cImg1, cImg2] = await Promise.all([
+                p.img1 ? compressImageToDataUri(p.img1, 160, 120, 0.52, false) : Promise.resolve(null),
+                p.img2 ? compressImageToDataUri(p.img2, 160, 120, 0.52, false) : Promise.resolve(null),
+              ]);
+              return { ...p, img1: cImg1 || '', img2: cImg2 || '' };
+            })
+          ),
+        ]);
+        return { ...rt, mapDataUri, photos: compressedPhotos };
+      })
+    );
+
+    // Compress incident evidence photos (220x165 JPEG @ 0.58 -> ~10 KB each)
+    const incidentsWithCompressedMedia = await Promise.all(
+      (reportData.incidents || []).map(async (inc: any) => ({
+        ...inc,
+        photo_url: inc.photo_url ? (await compressImageToDataUri(inc.photo_url, 220, 165, 0.58, false)) || '' : '',
+      }))
+    );
+
+    const pdfPayload = {
+      ...reportData,
+      routes: routesWithCompressedMedia,
+      incidents: incidentsWithCompressedMedia,
+    };
+
+    return await pdf(
+      <PatrolReportPDF
+        data={pdfPayload}
+        clientLogoUri={clientLogoUri}
+        appLogoUri={appLogoUri}
+        spandanLogoUri={spandanLogoUri}
+      />
+    ).toBlob();
   };
 
   const handleReportAction = async (reportType: ReportCategory, mode: 'preview' | 'download' | 'pdf' | 'send') => {
@@ -476,27 +544,7 @@ export const DailyReportsPage: React.FC = () => {
         setPreview({ subject: d.subject, html: d.html });
       } else if (mode === 'pdf') {
         if (!d.reportData) throw new Error('Report data unavailable for PDF generation.');
-        const origin = window.location.origin;
-        const [clientLogoUri, appLogoUri, spandanLogoUri] = await Promise.all([
-          rasterizeUrlToPngDataUri(`${origin}/branding/grasim.png`),
-          rasterizeUrlToPngDataUri(`${origin}/branding/rakshak-logo.png`),
-          rasterizeUrlToPngDataUri(`${origin}/branding/spandan-it-logo.png`),
-        ]);
-        const routesWithMaps = await Promise.all(
-          (d.reportData.routes || []).map(async (rt: any) => ({
-            ...rt,
-            mapDataUri: rt.mapSvgUrl ? await rasterizeUrlToPngDataUri(rt.mapSvgUrl) : null,
-          }))
-        );
-        const pdfPayload = { ...d.reportData, routes: routesWithMaps };
-        const blob = await pdf(
-          <PatrolReportPDF
-            data={pdfPayload}
-            clientLogoUri={clientLogoUri}
-            appLogoUri={appLogoUri}
-            spandanLogoUri={spandanLogoUri}
-          />
-        ).toBlob();
+        const blob = await buildCompressedPdfBlob(d.reportData);
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
