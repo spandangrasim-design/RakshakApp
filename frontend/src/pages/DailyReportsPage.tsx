@@ -1,3 +1,5 @@
+import { pdf } from '@react-pdf/renderer';
+import PatrolReportPDF from '../components/PatrolReportPDF';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Mail, Plus, Trash2, Eye, Send, Save, X, Clock, CheckCircle2,
@@ -413,7 +415,42 @@ export const DailyReportsPage: React.FC = () => {
     }
   };
 
-  const handleReportAction = async (reportType: ReportCategory, mode: 'preview' | 'download' | 'send') => {
+  
+  const rasterizeUrlToPngDataUri = async (url?: string | null): Promise<string | null> => {
+    if (!url) return null;
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      return await new Promise<string | null>((resolve) => {
+        const img = new window.Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth || 660;
+          canvas.height = img.naturalHeight || 250;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          }
+          URL.revokeObjectURL(objUrl);
+          resolve(canvas.toDataURL('image/png'));
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objUrl);
+          resolve(null);
+        };
+        img.src = objUrl;
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  const handleReportAction = async (reportType: ReportCategory, mode: 'preview' | 'download' | 'pdf' | 'send') => {
     const key = `${reportType}:${mode}`;
     setActionBusy(key);
     try {
@@ -426,7 +463,7 @@ export const DailyReportsPage: React.FC = () => {
       const d = await post('/daily-reports/send-now', {
         report_type: reportType,
         preview: mode === 'preview',
-        download: mode === 'download',
+        download: mode === 'download' || mode === 'pdf',
         recipients,
         cc: rule?.cc || '',
         bcc: rule?.bcc || '',
@@ -442,6 +479,37 @@ export const DailyReportsPage: React.FC = () => {
 
       if (mode === 'preview') {
         setPreview({ subject: d.subject, html: d.html });
+      } else if (mode === 'pdf') {
+        if (!d.reportData) throw new Error('Report data unavailable for PDF generation.');
+        const origin = window.location.origin;
+        const [clientLogoUri, appLogoUri, spandanLogoUri] = await Promise.all([
+          rasterizeUrlToPngDataUri(`${origin}/branding/grasim.png`),
+          rasterizeUrlToPngDataUri(`${origin}/branding/rakshak-logo.png`),
+          rasterizeUrlToPngDataUri(`${origin}/branding/spandan-it-logo.png`),
+        ]);
+        const routesWithMaps = await Promise.all(
+          (d.reportData.routes || []).map(async (rt: any) => ({
+            ...rt,
+            mapDataUri: rt.mapSvgUrl ? await rasterizeUrlToPngDataUri(rt.mapSvgUrl) : null,
+          }))
+        );
+        const pdfPayload = { ...d.reportData, routes: routesWithMaps };
+        const blob = await pdf(
+          <PatrolReportPDF
+            data={pdfPayload}
+            clientLogoUri={clientLogoUri}
+            appLogoUri={appLogoUri}
+            spandanLogoUri={spandanLogoUri}
+          />
+        ).toBlob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = (d.filename || `${reportType}_report.xlsx`).replace(/\.xlsx$/i, '.pdf');
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
       } else if (mode === 'download') {
         const byteChars = atob(d.excelBase64);
         const byteNumbers = new Array(byteChars.length);
@@ -831,6 +899,20 @@ export const DailyReportsPage: React.FC = () => {
                             <Eye className="h-3.5 w-3.5 text-brand-600" />
                           )}
                           Preview
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleReportAction(rt.key, 'pdf')}
+                          disabled={!!actionBusy}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-bold text-rose-700 transition hover:bg-rose-100"
+                        >
+                          {actionBusy === `${rt.key}:pdf` ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <FileText className="h-3.5 w-3.5 text-rose-600" />
+                          )}
+                          PDF
                         </button>
 
                         <button

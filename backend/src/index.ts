@@ -3921,7 +3921,116 @@ async function generateTypedReport(
   const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
   const filename = `${tenantName.replace(/[^a-zA-Z0-9]/g, '_')}_${reportType.toUpperCase()}_Report_${localDate(env, nowMs)}.xlsx`;
 
-  return { subject, html, excelBase64, filename, counts: { guards: guardStats.length, scans: scans.length, incidents: incidents.length } };
+  
+  // Structured payload for instant frontend @react-pdf/renderer PDF download
+  const orderedRouteIds: string[] = [];
+  for (const s of sessions) {
+    const rid = String(s.round_id || '');
+    if (rid && !orderedRouteIds.includes(rid)) orderedRouteIds.push(rid);
+  }
+  if (orderedRouteIds.length === 0) {
+    for (const r of rounds) {
+      const rid = String(r.id || '');
+      if (rid && !orderedRouteIds.includes(rid)) orderedRouteIds.push(rid);
+    }
+  }
+
+  const structuredRoutes = orderedRouteIds.map((rId, idx) => {
+    const rObj = roundById.get(rId);
+    const rName = rObj?.name || `Route #${idx + 1}`;
+    const rCps = checkpoints.filter((c) => String(c.round_id) === rId);
+    const rCpIds = new Set(rCps.map((c) => String(c.checkpoint_id)));
+    const rSessionIds = new Set(sessions.filter((s) => String(s.round_id) === rId).map((s) => String(s.id)));
+    const rScans = scans
+      .filter((sc) =>
+        String(sc.round_id) === rId ||
+        (sc.session_id && rSessionIds.has(String(sc.session_id))) ||
+        (!sc.round_id && rCpIds.has(String(sc.checkpoint_id)))
+      )
+      .sort((a, b) => new Date(a.scan_time || 0).getTime() - new Date(b.scan_time || 0).getTime());
+
+    const qrPts = rCps
+      .map((cp) => ({ lat: Number(cp.lat ?? cp.latitude), lng: Number(cp.lng ?? cp.longitude), id: String(cp.checkpoint_id || '') }))
+      .filter((p) => !Number.isNaN(p.lat) && !Number.isNaN(p.lng) && p.lat !== 0 && p.lng !== 0);
+    const qrIndexById = new Map(qrPts.map((q, i) => [q.id, i]));
+    const scanPts = rScans
+      .map((sc) => ({
+        lat: Number(sc.guard_lat ?? sc.guard_latitude ?? sc.latitude ?? sc.lat),
+        lng: Number(sc.guard_lng ?? sc.guard_longitude ?? sc.longitude ?? sc.lng),
+        drift: sc.distance_meters != null ? Number(sc.distance_meters) : 0,
+        qrIdx: qrIndexById.has(String(sc.checkpoint_id)) ? qrIndexById.get(String(sc.checkpoint_id))! : -1,
+      }))
+      .filter((p) => !Number.isNaN(p.lat) && !Number.isNaN(p.lng) && p.lat !== 0 && p.lng !== 0);
+
+    const allPts = [...qrPts, ...scanPts];
+    let mapSvgUrl: string | null = null;
+    if (allPts.length > 0) {
+      const spanDeg = Math.max(
+        Math.max(...allPts.map((p) => p.lat)) - Math.min(...allPts.map((p) => p.lat)),
+        Math.max(...allPts.map((p) => p.lng)) - Math.min(...allPts.map((p) => p.lng))
+      );
+      let zoom = 17;
+      if (spanDeg > 0.08) zoom = 12;
+      else if (spanDeg > 0.04) zoom = 13;
+      else if (spanDeg > 0.02) zoom = 14;
+      else if (spanDeg > 0.009) zoom = 15;
+      else if (spanDeg > 0.004) zoom = 16;
+      const qrParam = qrPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`).join(';');
+      const capParam = scanPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)},${Math.round(p.drift)},${p.qrIdx}`).join(';');
+      mapSvgUrl = `https://rakshak-api.spandangrasim.workers.dev/api/v1/public/route-map.svg?qr=${encodeURIComponent(qrParam)}&cap=${encodeURIComponent(capParam)}&z=${zoom}`;
+    }
+
+    const photos = rScans
+      .filter((s) => s.selfie_url || s.location_photo_url || s.photo_url)
+      .slice(0, 18)
+      .map((s, i) => ({
+        label: `#${i + 1} ${cpById.get(String(s.checkpoint_id))?.name || 'Checkpoint'} (${guardById.get(String(s.guard_id))?.full_name || 'Guard'})`,
+        img1: s.selfie_url || s.photo_url || '',
+        img2: s.location_photo_url || s.photo_url || '',
+      }));
+
+    return {
+      routeIndex: idx + 1,
+      routeName: rName,
+      expectedCount: qrPts.length,
+      capturedCount: scanPts.length,
+      mapSvgUrl,
+      photos,
+    };
+  }).filter((r) => r.expectedCount > 0 || r.capturedCount > 0);
+
+  const reportData = {
+    title: TITLES[reportType],
+    siteName: tenantName,
+    dateLabel,
+    kpis: {
+      guardsActive: guardStats.length,
+      runsCompleted: completedRunsCount,
+      runsTotal: sessions.length,
+      scansTotal: scans.length,
+      incidentsTotal: incidents.length,
+    },
+    sessions: sessions.slice(0, 80).map((s) => ({
+      guard_name: guardById.get(String(s.guard_id))?.full_name || 'Guard',
+      route_name: roundById.get(String(s.round_id))?.name || 'Patrol Route',
+      start_hm: s.start_time ? localHM(env, new Date(s.start_time).getTime()) : '—',
+      end_hm: s.end_time ? localHM(env, new Date(s.end_time).getTime()) : 'Active',
+      status: formatSessionStatus(s),
+    })),
+    routes: structuredRoutes,
+    incidents: incidents.map((i) => ({
+      case_number: i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '—',
+      time_hm: i.reported_at ? localHM(env, new Date(i.reported_at).getTime()) : '—',
+      priority: i.priority || 'P3',
+      title: i.title || 'Incident',
+      description: i.description || '',
+      reported_by: guardById.get(String(i.guard_id))?.full_name || 'Field Guard',
+      status: i.status || 'OPEN',
+      photo_url: i.photo_url || '',
+    })),
+  };
+
+  return { subject, html, excelBase64, filename, reportData, counts: { guards: guardStats.length, scans: scans.length, incidents: incidents.length } };
 }
 
 async function runDailyReports(env: Bindings) {
@@ -4078,6 +4187,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
           html: built.html,
           filename: built.filename,
           excelBase64: built.excelBase64,
+          reportData: built.reportData,
         });
       }
       let schedules: Record<string, { enabled: boolean; emails: string }> = {};
