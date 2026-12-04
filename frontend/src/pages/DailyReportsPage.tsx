@@ -513,6 +513,18 @@ export const DailyReportsPage: React.FC = () => {
     ).toBlob();
   };
 
+  
+  const blobToBase64 = (blob: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const res = String(reader.result || '');
+        resolve(res.includes(',') ? res.split(',')[1] : res);
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+
   const handleReportAction = async (reportType: ReportCategory, mode: 'preview' | 'download' | 'pdf' | 'send') => {
     const key = `${reportType}:${mode}`;
     setActionBusy(key);
@@ -523,6 +535,28 @@ export const DailyReportsPage: React.FC = () => {
         alert('Enter at least one recipient email address for this report first.');
         return;
       }
+
+      let pdfBase64: string | undefined;
+      let pdfFilename: string | undefined;
+
+      // When sending email from portal, generate the exact compressed @react-pdf/renderer PDF first
+      if (mode === 'send') {
+        const prep = await post('/daily-reports/send-now', {
+          report_type: reportType,
+          preview: true,
+          date_from: dateFrom || undefined,
+          date_to: dateTo || undefined,
+          guard_id: selectedGuardId || undefined,
+          shift_name: selectedShift || undefined,
+        });
+        if (!prep.success) throw new Error(prep.message || 'Failed to prepare report data.');
+        if (prep.reportData) {
+          const pdfBlob = await buildCompressedPdfBlob(prep.reportData);
+          pdfBase64 = await blobToBase64(pdfBlob);
+          pdfFilename = (prep.filename || `${reportType}_report.xlsx`).replace(/\.xlsx$/i, '.pdf');
+        }
+      }
+
       const d = await post('/daily-reports/send-now', {
         report_type: reportType,
         preview: mode === 'preview',
@@ -537,6 +571,8 @@ export const DailyReportsPage: React.FC = () => {
         date_to: dateTo || undefined,
         guard_id: selectedGuardId || undefined,
         shift_name: selectedShift || undefined,
+        pdfBase64,
+        pdfFilename,
       });
       if (!d.success) throw new Error(d.message);
 
@@ -569,7 +605,7 @@ export const DailyReportsPage: React.FC = () => {
         a.remove();
         URL.revokeObjectURL(url);
       } else {
-        alert(d.message || 'Report emailed successfully.');
+        alert(d.message || 'Report emailed successfully with compressed PDF & Excel.');
         loadLog();
       }
     } catch (e: any) {

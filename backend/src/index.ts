@@ -3378,7 +3378,7 @@ async function collectReportBrandingAndPhotos(
   return { clientLogo, appLogo, spandanLogo, photosByUrl };
 }
 
-async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment) {
+async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment, prebuiltPdfBase64?: string, prebuiltPdfName?: string) {
   try {
     const cfg = await loadTenantConfig(getSupabase(env), tenantId);
     if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
@@ -3391,7 +3391,7 @@ async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, s
       `<p>The full report is attached as a PDF${attachment ? ' (and as an Excel file)' : ''}.</p><p>Rakshak Security Patrol</p>`;
     const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
     const pdf: EmailAttachment = {
-      filename: fname + '.pdf',
+      filename: prebuiltPdfName || (fname + '.pdf'),
       contentType: 'application/pdf',
       contentBase64: reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, pdfAssets),
       ...(attachment ? { also: [attachment] } : {}),
