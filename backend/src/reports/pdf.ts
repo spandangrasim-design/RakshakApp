@@ -1,12 +1,30 @@
-// PHASE16_REPORT_PDF: Executive PDF generator with Top-Left Client Logo, Bottom-Left Spandan Logo,
-// Route-Separated GPS Maps, and Embedded Guard Selfie + Location Proof Thumbnails.
+// PHASE16_V2_REPORT_PDF: Native PDF generator supporting PNG & JPEG images,
+// Top-Left Client Logo (Grasim), Top-Right App Logo (Rakshak), Bottom-Right Vendor Logo (Spandan IT),
+// Route-Separated Maps, Route Checkpoint Photos, and Incident Evidence Photos.
 
 type Block =
   | { kind: 'h1' | 'h2' | 'h3'; text: string }
   | { kind: 'p'; text: string }
-  | { kind: 'img'; src: string; alt?: string }
-  | { kind: 'photo_grid'; items: { label: string; time: string; drift: string; selfie: string; location: string }[] }
+  | { kind: 'img'; src: string }
+  | { kind: 'photo_grid'; variant: 'checkpoint' | 'incident'; items: { label: string; sub?: string; img1: string; img1Label: string; img2?: string; img2Label?: string }[] }
   | { kind: 'table'; rows: { cells: { lines: string[]; span: number; head: boolean }[] }[] };
+
+export interface PdfImageAsset {
+  bytes: Uint8Array;
+  format: 'jpeg' | 'png';
+  width: number;
+  height: number;
+  colorType: number; // 2=RGB, 6=RGBA, 0=Gray, 3=Palette
+  idat?: Uint8Array; // Compressed zlib stream for PNG
+  palette?: Uint8Array;
+}
+
+export interface PdfBrandingAssets {
+  clientLogo?: PdfImageAsset | null;   // Top-Left: frontend/public/branding/grasim.png
+  appLogo?: PdfImageAsset | null;      // Top-Right: frontend/public/branding/rakshak-logo.png
+  spandanLogo?: PdfImageAsset | null;  // Bottom-Right: frontend/public/branding/spandan-it-logo.png
+  photosByUrl?: Record<string, PdfImageAsset>;
+}
 
 const ENT: Record<string, string> = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
@@ -26,14 +44,71 @@ function decode(s: string): string {
 
 const clean = (s: string) => decode(s.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
 
+/** Parse raw JPEG or PNG bytes into PDF-embeddable metadata without external libraries */
+export function parseImageAsset(bytes: Uint8Array): PdfImageAsset | null {
+  if (!bytes || bytes.length < 24) return null;
+  // JPEG
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    for (let p = 2; p + 10 < bytes.length;) {
+      if (bytes[p] !== 0xff) { p++; continue; }
+      const mk = bytes[p + 1];
+      if (mk >= 0xc0 && mk <= 0xc3) {
+        return {
+          bytes,
+          format: 'jpeg',
+          height: (bytes[p + 5] << 8) | bytes[p + 6],
+          width: (bytes[p + 7] << 8) | bytes[p + 8],
+          colorType: bytes[p + 9] === 1 ? 0 : 2,
+        };
+      }
+      p += 2 + ((bytes[p + 2] << 8) | bytes[p + 3]);
+    }
+    return { bytes, format: 'jpeg', width: 256, height: 256, colorType: 2 };
+  }
+  // PNG (\x89PNG\r\n\x1a\n)
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    let pos = 8;
+    let width = 0, height = 0, bitDepth = 8, colorType = 2;
+    const idatChunks: Uint8Array[] = [];
+    let palette: Uint8Array | undefined;
+    while (pos + 12 <= bytes.length) {
+      const len = ((bytes[pos] << 24) | (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]) >>> 0;
+      const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+      const data = bytes.subarray(pos + 8, pos + 8 + len);
+      if (type === 'IHDR' && data.length >= 13) {
+        width = ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) >>> 0;
+        height = ((data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]) >>> 0;
+        bitDepth = data[8];
+        colorType = data[9];
+      } else if (type === 'PLTE') {
+        palette = data;
+      } else if (type === 'IDAT') {
+        idatChunks.push(data);
+      } else if (type === 'IEND') {
+        break;
+      }
+      pos += 12 + len;
+    }
+    // Only 8-bit non-alpha RGB (colorType 2), Grayscale (0), or Indexed (3) map directly to PDF FlateDecode without alpha separation
+    if (width > 0 && height > 0 && bitDepth === 8 && (colorType === 2 || colorType === 0 || colorType === 3) && idatChunks.length > 0) {
+      const totalLen = idatChunks.reduce((s, c) => s + c.length, 0);
+      const idat = new Uint8Array(totalLen);
+      let off = 0;
+      for (const c of idatChunks) { idat.set(c, off); off += c.length; }
+      return { bytes, format: 'png', width, height, colorType, idat, palette };
+    }
+  }
+  return null;
+}
+
 export function parseReportHtml(html: string): Block[] {
   const src = html.replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style|head)[\s\S]*?<\/\1>/gi, '');
   const blocks: Block[] = [];
 
-  // Extract structured photo grids injected per route
-  const photoBlockRe = /<div\b[^>]*data-pdf-photos="([^"]*)"[^>]*><\/div>/gi;
-  const processedHtml = src.replace(photoBlockRe, (_full, encoded) => {
-    return `<pdf-photos data="${encoded}"></pdf-photos>`;
+  // Strip visual-only HTML photo wrappers so their text labels aren't duplicated as raw paragraphs
+  let processedHtml = src.replace(/<div\b[^>]*data-html-only="1"[^>]*>[\s\S]*?<\/div><!--end-html-only-->/gi, '');
+  processedHtml = processedHtml.replace(/<div\b[^>]*data-pdf-photos="([^"]*)"[^>]*data-variant="([^"]*)"[^>]*><\/div>/gi, (_f, encoded, variant) => {
+    return `<pdf-photos variant="${variant}" data="${encoded}"></pdf-photos>`;
   });
 
   const re = /<(\/?)(table|tr|th|td|h1|h2|h3|h4|p|li|br|div|thead|tbody|img|pdf-photos)\b([^>]*)>/gi;
@@ -84,17 +159,19 @@ export function parseReportHtml(html: string): Block[] {
       if (!close && tableDepth === 0) {
         flushText();
         const sm = /src\s*=\s*"([^"]*)"/i.exec(attrs);
-        const am = /alt\s*=\s*"([^"]*)"/i.exec(attrs);
-        if (sm) blocks.push({ kind: 'img', src: decode(sm[1]), alt: am ? decode(am[1]) : '' });
+        if (sm && sm[1].includes('route-map.svg')) blocks.push({ kind: 'img', src: decode(sm[1]) });
       }
     } else if (tag === 'pdf-photos') {
       if (!close && tableDepth === 0) {
         flushText();
         const dm = /data\s*=\s*"([^"]*)"/i.exec(attrs);
+        const vm = /variant\s*=\s*"([^"]*)"/i.exec(attrs);
         if (dm) {
           try {
             const parsed = JSON.parse(decode(dm[1]));
-            if (Array.isArray(parsed) && parsed.length) blocks.push({ kind: 'photo_grid', items: parsed });
+            if (Array.isArray(parsed) && parsed.length) {
+              blocks.push({ kind: 'photo_grid', variant: (vm?.[1] === 'incident' ? 'incident' : 'checkpoint'), items: parsed });
+            }
           } catch {}
         }
       }
@@ -118,12 +195,6 @@ export interface PdfMap {
   capMarkers: { x: number; y: number; label: string; far: boolean }[];
 }
 
-export interface PdfBrandingAssets {
-  clientLogoJpeg?: Uint8Array | null;   // Top-Left (Grasim Logo)
-  spandanLogoJpeg?: Uint8Array | null;  // Bottom-Left (Spandan IT Logo)
-  photosByUrl?: Record<string, Uint8Array>; // Guard Selfies & Location Proofs
-}
-
 export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
   try {
     const u = new URL(src);
@@ -136,7 +207,7 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
     const all = [...qr, ...cap];
     if (all.length === 0) return null;
 
-    const W = 660, H = 260;
+    const W = 660, H = 250;
     const cLat = all.reduce((a, p) => a + p.lat, 0) / all.length;
     const cLng = all.reduce((a, p) => a + p.lng, 0) / all.length;
     const zoom = Number(u.searchParams.get('z') || 17), n = Math.pow(2, zoom);
@@ -193,12 +264,11 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
   }
 }
 
-/** Loads all route-specific maps in the HTML report (up to 12 routes). */
 export async function collectReportMaps(html: string): Promise<Record<string, PdfMap>> {
   const out: Record<string, PdfMap> = {};
   const re = /<img\b[^>]*\bsrc\s*=\s*"([^"]*route-map\.svg[^"]*)"/gi;
   let m: RegExpExecArray | null, n = 0;
-  while ((m = re.exec(html)) && n < 12) {
+  while ((m = re.exec(html)) && n < 15) {
     const src = decode(m[1]);
     if (out[src]) continue;
     const spec = await loadRouteMapSpec(src);
@@ -207,7 +277,7 @@ export async function collectReportMaps(html: string): Promise<Record<string, Pd
   return out;
 }
 
-// ---- Helvetica metrics (units per 1000) for chars 32..126
+// ---- Helvetica font metrics
 const W = [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
 const WIN: Record<number, number> = { 0x2013: 0x96, 0x2014: 0x97, 0x2018: 0x91, 0x2019: 0x92, 0x201c: 0x93, 0x201d: 0x94, 0x2026: 0x85, 0x2022: 0x95, 0x20ac: 0x80 };
 function toWin(s: string): string {
@@ -251,47 +321,57 @@ export function reportHtmlToPdfBase64(
   const blocks = parseReportHtml(html);
   const PW = 595, PH = 842, M = 36, CWID = PW - 2 * M;
   const pages: string[][] = [[]];
-  const images: Uint8Array[] = [];
+  const images: PdfImageAsset[] = [];
 
-  const registerImage = (jpeg?: Uint8Array | null): string | null => {
-    if (!jpeg || jpeg.length < 16 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return null;
-    images.push(jpeg);
+  const registerAsset = (asset?: PdfImageAsset | null): string | null => {
+    if (!asset) return null;
+    images.push(asset);
     return `/Im${images.length}`;
   };
 
-  const clientLogoId = registerImage(assets.clientLogoJpeg);
-  const spandanLogoId = registerImage(assets.spandanLogoJpeg);
+  const clientLogoId = registerAsset(assets.clientLogo);   // Grasim Logo (Top-Left)
+  const appLogoId = registerAsset(assets.appLogo);         // Rakshak Logo (Top-Right)
+  const spandanLogoId = registerAsset(assets.spandanLogo); // Spandan Logo (Bottom-Right)
 
-  // Executive Page-1 Header Banner with Top-Left Client Logo (Grasim)
   let y = PH - M;
-  const drawPage1Banner = () => {
-    const bannerH = 58;
+
+  // Top Header: Grasim Logo on TOP-LEFT, Title in Center, Rakshak App Logo on TOP-RIGHT
+  const drawPage1Header = () => {
+    const bannerH = 62;
     const by = PH - M - bannerH;
     const o = pages[0];
-    // Deep Navy Executive Header (#0F172A) with Sky Accent Stripe (#0284C7)
+
+    // Executive Slate Header Card with Sky Blue bottom border
     o.push(`0.06 0.09 0.16 rg ${M} ${by} ${CWID} ${bannerH} re f`);
     o.push(`0.01 0.52 0.78 rg ${M} ${by} ${CWID} 3.5 re f`);
 
-    let textStartX = M + 14;
+    // TOP-LEFT: Client Logo (Grasim)
+    let leftOffset = M + 12;
     if (clientLogoId) {
-      // White pill container on Top-Left for Grasim Logo
-      const boxW = 46, boxH = 42, bx = M + 10, bby = by + 9;
+      const boxW = 48, boxH = 44, bx = M + 10, bby = by + 10;
       o.push(`1 1 1 rg ${bx} ${bby} ${boxW} ${boxH} re f`);
       o.push(`q ${boxW - 4} 0 0 ${boxH - 4} ${bx + 2} ${bby + 2} cm ${clientLogoId} Do Q`);
-      textStartX = bx + boxW + 12;
+      leftOffset = bx + boxW + 12;
     }
 
-    o.push(`BT /F2 8.5 Tf 0.22 0.74 0.97 rg ${textStartX} ${by + 40} Td (${esc(toWin('ENTERPRISE SECURITY & PATROL COMPLIANCE DIGEST'))}) Tj ET`);
-    o.push(`BT /F2 13 Tf 1 1 1 rg ${textStartX} ${by + 23} Td (${esc(toWin('RAKSHAK SMART PATROL MONITORING SYSTEM'))}) Tj ET`);
-    o.push(`BT /F1 8 Tf 0.78 0.83 0.90 rg ${textStartX} ${by + 10} Td (${esc(toWin('Multi-Factor QR Verification  |  Route-Wise GPS Audit  |  Photographic Proof'))}) Tj ET`);
+    // TOP-RIGHT: Rakshak App Logo
+    if (appLogoId) {
+      const boxW = 48, boxH = 44, rx = PW - M - boxW - 10, rby = by + 10;
+      o.push(`1 1 1 rg ${rx} ${rby} ${boxW} ${boxH} re f`);
+      o.push(`q ${boxW - 4} 0 0 ${boxH - 4} ${rx + 2} ${rby + 2} cm ${appLogoId} Do Q`);
+    }
+
+    o.push(`BT /F2 8 Tf 0.22 0.74 0.97 rg ${leftOffset} ${by + 42} Td (${esc(toWin('ENTERPRISE SECURITY & PATROL COMPLIANCE'))}) Tj ET`);
+    o.push(`BT /F2 12.5 Tf 1 1 1 rg ${leftOffset} ${by + 26} Td (${esc(toWin('RAKSHAK SMART PATROL SYSTEM'))}) Tj ET`);
+    o.push(`BT /F1 7.8 Tf 0.78 0.83 0.90 rg ${leftOffset} ${by + 12} Td (${esc(toWin('Route-Wise GPS Audit  |  Photographic Proofs  |  Incident Log'))}) Tj ET`);
     y = by - 14;
   };
 
-  drawPage1Banner();
+  drawPage1Header();
 
   const ops = () => pages[pages.length - 1];
   const newPage = () => { pages.push([]); y = PH - M; };
-  const need = (h: number) => { if (y - h < M + 34) { newPage(); return true; } return false; };
+  const need = (h: number) => { if (y - h < M + 36) { newPage(); return true; } return false; };
 
   const text = (s: string, x: number, yy: number, size: number, bold: boolean, rgb = '0.1 0.12 0.16') =>
     ops().push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${rgb} rg ${x.toFixed(1)} ${yy.toFixed(1)} Td (${esc(toWin(s))}) Tj ET`);
@@ -303,20 +383,18 @@ export function reportHtmlToPdfBase64(
 
   for (let bi = 0; bi < blocks.length; bi++) {
     const b = blocks[bi];
-    // Skip redundant top title text if already rendered in banner
-    if (bi === 0 && b.kind === 'p' && /Spandan IT Professionals/i.test(b.text)) continue;
+    if (bi === 0 && b.kind === 'p' && /Spandan IT/i.test(b.text)) continue;
 
     if (b.kind === 'h1' || b.kind === 'h2') {
-      const size = b.kind === 'h1' ? 14.5 : 13;
+      const size = b.kind === 'h1' ? 14 : 12.5;
       const lines = wrap(b.text, CWID, size, true);
-      need(lines.length * (size + 4) + 8);
+      need(lines.length * (size + 4) + 6);
       for (const l of lines) { y -= size + 2; text(l, M, y, size, true, '0.06 0.09 0.16'); y -= 2; }
-      y -= 4;
+      y -= 3;
     } else if (b.kind === 'h3') {
       const lines = wrap(b.text, CWID, 10.5, true);
       need(lines.length * 14 + 14);
       y -= 6;
-      // Accent bar before section header
       rect(M, y - 11, 3, 12, '0.01 0.52 0.78');
       for (const l of lines) { y -= 12; text(l, M + 8, y, 10.5, true, '0.06 0.09 0.16'); }
       y -= 5;
@@ -328,7 +406,7 @@ export function reportHtmlToPdfBase64(
       const mp = maps[b.src];
       if (!mp) continue;
       const sc = Math.min(1, CWID / mp.w), hh = mp.h * sc;
-      need(hh + 14);
+      need(hh + 12);
       const x0 = M, yb = y - hh;
       const px = (v: number) => (x0 + v * sc).toFixed(2), py = (v: number) => (yb + (mp.h - v) * sc).toFixed(2);
       const o = ops();
@@ -338,7 +416,7 @@ export function reportHtmlToPdfBase64(
       };
       o.push(`q 0.95 0.96 0.98 rg ${x0} ${yb.toFixed(2)} ${(mp.w * sc).toFixed(2)} ${hh.toFixed(2)} re f ${x0} ${yb.toFixed(2)} ${(mp.w * sc).toFixed(2)} ${hh.toFixed(2)} re W n`);
       for (const t of mp.tiles) {
-        const tid = registerImage(t.jpeg);
+        const tid = registerAsset({ bytes: t.jpeg, format: 'jpeg', width: 256, height: 256, colorType: 2 });
         if (tid) o.push(`q ${(256 * sc).toFixed(3)} 0 0 ${(256 * sc).toFixed(3)} ${px(t.x)} ${py(t.y + 256)} cm ${tid} Do Q`);
       }
       for (const r of mp.rings) o.push(`0.02 0.59 0.41 RG 1.2 w [4 3] 0 d ${circle(x0 + r.x * sc, yb + (mp.h - r.y) * sc, r.r * sc)} S [] 0 d`);
@@ -364,14 +442,13 @@ export function reportHtmlToPdfBase64(
       }
       o.push('Q');
       o.push(`0.75 0.80 0.86 RG 0.8 w ${x0} ${yb.toFixed(2)} ${(mp.w * sc).toFixed(2)} ${hh.toFixed(2)} re S`);
-      y = yb - 10;
+      y = yb - 8;
     } else if (b.kind === 'photo_grid') {
-      // Compact 3-cards-per-row grid showing Guard Selfie + Location Proof side-by-side inside each route section
       const cols = 3;
       const gap = 8;
       const cardW = (CWID - gap * (cols - 1)) / cols;
-      const cardH = 88;
-      const imgSize = 52;
+      const cardH = b.variant === 'incident' ? 112 : 90;
+      const imgSize = b.variant === 'incident' ? 76 : 54;
 
       for (let i = 0; i < b.items.length; i += cols) {
         need(cardH + 8);
@@ -379,29 +456,36 @@ export function reportHtmlToPdfBase64(
         rowItems.forEach((item, cIdx) => {
           const cx = M + cIdx * (cardW + gap);
           const cy = y - cardH;
-          rect(cx, cy, cardW, cardH, '0.98 0.99 1.0', '0.82 0.86 0.91');
-          // Header strip inside card
-          rect(cx, cy + cardH - 16, cardW, 16, '0.93 0.95 0.98');
-          const title = item.label.length > 24 ? item.label.slice(0, 22) + '..' : item.label;
+          const borderRgb = b.variant === 'incident' ? '0.98 0.75 0.55' : '0.82 0.86 0.91';
+          const hdrRgb = b.variant === 'incident' ? '1.0 0.96 0.92' : '0.93 0.95 0.98';
+          rect(cx, cy, cardW, cardH, '0.99 0.995 1.0', borderRgb);
+          rect(cx, cy + cardH - 16, cardW, 16, hdrRgb);
+          const title = item.label.length > 26 ? item.label.slice(0, 24) + '..' : item.label;
           text(title, cx + 5, cy + cardH - 11, 7.2, true, '0.06 0.09 0.16');
 
-          const sId = registerImage(assets.photosByUrl?.[item.selfie]);
-          const lId = registerImage(assets.photosByUrl?.[item.location]);
+          const id1 = registerAsset(assets.photosByUrl?.[item.img1]);
           const imgY = cy + 16;
 
-          // Left box: Guard Selfie
-          const sx = cx + 8;
-          rect(sx, imgY, imgSize, imgSize, '0.92 0.94 0.96', '0.78 0.82 0.87');
-          if (sId) ops().push(`q ${imgSize} 0 0 ${imgSize} ${sx} ${imgY} cm ${sId} Do Q`);
-          else text('No Selfie', sx + 9, imgY + 24, 6.5, false, '0.5 0.55 0.6');
-          text('1. Guard Selfie', sx + 2, cy + 6, 6.3, true, '0.15 0.39 0.92');
+          if (b.variant === 'incident') {
+            const ix = cx + (cardW - imgSize) / 2;
+            rect(ix, imgY, imgSize, imgSize, '0.94 0.95 0.97', '0.80 0.84 0.88');
+            if (id1) ops().push(`q ${imgSize} 0 0 ${imgSize} ${ix} ${imgY} cm ${id1} Do Q`);
+            else text('No Photo Attached', ix + 10, imgY + 34, 6.5, false, '0.5 0.55 0.6');
+            text(item.img1Label || 'Incident Evidence', cx + 8, cy + 6, 6.5, true, '0.76 0.25 0.05');
+          } else {
+            const id2 = registerAsset(item.img2 ? assets.photosByUrl?.[item.img2] : null);
+            const sx = cx + 8;
+            rect(sx, imgY, imgSize, imgSize, '0.92 0.94 0.96', '0.78 0.82 0.87');
+            if (id1) ops().push(`q ${imgSize} 0 0 ${imgSize} ${sx} ${imgY} cm ${id1} Do Q`);
+            else text('No Selfie', sx + 9, imgY + 24, 6.5, false, '0.5 0.55 0.6');
+            text(item.img1Label || '1. Guard Selfie', sx + 2, cy + 6, 6.3, true, '0.15 0.39 0.92');
 
-          // Right box: Location Proof
-          const lx = sx + imgSize + 10;
-          rect(lx, imgY, imgSize, imgSize, '0.92 0.94 0.96', '0.78 0.82 0.87');
-          if (lId) ops().push(`q ${imgSize} 0 0 ${imgSize} ${lx} ${imgY} cm ${lId} Do Q`);
-          else text('No Photo', lx + 11, imgY + 24, 6.5, false, '0.5 0.55 0.6');
-          text('2. Location Proof', lx, cy + 6, 6.3, true, '0.02 0.59 0.41');
+            const lx = sx + imgSize + 10;
+            rect(lx, imgY, imgSize, imgSize, '0.92 0.94 0.96', '0.78 0.82 0.87');
+            if (id2) ops().push(`q ${imgSize} 0 0 ${imgSize} ${lx} ${imgY} cm ${id2} Do Q`);
+            else text('No Photo', lx + 11, imgY + 24, 6.5, false, '0.5 0.55 0.6');
+            text(item.img2Label || '2. Location Proof', lx, cy + 6, 6.3, true, '0.02 0.59 0.41');
+          }
         });
         y -= cardH + 8;
       }
@@ -455,17 +539,19 @@ export function reportHtmlToPdfBase64(
     }
   }
 
-  // Bottom Footer with Bottom-Left Spandan IT Logo on every page
+  // Footer with Spandan IT Logo at BOTTOM-RIGHT corner on every page
   const totalPages = pages.length;
   pages.forEach((p, i) => {
-    p.push(`0.82 0.86 0.90 RG 0.6 w ${M} 34 m ${PW - M} 34 l S`);
-    let footerTextX = M;
+    p.push(`0.82 0.86 0.90 RG 0.6 w ${M} 36 m ${PW - M} 36 l S`);
+    p.push(`BT /F2 7.5 Tf 0.20 0.25 0.33 rg ${M} 22 Td (${esc(toWin(footerText))}) Tj ET`);
+    p.push(`BT /F1 7.0 Tf 0.45 0.50 0.58 rg ${M} 12 Td (${esc(toWin('Page ' + (i + 1) + ' of ' + totalPages + '   •   https://spandanitperipherals.github.io/'))}) Tj ET`);
+
+    // BOTTOM-RIGHT: Spandan IT Peripherals Logo
     if (spandanLogoId) {
-      p.push(`q 22 0 0 18 ${M} 11 cm ${spandanLogoId} Do Q`);
-      footerTextX = M + 28;
+      const logoW = 54, logoH = 22;
+      const lx = PW - M - logoW;
+      p.push(`q ${logoW} 0 0 ${logoH} ${lx} 10 cm ${spandanLogoId} Do Q`);
     }
-    p.push(`BT /F2 7.5 Tf 0.20 0.25 0.33 rg ${footerTextX} 21 Td (${esc(toWin('Spandan IT Peripherals  |  ' + footerText))}) Tj ET`);
-    p.push(`BT /F1 7.0 Tf 0.45 0.50 0.58 rg ${footerTextX} 12 Td (${esc(toWin('https://spandanitperipherals.github.io/   •   Page ' + (i + 1) + ' of ' + totalPages))}) Tj ET`);
   });
 
   // Assemble PDF binary stream
@@ -476,23 +562,22 @@ export function reportHtmlToPdfBase64(
     for (let i = 0; i < u.length; i += 8192) t += String.fromCharCode(...u.subarray(i, i + 8192));
     return t;
   };
-  const jpegInfo = (j: Uint8Array) => {
-    for (let p = 2; p + 10 < j.length;) {
-      if (j[p] !== 0xff) { p++; continue; }
-      const mk = j[p + 1];
-      if (mk >= 0xc0 && mk <= 0xc3) return { h: (j[p + 5] << 8) | j[p + 6], w: (j[p + 7] << 8) | j[p + 8], c: j[p + 9] };
-      p += 2 + ((j[p + 2] << 8) | j[p + 3]);
-    }
-    return { w: 256, h: 256, c: 3 };
-  };
 
   objs[1] = '<< /Type /Catalog /Pages 2 0 R >>';
   objs[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
   objs[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
   const imgBase = 5;
-  images.forEach((j, i) => {
-    const info = jpegInfo(j);
-    objs[imgBase + i] = `<< /Type /XObject /Subtype /Image /Width ${info.w} /Height ${info.h} /ColorSpace ${info.c === 1 ? '/DeviceGray' : '/DeviceRGB'} /BitsPerComponent 8 /Filter /DCTDecode /Length ${j.length} >>\nstream\n${bin(j)}\nendstream`;
+
+  images.forEach((asset, i) => {
+    if (asset.format === 'png' && asset.idat) {
+      const cs = asset.colorType === 0 ? '/DeviceGray' : asset.colorType === 3 ? '/DeviceRGB' : '/DeviceRGB';
+      const colors = asset.colorType === 0 ? 1 : 3;
+      const decodeParms = `/DecodeParms << /Predictor 15 /Colors ${colors} /BitsPerComponent 8 /Columns ${asset.width} >>`;
+      objs[imgBase + i] = `<< /Type /XObject /Subtype /Image /Width ${asset.width} /Height ${asset.height} /ColorSpace ${cs} /BitsPerComponent 8 /Filter /FlateDecode ${decodeParms} /Length ${asset.idat.length} >>\nstream\n${bin(asset.idat)}\nendstream`;
+    } else {
+      const cs = asset.colorType === 0 ? '/DeviceGray' : '/DeviceRGB';
+      objs[imgBase + i] = `<< /Type /XObject /Subtype /Image /Width ${asset.width} /Height ${asset.height} /ColorSpace ${cs} /BitsPerComponent 8 /Filter /DCTDecode /Length ${asset.bytes.length} >>\nstream\n${bin(asset.bytes)}\nendstream`;
+    }
   });
 
   const xobj = images.length ? ` /XObject << ${images.map((_, i) => `/Im${i + 1} ${imgBase + i} 0 R`).join(' ')} >>` : '';
