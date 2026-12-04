@@ -2584,7 +2584,7 @@ async function dispatchRouteCompletionReport(
       ? (validDrifts.reduce((a, c) => a + c, 0) / validDrifts.length).toFixed(1) + ' m'
       : '—';
 
-    const mapHtml = buildStaticRouteMapSvg(checkpoints, scans);
+    const mapHtml = buildStaticRouteMapSvg(checkpoints, scans, rounds, cpById, guardById);
     const startMs = new Date(session.start_time).getTime();
     const endMs = new Date(doneAt).getTime();
     const startHM = localHM(env, startMs);
@@ -3241,12 +3241,68 @@ async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups,
 }
 
 // PHASE14_REPORT_PDF: report mails = short message + PDF (+ the Excel that used to be attached). Falls back to the old HTML mail on any problem.
+
+async function loadJpegFromR2OrUrl(env: Bindings, url?: string | null): Promise<Uint8Array | null> {
+  if (!url) return null;
+  try {
+    const mediaIdx = url.indexOf('/api/v1/media/');
+    if (mediaIdx !== -1 && env.R2_BUCKET) {
+      const key = url.slice(mediaIdx + '/api/v1/media/'.length);
+      const obj = await env.R2_BUCKET.get(key);
+      if (obj) {
+        const bytes = new Uint8Array(await obj.arrayBuffer());
+        if (bytes[0] === 0xff && bytes[1] === 0xd8) return bytes;
+      }
+    }
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return bytes[0] === 0xff && bytes[1] === 0xd8 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tenantId: string, html: string): Promise<import('./reports/pdf').PdfBrandingAssets> {
+  const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
+  const clientLogoJpeg = await loadJpegFromR2OrUrl(env, tenant?.logo_url);
+  const spandanLogoUrl = 'https://rakshakapp.pages.dev/branding/spandan-it-logo.jpg';
+  const spandanLogoJpeg = await loadJpegFromR2OrUrl(env, spandanLogoUrl);
+
+  const photosByUrl: Record<string, Uint8Array> = {};
+  const urls = new Set<string>();
+  const re = /data-pdf-photos="([^"]*)"/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    try {
+      const decoded = m[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+      const arr = JSON.parse(decoded);
+      for (const item of arr) {
+        if (item.selfie) urls.add(item.selfie);
+        if (item.location) urls.add(item.location);
+      }
+    } catch {}
+  }
+
+  // Cap at 36 images (18 checkpoints x 2 photos) to stay well within Worker subrequest limits
+  const targetUrls = [...urls].slice(0, 36);
+  await Promise.all(
+    targetUrls.map(async (u) => {
+      const b = await loadJpegFromR2OrUrl(env, u);
+      if (b) photosByUrl[u] = b;
+    })
+  );
+
+  return { clientLogoJpeg, spandanLogoJpeg, photosByUrl };
+}
+
 async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment) {
   try {
     const cfg = await loadTenantConfig(getSupabase(env), tenantId);
     if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
     const sum = reportMailSummary(html);
-    const maps = await collectReportMaps(html); // the patrol route map picture, drawn into the PDF
+    const maps = await collectReportMaps(html);
+    const pdfAssets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId, html);
     const e = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const body = `<p>Hello,</p><p>${e(sum.title || subject)}${sum.sub ? '<br>' + e(sum.sub) : ''}</p>` +
       (sum.kpis.length ? `<p>${sum.kpis.map(e).join('<br>')}</p>` : '') +
@@ -3255,7 +3311,7 @@ async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, s
     const pdf: EmailAttachment = {
       filename: fname + '.pdf',
       contentType: 'application/pdf',
-      contentBase64: reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps),
+      contentBase64: reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, pdfAssets),
       ...(attachment ? { also: [attachment] } : {}),
     };
     return await sendTenantEmailTo(env, tenantId, m, subject, body, pdf);
@@ -3363,7 +3419,14 @@ async function guardsActiveBetween(supabase: any, tenantId: string, wStart: stri
 // =====================================================================
 type ReportCategory = 'route_completion' | 'individual' | 'shift' | 'daily' | 'weekly' | 'monthly' | 'incident';
 
-function buildStaticRouteMapSvg(checkpoints: any[], scans: any[], apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev'): string {
+function buildSingleRouteMapBlock(
+  routeTitle: string,
+  checkpoints: any[],
+  scans: any[],
+  cpById: Map<string, any>,
+  guardById: Map<string, any>,
+  apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev'
+): string {
   const qrPts: { lat: number; lng: number; id: string; name: string }[] = [];
   const scanPts: { lat: number; lng: number; drift?: number; qrIdx: number }[] = [];
 
@@ -3391,9 +3454,7 @@ function buildStaticRouteMapSvg(checkpoints: any[], scans: any[], apiOrigin = 'h
     }
   });
 
-  if (qrPts.length === 0 && scanPts.length === 0) {
-    return `<div style="padding:14px;background:#f8fafc;border:1px dashed #cbd5e1;border-radius:8px;color:#64748b;font-size:12px;text-align:center;">No GPS coordinates recorded for route map snapshot in this window.</div>`;
-  }
+  if (qrPts.length === 0 && scanPts.length === 0) return '';
 
   const allPts = [...qrPts, ...scanPts];
   const minLat = Math.min(...allPts.map((p) => p.lat));
@@ -3417,44 +3478,84 @@ function buildStaticRouteMapSvg(checkpoints: any[], scans: any[], apiOrigin = 'h
   const compositeMapUrl = `${apiOrigin}/api/v1/public/route-map.svg?qr=${encodeURIComponent(qrParam)}&cap=${encodeURIComponent(capParam)}&z=${zoom}`;
   const gmapsRouteUrl = `https://www.google.com/maps/search/?api=1&query=${centerLat.toFixed(6)},${centerLng.toFixed(6)}`;
 
-  const pinBadgesHtml = qrPts.slice(0, 12).map((qp, idx) => {
-    const cap = scanPts.find((s) => s.qrIdx === idx) || scanPts[idx];
-    const drift = cap?.drift != null ? Number(cap.drift) : null;
-    const withinLimit = drift == null || drift <= 50;
-    const targetUrl = cap
-      ? `https://www.google.com/maps/dir/?api=1&origin=${qp.lat.toFixed(6)},${qp.lng.toFixed(6)}&destination=${cap.lat.toFixed(6)},${cap.lng.toFixed(6)}`
-      : `https://www.google.com/maps?q=${qp.lat.toFixed(6)},${qp.lng.toFixed(6)}`;
-    return `
-      <div style="display:inline-block;margin:4px 6px 4px 0;padding:6px 10px;background:#ffffff;border:1px solid ${withinLimit ? '#bbf7d0' : '#fecaca'};border-radius:8px;font-size:11px;vertical-align:top;">
-        <span style="display:inline-block;padding:1px 6px;border-radius:4px;background:#059669;color:#fff;font-weight:700;">QR #${idx + 1}</span>
-        <strong style="color:#0f172a;margin-left:4px;">${esc(qp.name)}</strong>
-        ${cap ? `
-          <span style="margin-left:6px;padding:1px 6px;border-radius:4px;background:${withinLimit ? '#2563eb' : '#dc2626'};color:#fff;font-weight:700;">Cap #${idx + 1}</span>
-          <span style="margin-left:5px;font-weight:700;color:${withinLimit ? '#15803d' : '#b91c1c'};">${drift != null ? drift.toFixed(1) + 'm' : 'Verified'}</span>
-        ` : `<span style="margin-left:6px;color:#64748b;">Pending</span>`}
-        <a href="${targetUrl}" target="_blank" style="margin-left:6px;color:#2563eb;font-weight:700;text-decoration:none;">Pin ↗</a>
-      </div>
-    `;
-  }).join('');
+  // Build Guard Selfie + Location Proof photo payload for this route
+  const photoItems = scans
+    .filter((s) => s.selfie_url || s.location_photo_url || s.photo_url)
+    .slice(0, 9)
+    .map((s, idx) => {
+      const cp = cpById.get(String(s.checkpoint_id));
+      const g = guardById.get(String(s.guard_id));
+      return {
+        label: `#${idx + 1} ${cp?.name || 'Checkpoint'} (${g?.full_name || 'Guard'})`,
+        time: s.scan_time ? new Date(s.scan_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '',
+        drift: s.distance_meters != null ? `${Number(s.distance_meters).toFixed(0)}m` : 'OK',
+        selfie: s.selfie_url || s.photo_url || '',
+        location: s.location_photo_url || s.photo_url || '',
+      };
+    });
+
+  const encodedPhotos = esc(JSON.stringify(photoItems));
+
+  const photoHtmlCards = photoItems.length > 0 ? `
+    <div style="margin-top:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:left;">
+      ${photoItems.map((p) => `
+        <div style="background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:6px;">
+          <div style="font-size:10px;font-weight:700;color:#0f172a;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(p.label)}</div>
+          <div style="display:flex;gap:6px;">
+            <div style="flex:1;text-align:center;">
+              ${p.selfie ? `<img src="${esc(p.selfie)}" style="width:100%;height:56px;object-fit:cover;border-radius:4px;border:1px solid #e2e8f0;" />` : '<div style="height:56px;background:#f1f5f9;font-size:9px;line-height:56px;color:#94a3b8;">No Selfie</div>'}
+              <div style="font-size:9px;color:#2563eb;font-weight:700;margin-top:2px;">1. Guard Selfie</div>
+            </div>
+            <div style="flex:1;text-align:center;">
+              ${p.location ? `<img src="${esc(p.location)}" style="width:100%;height:56px;object-fit:cover;border-radius:4px;border:1px solid #e2e8f0;" />` : '<div style="height:56px;background:#f1f5f9;font-size:9px;line-height:56px;color:#94a3b8;">No Photo</div>'}
+              <div style="font-size:9px;color:#059669;font-weight:700;margin-top:2px;">2. Location Proof</div>
+            </div>
+          </div>
+        </div>
+      `).join('')}
+    </div>
+    <div data-pdf-photos="${encodedPhotos}"></div>
+  ` : '';
 
   return `
     <div style="margin-top:14px;border:1px solid #cbd5e1;border-radius:10px;overflow:hidden;background:#ffffff;">
       <div style="background:#0f172a;color:#ffffff;padding:10px 14px;font-size:12px;font-weight:bold;">
-        🗺️ Patrol Route Map (Expected QR Locations vs Guard Capture Locations)
+        Route Map: ${esc(routeTitle)} (Expected QR vs Guard Capture + Visual Proofs)
       </div>
       <div style="padding:8px 14px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:11px;color:#334155;">
-        <span style="display:inline-block;padding:2px 7px;border-radius:4px;background:#059669;color:#fff;font-weight:bold;margin-right:8px;">QR #</span> Expected Checkpoint (${qrPts.length})
-        <span style="display:inline-block;padding:2px 7px;border-radius:4px;background:#2563eb;color:#fff;font-weight:bold;margin:0 8px;">Cap #</span> Guard Capture (${scanPts.length})
+        <span style="display:inline-block;padding:2px 7px;border-radius:4px;background:#059669;color:#fff;font-weight:bold;margin-right:8px;">QR #</span> Expected (${qrPts.length})
+        <span style="display:inline-block;padding:2px 7px;border-radius:4px;background:#2563eb;color:#fff;font-weight:bold;margin:0 8px;">Cap #</span> Captured (${scanPts.length})
         <a href="${gmapsRouteUrl}" target="_blank" style="float:right;color:#2563eb;font-weight:bold;text-decoration:none;">Open Exact Pins in Google Maps ↗</a>
       </div>
       <div style="padding:10px;background:#f1f5f9;text-align:center;">
-        <img src="${compositeMapUrl}" width="660" height="300" alt="Patrol Route GPS Map" style="width:100%;max-width:660px;height:auto;border-radius:8px;border:1px solid #cbd5e1;display:block;margin:0 auto;" />
-        <div style="max-width:660px;margin:8px auto 0;text-align:left;">
-          ${pinBadgesHtml}
-        </div>
+        <img src="${compositeMapUrl}" width="660" height="260" alt="Patrol Route GPS Map - ${esc(routeTitle)}" style="width:100%;max-width:660px;height:auto;border-radius:8px;border:1px solid #cbd5e1;display:block;margin:0 auto;" />
+        ${photoHtmlCards}
       </div>
     </div>
   `;
+}
+
+function buildStaticRouteMapSvg(
+  checkpoints: any[],
+  scans: any[],
+  rounds: any[] = [],
+  cpById: Map<string, any> = new Map(),
+  guardById: Map<string, any> = new Map(),
+  apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev'
+): string {
+  if (rounds.length > 0) {
+    const blocks = rounds.map((r) => {
+      const rId = String(r.id);
+      const rCps = checkpoints.filter((c) => String(c.round_id) === rId);
+      const cpIds = new Set(rCps.map((c) => String(c.checkpoint_id)));
+      const rScans = scans.filter((s) => String(s.round_id) === rId || cpIds.has(String(s.checkpoint_id)));
+      if (rCps.length === 0 && rScans.length === 0) return '';
+      return buildSingleRouteMapBlock(r.name || 'Patrol Route', rCps, rScans, cpById, guardById, apiOrigin);
+    }).filter(Boolean);
+
+    if (blocks.length > 0) return blocks.join('\n');
+  }
+  return buildSingleRouteMapBlock('Site Patrol Route', checkpoints, scans, cpById, guardById, apiOrigin);
 }
 
 // PHASE11_DAILY_WINDOW
@@ -3648,7 +3749,7 @@ async function generateTypedReport(
         </tbody>
       </table>
 
-      ${buildStaticRouteMapSvg(checkpoints, scans)}
+      ${buildStaticRouteMapSvg(checkpoints, scans, rounds, cpById, guardById)}
 
       <h3 style="margin:18px 0 10px;font-size:14px;color:#0f172a;">Incidents Reported (${incidents.length})</h3>
       <table style="width:100%;border-collapse:collapse;border:1px solid #fed7aa;">
