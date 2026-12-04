@@ -319,7 +319,9 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
 
     const uniqueCps = new Set(bucket.map((s) => s.checkpoint_id)).size;
     const isCompleted = uniqueCps >= totalStops && totalStops > 0;
-    const isHandover = !!nextScan && nextScan.guard_id !== first.guard_id;
+    // PHASE15_HANDOVER_FIX: a handover means the next guard scanned this route soon after (within 60 min), not hours later.
+    const isHandover = !!nextScan && nextScan.guard_id !== first.guard_id &&
+      (new Date(nextScan.scan_time).getTime() - new Date(last.scan_time).getTime()) <= 60 * 60000;
 
     let runStatus: 'COMPLETED' | 'IN_PROGRESS' | 'PAUSED' | 'PARTIAL' = 'IN_PROGRESS';
     let endReason: string | undefined = undefined;
