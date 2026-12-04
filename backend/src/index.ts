@@ -2993,12 +2993,115 @@ function chunkBase64(str: string, size = 76): string {
 
 
 
-function resolveEmailProvider(cfg: Record<string, string>): 'SMTP' | 'GMAIL_OAUTH' {
+function resolveEmailProvider(cfg: Record<string, string>): 'M365_GRAPH' | 'SMTP' | 'GMAIL_OAUTH' {
   const explicit = String(cfg['EMAIL_PROVIDER'] || '').trim().toUpperCase();
+  if (explicit === 'M365_GRAPH' || explicit === 'GRAPH' || explicit === 'MICROSOFT_GRAPH') return 'M365_GRAPH';
   if (explicit === 'SMTP' || explicit === 'OFFICE365' || explicit === 'CUSTOM_SMTP') return 'SMTP';
   if (explicit === 'GMAIL_OAUTH' || explicit === 'OAUTH') return 'GMAIL_OAUTH';
+  if (cfg['ENABLE_M365_GRAPH'] === 'true' && String(cfg['M365_TENANT_ID'] || '').trim()) return 'M365_GRAPH';
   if (String(cfg['SMTP_HOST'] || '').trim()) return 'SMTP';
   return 'GMAIL_OAUTH';
+}
+
+async function sendViaMicrosoftGraph(
+  cfg: Record<string, string>,
+  params: {
+    to: string[];
+    cc?: string[];
+    bcc?: string[];
+    subject: string;
+    html: string;
+    senderEmail?: string;
+    attachment?: EmailAttachment;
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  const tenantId = String(cfg['M365_TENANT_ID'] || '').trim();
+  const clientId = String(cfg['M365_CLIENT_ID'] || '').trim();
+  const clientSecret = String(cfg['M365_CLIENT_SECRET'] || '').trim();
+  const senderEmail = String(params.senderEmail || cfg['M365_SENDER_EMAIL'] || cfg['SMTP_FROM_EMAIL'] || cfg['SMTP_USER'] || '').trim();
+
+  if (!tenantId || !clientId || !clientSecret || !senderEmail) {
+    return { ok: false, error: 'Missing Microsoft Graph OAuth2 settings (Tenant ID, Client ID, Client Secret, or Sender Email).' };
+  }
+  if (!params.to || params.to.length === 0) {
+    return { ok: false, error: 'No recipient email addresses provided.' };
+  }
+
+  try {
+    // 1. Obtain OAuth2 Client Credentials access token from Microsoft Entra ID
+    const tokenUrl = `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`;
+    const tokenRes = await fetch(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        scope: 'https://graph.microsoft.com/.default',
+        grant_type: 'client_credentials',
+      }).toString(),
+    });
+
+    const tokenJson: any = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok || !tokenJson.access_token) {
+      return {
+        ok: false,
+        error: `Entra ID Token Error (${tokenRes.status}): ${tokenJson.error_description || tokenJson.error || 'Invalid credentials'}`,
+      };
+    }
+
+    // 2. Build Graph API sendMail payload (supports PDF + Excel attachments up to 3MB each)
+    const attachmentsList: any[] = [];
+    if (params.attachment) {
+      const allAtts: EmailAttachment[] = [params.attachment, ...(params.attachment.also || [])];
+      for (const att of allAtts) {
+        attachmentsList.push({
+          '@odata.type': '#microsoft.graph.fileAttachment',
+          name: att.filename,
+          contentType: att.contentType,
+          contentBytes: att.contentBase64,
+        });
+      }
+    }
+
+    const toRecipients = [...new Set(params.to.filter(Boolean))].map((address) => ({ emailAddress: { address } }));
+    const ccRecipients = [...new Set((params.cc || []).filter(Boolean))].map((address) => ({ emailAddress: { address } }));
+    const bccRecipients = [...new Set((params.bcc || []).filter(Boolean))].map((address) => ({ emailAddress: { address } }));
+
+    const mailPayload: any = {
+      message: {
+        subject: params.subject,
+        body: {
+          contentType: 'HTML',
+          content: params.html,
+        },
+        toRecipients,
+        ...(ccRecipients.length ? { ccRecipients } : {}),
+        ...(bccRecipients.length ? { bccRecipients } : {}),
+        ...(attachmentsList.length ? { attachments: attachmentsList } : {}),
+      },
+      saveToSentItems: true,
+    };
+
+    const sendUrl = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(senderEmail)}/sendMail`;
+    const sendRes = await fetch(sendUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenJson.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(mailPayload),
+    });
+
+    if (!sendRes.ok) {
+      const errJson: any = await sendRes.json().catch(() => ({}));
+      const msg = errJson?.error?.message || `HTTP ${sendRes.status}`;
+      return { ok: false, error: `Microsoft Graph sendMail Error: ${msg}` };
+    }
+
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Network error calling Microsoft Graph API.' };
+  }
 }
 
 async function sendViaSmtp(
@@ -3444,6 +3547,17 @@ async function sendTenantEmail(
 ): Promise<{ ok: boolean; error?: string }> {
   const supabase = getSupabase(env);
   const cfg = await loadTenantConfig(supabase, tenantId);
+  if (resolveEmailProvider(cfg) === 'M365_GRAPH') {
+    return sendViaMicrosoftGraph(cfg, {
+      to: recipients,
+      subject,
+      html,
+      senderEmail: cfg['M365_SENDER_EMAIL'] || cfg['SMTP_FROM_EMAIL'] || cfg['SMTP_USER'],
+      attachment,
+      cc: extra?.cc,
+      bcc: extra?.bcc,
+    });
+  }
   if (resolveEmailProvider(cfg) === 'SMTP') {
     return sendViaSmtp(cfg, {
       to: recipients,
@@ -5877,7 +5991,7 @@ app.post('/api/v1/incidents', async (c) => {
 
     // Only dispatch Gmail if licensed to this tenant
     let emailResult: { ok: boolean; recipients: string[]; error?: string } = { ok: false, recipients: [], error: 'Module not licensed' };
-    if (tenantFeatures.module_integrations?.channels?.gmail_oauth) {
+    if (tenantFeatures.module_integrations?.channels?.gmail_oauth || tenantFeatures.module_integrations?.channels?.smtp) {
       emailResult = await sendPlantIncidentEmail(c.env, {
         incidentId: incidentUuid,
         priority: body.priority || '',
@@ -6512,11 +6626,19 @@ app.post('/api/v1/admin/test-smtp', async (c) => {
     }
 
     const smtpHost = String(cfg['SMTP_HOST'] || '').trim();
-    if (!smtpHost) {
-      return c.json({ success: false, message: 'SMTP Host is empty. Click "Office 365 Preset" (smtp.office365.com) and save first.' }, 400);
+    if (resolveEmailProvider(cfg) !== 'M365_GRAPH' && !smtpHost) {
+      return c.json({ success: false, message: 'SMTP Host is empty. Select Microsoft Graph API or click "Office 365 Preset" and save first.' }, 400);
     }
 
-    const res = await sendViaSmtp(cfg, {
+    const useGraph = resolveEmailProvider(cfg) === 'M365_GRAPH';
+    const res = useGraph
+      ? await sendViaMicrosoftGraph(cfg, {
+          to: recipients,
+          subject: '[Rakshak Patrol] Microsoft 365 Graph API Configuration Test',
+          html: '<div style="font-family:Arial,sans-serif;padding:16px;border:1px solid #e2e8f0;border-radius:8px;"><h3 style="margin:0 0 8px;color:#0f172a;">Microsoft 365 Graph API Connected</h3><p style="margin:0;color:#334155;">This test email confirms that Rakshak Security Patrol is sending emails via Microsoft Graph API OAuth2.</p></div>',
+          senderEmail: cfg['M365_SENDER_EMAIL'] || cfg['SMTP_FROM_EMAIL'] || cfg['SMTP_USER'],
+        })
+      : await sendViaSmtp(cfg, {
       to: recipients,
       subject: '[Rakshak Patrol] Office 365 / SMTP Configuration Test',
       html: '<div style="font-family:Arial,sans-serif;padding:16px;border:1px solid #e2e8f0;border-radius:8px;"><h3 style="margin:0 0 8px;color:#0f172a;">Office 365 / SMTP Connection Verified</h3><p style="margin:0;color:#334155;">This test email confirms that your Microsoft Office 365 SMTP gateway is configured and delivering emails from Rakshak Security Patrol.</p></div>',

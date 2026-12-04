@@ -207,7 +207,7 @@ export default function AdminConfigsPage() {
 
     // Auto-fill Office 365 host if user left placeholder visible without clicking preset
     if (!configs['SMTP_HOST']) {
-      handleChange('SMTP_HOST', 'smtp.office365.com');
+      handleChange('SMTP_HOST', 'ENABLE_M365_GRAPH', 'M365_TENANT_ID', 'M365_CLIENT_ID', 'M365_CLIENT_SECRET', 'M365_SENDER_EMAIL', 'smtp.office365.com');
     }
     if (!configs['EMAIL_PROVIDER']) {
       handleChange('EMAIL_PROVIDER', 'SMTP');
@@ -818,7 +818,7 @@ export default function AdminConfigsPage() {
                         type="email"
                         value={smtpTestTo}
                         onChange={(e) => setSmtpTestTo(e.target.value)}
-                        placeholder={configs['SMTP_FROM_EMAIL'] || configs['SMTP_USER'] || 'recipient@company.com'}
+                        placeholder={configs['M365_SENDER_EMAIL'] || configs['SMTP_FROM_EMAIL'] || configs['SMTP_USER'] || 'recipient@company.com'}
                         className="w-64 rounded-xl border border-violet-200 bg-white px-3 py-1.5 text-xs font-semibold outline-none focus:border-violet-500"
                       />
                     </div>
