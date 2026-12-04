@@ -199,8 +199,10 @@ export function parseReportHtml(html: string): Block[] {
 
   // Strip visual-only HTML photo wrappers so their text labels aren't duplicated as raw paragraphs
   let processedHtml = src.replace(/<div\b[^>]*data-html-only="1"[^>]*>[\s\S]*?<\/div><!--end-html-only-->/gi, '');
-  processedHtml = processedHtml.replace(/<div\b[^>]*data-pdf-photos="([^"]*)"[^>]*data-variant="([^"]*)"[^>]*><\/div>/gi, (_f, encoded, variant) => {
-    return `<pdf-photos variant="${variant}" data="${encoded}"></pdf-photos>`;
+  processedHtml = processedHtml.replace(/<div\b([^>]*\bdata-pdf-photos="[^"]*"[^>]*)><\/div>/gi, (_f, attrs) => {
+    const dm = /data-pdf-photos="([^"]*)"/i.exec(attrs);
+    const vm = /data-variant="([^"]*)"/i.exec(attrs);
+    return `<pdf-photos variant="${vm ? vm[1] : 'checkpoint'}" data="${dm ? dm[1] : ''}"></pdf-photos>`;
   });
 
   const re = /<(\/?)(table|tr|th|td|h1|h2|h3|h4|p|li|br|div|thead|tbody|img|pdf-photos)\b([^>]*)>/gi;
@@ -360,7 +362,7 @@ export async function collectReportMaps(html: string): Promise<Record<string, Pd
   const out: Record<string, PdfMap> = {};
   const re = /<img\b[^>]*\bsrc\s*=\s*"([^"]*route-map\.svg[^"]*)"/gi;
   let m: RegExpExecArray | null, n = 0;
-  while ((m = re.exec(html)) && n < 4) {
+  while ((m = re.exec(html)) && n < 3) {
     const src = decode(m[1]);
     if (out[src]) continue;
     const spec = await loadRouteMapSpec(src);
@@ -555,7 +557,7 @@ export function reportHtmlToPdfBase64(
           const title = item.label.length > 26 ? item.label.slice(0, 24) + '..' : item.label;
           text(title, cx + 5, cy + cardH - 11, 7.2, true, '0.06 0.09 0.16');
 
-          const id1 = registerAsset(assets.photosByUrl?.[item.img1]);
+          const id1 = registerAsset(assets.photosByUrl?.[item.img1 || (item as any).selfie]);
           const imgY = cy + 16;
 
           if (b.variant === 'incident') {
@@ -565,7 +567,7 @@ export function reportHtmlToPdfBase64(
             else text('No Photo Attached', ix + 10, imgY + 34, 6.5, false, '0.5 0.55 0.6');
             text(item.img1Label || 'Incident Evidence', cx + 8, cy + 6, 6.5, true, '0.76 0.25 0.05');
           } else {
-            const id2 = registerAsset(item.img2 ? assets.photosByUrl?.[item.img2] : null);
+            const id2 = registerAsset((item.img2 || (item as any).location) ? assets.photosByUrl?.[item.img2 || (item as any).location] : null);
             const sx = cx + 8;
             rect(sx, imgY, imgSize, imgSize, '0.92 0.94 0.96', '0.78 0.82 0.87');
             if (id1) ops().push(`q ${imgSize} 0 0 ${imgSize} ${sx} ${imgY} cm ${id1} Do Q`);

@@ -3330,7 +3330,7 @@ async function collectReportBrandingAndPhotos(
   directPhotoUrls: string[] = []
 ): Promise<PdfBrandingAssets> {
   // Keep external HTTP fetches <= 16 so multi-report cron runs never hit the 50-subrequest limit
-  const fetchBudget = { remaining: 16 };
+  const fetchBudget = { remaining: 24 };
   const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
   const pagesOrigin = 'https://rakshakapp.pages.dev';
 
@@ -3363,6 +3363,8 @@ async function collectReportBrandingAndPhotos(
       for (const item of arr) {
         if (item.img1) urls.add(item.img1);
         if (item.img2) urls.add(item.img2);
+        if (item.selfie) urls.add(item.selfie);
+        if (item.location) urls.add(item.location);
       }
     } catch {}
   }
