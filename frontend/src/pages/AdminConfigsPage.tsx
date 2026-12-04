@@ -210,7 +210,7 @@ export default function AdminConfigsPage() {
       handleChange('SMTP_HOST', 'smtp.office365.com');
     }
     if (!configs['EMAIL_PROVIDER']) {
-      handleChange('EMAIL_PROVIDER', 'SMTP');
+      handleChange('EMAIL_PROVIDER', configs['M365_TENANT_ID'] ? 'M365_GRAPH' : 'SMTP');
     }
 
     const savedOk = await handleSave();
@@ -715,6 +715,101 @@ export default function AdminConfigsPage() {
 
               {isSmtpEnabled && (
                 <div className="space-y-4 border-t border-slate-100 px-5 pb-5 pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                    <div>
+                      <div className="text-xs font-extrabold text-slate-900">Authentication Mode</div>
+                      <div className="text-[11px] text-slate-500">
+                        Select <strong>Microsoft Graph API (OAuth2)</strong> when corporate IT disables legacy SMTP AUTH (Error 535 5.7.139).
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleChange('EMAIL_PROVIDER', 'M365_GRAPH');
+                          handleChange('ENABLE_M365_GRAPH', 'true');
+                        }}
+                        className={`rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                          configs['EMAIL_PROVIDER'] === 'M365_GRAPH'
+                            ? 'bg-violet-700 text-white shadow-xs'
+                            : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        Microsoft Graph API (OAuth2)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleChange('EMAIL_PROVIDER', 'SMTP');
+                          handleChange('ENABLE_M365_GRAPH', 'false');
+                        }}
+                        className={`rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                          configs['EMAIL_PROVIDER'] !== 'M365_GRAPH'
+                            ? 'bg-violet-700 text-white shadow-xs'
+                            : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        Classic SMTP Relay
+                      </button>
+                    </div>
+                  </div>
+
+                  {configs['EMAIL_PROVIDER'] === 'M365_GRAPH' && (
+                    <div className="grid grid-cols-1 gap-4 rounded-xl border border-violet-200 bg-violet-50/40 p-4 md:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                          Entra Directory (Tenant) ID
+                        </label>
+                        <input
+                          type="text"
+                          value={configs['M365_TENANT_ID'] || ''}
+                          onChange={(e) => handleChange('M365_TENANT_ID', e.target.value)}
+                          placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs font-semibold outline-none focus:border-brand-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                          Application (Client) ID
+                        </label>
+                        <input
+                          type="text"
+                          value={configs['M365_CLIENT_ID'] || ''}
+                          onChange={(e) => handleChange('M365_CLIENT_ID', e.target.value)}
+                          placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs font-semibold outline-none focus:border-brand-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                          Client Secret Value
+                        </label>
+                        <input
+                          type="password"
+                          value={configs['M365_CLIENT_SECRET'] || ''}
+                          onChange={(e) => handleChange('M365_CLIENT_SECRET', e.target.value)}
+                          placeholder="Enter Entra App Client Secret"
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold outline-none focus:border-brand-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                          M365 Sender Mailbox Email
+                        </label>
+                        <input
+                          type="email"
+                          value={configs['M365_SENDER_EMAIL'] || configs['SMTP_FROM_EMAIL'] || ''}
+                          onChange={(e) => {
+                            handleChange('M365_SENDER_EMAIL', e.target.value);
+                            handleChange('SMTP_FROM_EMAIL', e.target.value);
+                          }}
+                          placeholder="Gil-vil.aso1@adityabirla.com"
+                          className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold outline-none focus:border-brand-500"
+                        />
+                      </div>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                     <div>
                       <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-slate-600">
