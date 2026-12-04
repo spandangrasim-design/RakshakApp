@@ -3003,17 +3003,160 @@ function resolveEmailProvider(cfg: Record<string, string>): 'SMTP' | 'GMAIL_OAUT
 
 async function sendViaSmtp(
   cfg: Record<string, string>,
-  params: {
+  opts: {
     to: string[];
+    cc?: string[];
+    bcc?: string[];
     subject: string;
     html: string;
     senderName?: string;
     senderEmail?: string;
     attachment?: EmailAttachment;
-    cc?: string[];
-    bcc?: string[];
   }
 ): Promise<{ ok: boolean; error?: string }> {
+  const host = String(cfg['SMTP_HOST'] || '').trim();
+  const port = Number(cfg['SMTP_PORT'] || 587) || 587;
+  const secureMode = String(cfg['SMTP_SECURE'] || (port === 465 ? 'ssl' : 'starttls')).trim().toLowerCase();
+  const user = String(cfg['SMTP_USER'] || '').trim();
+  const pass = String(cfg['SMTP_PASS'] || '').trim();
+  const fromEmail = String(opts.senderEmail || cfg['SMTP_FROM_EMAIL'] || user).trim();
+  const fromName = String(opts.senderName || cfg['GMAIL_SENDER_NAME'] || 'Rakshak Security Patrol').trim();
+
+  if (!host || !user || !pass || !fromEmail) {
+    return { ok: false, error: 'Missing SMTP configuration (Host, Username, Password, or From Email).' };
+  }
+
+  let socket: any;
+  try {
+    const useImplicitTls = secureMode === 'ssl' || secureMode === 'true' || port === 465;
+    socket = connect(
+      { hostname: host, port },
+      useImplicitTls ? { secureTransport: 'on', allowHalfOpen: false } : { secureTransport: 'starttls', allowHalfOpen: false }
+    );
+
+    let reader = socket.readable.getReader();
+    let writer = socket.writable.getWriter();
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    const readResponse = async (): Promise<{ code: number; text: string }> => {
+      while (true) {
+        const lines = buf.split('\r\n');
+        for (let i = 0; i < lines.length - 1; i++) {
+          const line = lines[i];
+          if (/^\d{3} /.test(line)) {
+            const consumed = lines.slice(0, i + 1).join('\r\n') + '\r\n';
+            buf = buf.slice(consumed.length);
+            return { code: Number(line.slice(0, 3)), text: lines.slice(0, i + 1).join(' | ') };
+          }
+        }
+        const { value, done } = await reader.read();
+        if (done) throw new Error('SMTP connection closed unexpectedly: ' + buf);
+        buf += decoder.decode(value, { stream: true });
+      }
+    };
+
+    const sendLine = async (cmd: string, expectedCode?: number) => {
+      await writer.write(encoder.encode(cmd + '\r\n'));
+      if (expectedCode !== undefined) {
+        const res = await readResponse();
+        if (res.code !== expectedCode) {
+          throw new Error(`SMTP unexpected response (${res.code}): ${res.text}`);
+        }
+        return res;
+      }
+      return { code: 0, text: '' };
+    };
+
+    const toB64 = (s: string) => btoa(unescape(encodeURIComponent(s)));
+
+    // 1. Server greeting
+    const greet = await readResponse();
+    if (greet.code !== 220) throw new Error(`SMTP greeting failed (${greet.code}): ${greet.text}`);
+
+    // 2. Initial EHLO
+    await sendLine('EHLO rakshak-patrol.local', 250);
+
+    // 3. Upgrade to TLS via STARTTLS if not using implicit SSL (port 587 for Office 365)
+    if (!useImplicitTls) {
+      await sendLine('STARTTLS', 220);
+      reader.releaseLock();
+      writer.releaseLock();
+      socket = socket.startTls();
+      reader = socket.readable.getReader();
+      writer = socket.writable.getWriter();
+      buf = '';
+      await sendLine('EHLO rakshak-patrol.local', 250);
+    }
+
+    // 4. Authenticate using 3-step AUTH LOGIN (required by Microsoft Office 365)
+    await sendLine('AUTH LOGIN', 334);
+    await sendLine(toB64(user), 334);
+    await sendLine(toB64(pass), 235);
+
+    // 5. Envelope MAIL FROM & RCPT TO
+    await sendLine(`MAIL FROM:<${fromEmail}>`, 250);
+    const allRecipients = [...new Set([...(opts.to || []), ...(opts.cc || []), ...(opts.bcc || [])].filter(Boolean))];
+    for (const rcpt of allRecipients) {
+      await sendLine(`RCPT TO:<${rcpt}>`, 250);
+    }
+
+    // 6. DATA payload (MIME multipart/mixed if attachments exist, else HTML)
+    await sendLine('DATA', 354);
+
+    const boundary = '----RakshakBoundary_' + Date.now().toString(36);
+    const attachments: EmailAttachment[] = [];
+    if (opts.attachment) {
+      attachments.push(opts.attachment);
+      if (Array.isArray(opts.attachment.also)) attachments.push(...opts.attachment.also);
+    }
+
+    const headers = [
+      `From: "${fromName.replace(/"/g, '')}" <${fromEmail}>`,
+      `To: ${(opts.to || []).join(', ')}`,
+      ...(opts.cc && opts.cc.length ? [`Cc: ${opts.cc.join(', ')}`] : []),
+      `Subject: ${opts.subject}`,
+      `Date: ${new Date().toUTCString()}`,
+      'MIME-Version: 1.0',
+    ];
+
+    let mimeBody = '';
+    if (attachments.length === 0) {
+      headers.push('Content-Type: text/html; charset=UTF-8');
+      mimeBody = opts.html;
+    } else {
+      headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
+      const parts: string[] = [
+        `--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${opts.html}`,
+      ];
+      for (const att of attachments) {
+        const wrappedB64 = att.contentBase64.replace(/(.{76})/g, '$1\r\n');
+        parts.push(
+          `--${boundary}\r\nContent-Type: ${att.contentType}; name="${att.filename}"\r\nContent-Disposition: attachment; filename="${att.filename}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrappedB64}`
+        );
+      }
+      parts.push(`--${boundary}--`);
+      mimeBody = parts.join('\r\n');
+    }
+
+    // Dot-stuff lines starting with '.' per RFC 5321
+    const fullMessage = (headers.join('\r\n') + '\r\n\r\n' + mimeBody).replace(/^\./gm, '..');
+    await writer.write(encoder.encode(fullMessage + '\r\n.\r\n'));
+
+    const dataRes = await readResponse();
+    if (dataRes.code !== 250) {
+      throw new Error(`SMTP DATA rejected (${dataRes.code}): ${dataRes.text}`);
+    }
+
+    await sendLine('QUIT').catch(() => {});
+    try { await socket.close(); } catch {}
+    return { ok: true };
+  } catch (err: any) {
+    try { if (socket) await socket.close(); } catch {}
+    return { ok: false, error: err?.message || 'SMTP transmission failed.' };
+  }
+}> {
   const host = String(cfg['SMTP_HOST'] || '').trim();
   const port = Number(String(cfg['SMTP_PORT'] || '587').trim()) || 587;
   const user = String(cfg['SMTP_USER'] || '').trim();
