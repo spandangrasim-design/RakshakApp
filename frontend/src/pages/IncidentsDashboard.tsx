@@ -49,6 +49,7 @@ interface IncidentRecord {
   status?: string;
   reported_at: string;
   photo_url?: string | null;
+  photo_urls?: string[];
   guard_id?: string;
   guards?: { full_name?: string; employee_code?: string } | null;
   category?: string;
@@ -119,6 +120,7 @@ export const IncidentsDashboard: React.FC = () => {
   const [newTitle, setNewTitle] = useState('');
   const [newDescription, setNewDescription] = useState('');
   const [newPhotoBase64, setNewPhotoBase64] = useState<string | null>(null);
+  const [newPhotoUrls, setNewPhotoUrls] = useState<string[]>([]);
   const [newPhotoName, setNewPhotoName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -375,6 +377,7 @@ export const IncidentsDashboard: React.FC = () => {
         setNewTitle('');
         setNewDescription('');
         setNewPhotoBase64(null);
+    setNewPhotoUrls([]);
         setNewPhotoName(null);
         setPage(1);
         await fetchPaginatedIncidents();
@@ -1175,7 +1178,7 @@ export const IncidentsDashboard: React.FC = () => {
                     accept="image/*"
                     onChange={handlePhotoSelect}
                     className="hidden"
-                  />
+                  / multiple>
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}

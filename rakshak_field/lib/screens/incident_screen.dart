@@ -20,23 +20,29 @@ class IncidentScreen extends StatefulWidget {
 }
 
 class _IncidentScreenState extends State<IncidentScreen> {
-
   final _title = TextEditingController();
   final _desc = TextEditingController();
   final _location = TextEditingController();
-  late String _plantName = Api.plants.isNotEmpty ? Api.plants.first : '';   // PHASE12_INCIDENT_APPS
+  late String _plantName = Api.plants.isNotEmpty ? Api.plants.first : '';
   String _category = 'Security / Patrol';
   final List<Uint8List> _photos = [];
   bool _sending = false;
 
-  // Plant is selected directly; incident form fields follow the user's permissions.
   late final List<String> _fields =
       Session.formFields.where((f) => f != 'group' && f != 'severity').toList();
 
   @override
   void initState() {
     super.initState();
-    Api.loadIncidentCategories().then((_) { if (mounted) setState(() { if (!Api.incidentCategories.contains(_category) && Api.incidentCategories.isNotEmpty) _category = Api.incidentCategories.first; }); });
+    Api.loadIncidentCategories().then((_) {
+      if (mounted) {
+        setState(() {
+          if (!Api.incidentCategories.contains(_category) && Api.incidentCategories.isNotEmpty) {
+            _category = Api.incidentCategories.first;
+          }
+        });
+      }
+    });
   }
 
   @override
@@ -51,12 +57,20 @@ class _IncidentScreenState extends State<IncidentScreen> {
 
   Future<void> _takePhoto() async {
     if (_photos.length >= 5) {
-      _toast('Maximum 5 photos allowed.');
+      _toast('Maximum 5 photos allowed per incident.');
       return;
     }
-    final bytes = await captureImage(context, title: 'Photo ${_photos.length + 1} of the incident', startFront: false);
+    final bytes = await captureImage(
+      context,
+      title: 'Photo ${_photos.length + 1} of the incident',
+      startFront: false,
+    );
     if (bytes == null || !mounted) return;
     setState(() => _photos.add(bytes));
+  }
+
+  void _removePhoto(int index) {
+    setState(() => _photos.removeAt(index));
   }
 
   Future<void> _submit() async {
@@ -75,122 +89,191 @@ class _IncidentScreenState extends State<IncidentScreen> {
     if (_fields.contains('title') && _title.text.trim().isNotEmpty) {
       payload['title'] = _title.text.trim();
     }
-    if (_fields.contains('description')) {
-      final text = _desc.text.trim().isNotEmpty ? _desc.text.trim() : _title.text.trim();
-      final loc = (widget.checkpointName != null && widget.checkpointName!.trim().isNotEmpty)
-          ? widget.checkpointName!.trim()
-          : _location.text.trim();
-      payload['description'] = loc.isNotEmpty ? '[$loc] $text' : text;
+    final loc = _location.text.trim();
+    final desc = _desc.text.trim();
+    if (_fields.contains('description') && (desc.isNotEmpty || loc.isNotEmpty)) {
+      payload['description'] = loc.isNotEmpty ? '[$loc] $desc' : desc;
     }
-    if (_fields.contains('photo') && _photo != null) {
-      payload['photo_url'] = base64Encode(_photo!);
+    if (_fields.contains('photo') && _photos.isNotEmpty) {
+      final encodedList = _photos.map((b) => 'data:image/jpeg;base64,${base64Encode(b)}').toList();
+      payload['photo_url'] = encodedList.first;
+      payload['photo_urls'] = encodedList;
     }
 
     setState(() => _sending = true);
     try {
-      await Api.createIncident(payload);
+      await Api.sendIncident(payload);
       if (!mounted) return;
-      _toast('Incident reported');
-      Navigator.of(context).pop(true);
-    } on ApiException catch (e) {
+      _toast('Incident reported.');
+      Navigator.pop(context, true);
+    } catch (e) {
       if (!mounted) return;
-      setState(() => _sending = false);
-      _toast(e.message);
+      _toast('Could not send incident: $e');
+    } finally {
+      if (mounted) setState(() => _sending = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final plants = Api.plants;
-    final selectedPlant = plants.isEmpty ? '' : (plants.contains(_plantName) ? _plantName : plants.first);
-
-    final children = <Widget>[
-      if (widget.checkpointName != null && widget.checkpointName!.isNotEmpty) ...[
-        Text('At: ${widget.checkpointName}', style: const TextStyle(color: Colors.black54)),
-        const SizedBox(height: 16),
-      ],
-      if (plants.isNotEmpty) ...[
-        DropdownButtonFormField<String>(
-          value: selectedPlant,
-          decoration: const InputDecoration(
-            labelText: 'Plant',
-            border: OutlineInputBorder(),
-          ),
-          items: [for (final p in plants) DropdownMenuItem(value: p, child: Text(p))],
-          onChanged: (v) => setState(() => _plantName = v ?? selectedPlant),
-        ),
-        const SizedBox(height: 16),
-      ],
-    ];
-
-    for (var i = 0; i < _fields.length; i++) {
-      final stepIdx = i + 1;
-      switch (_fields[i]) {
-        case 'category':
-          children.add(DropdownButtonFormField<String>(
-            value: _category,
-            decoration: InputDecoration(labelText: numbered(stepIdx, 'Category'), border: const OutlineInputBorder()),
-            items: [for (final c in Api.incidentCategories) DropdownMenuItem(value: c, child: Text(c))],
-            onChanged: (v) => setState(() => _category = v ?? _category),
-          ));
-          break;
-        case 'title':
-          children.add(TextField(
-            controller: _title,
-            decoration: InputDecoration(labelText: numbered(stepIdx, 'Short title'), border: const OutlineInputBorder()),
-          ));
-          break;
-        case 'description':
-          children.add(TextField(
-            controller: _desc,
-            maxLines: 4,
-            decoration: InputDecoration(labelText: numbered(stepIdx, 'What happened?'), border: const OutlineInputBorder()),
-          ));
-          break;
-        case 'photo':
-          children.add(Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(numbered(stepIdx, 'Photo'), style: const TextStyle(fontWeight: FontWeight.w600)),
-              const SizedBox(height: 8),
-              if (_photo != null)
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: Image.memory(_photo!, height: 180, width: double.infinity, fit: BoxFit.cover),
+    return Scaffold(
+      appBar: AppBar(title: const Text('Report Incident')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          if (Api.plants.isNotEmpty) ...[
+            const Text('Plant / Unit', style: TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 6),
+            DropdownButtonFormField<String>(
+              initialValue: Api.plants.contains(_plantName) ? _plantName : Api.plants.first,
+              items: Api.plants.map((p) => DropdownMenuItem(value: p, child: Text(p))).toList(),
+              onChanged: (v) => setState(() => _plantName = v ?? ''),
+              decoration: const InputDecoration(border: OutlineInputBorder()),
+            ),
+            const SizedBox(height: 14),
+          ],
+          if (_fields.contains('category')) ...[
+            const Text('Category', style: TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 6),
+            DropdownButtonFormField<String>(
+              initialValue: Api.incidentCategories.contains(_category) ? _category : null,
+              items: (Api.incidentCategories.isNotEmpty
+                      ? Api.incidentCategories
+                      : ['Security / Patrol', 'Asset Breach', 'Fire / Hazard', 'Access Control'])
+                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                  .toList(),
+              onChanged: (v) => setState(() => _category = v ?? _category),
+              decoration: const InputDecoration(border: OutlineInputBorder()),
+            ),
+            const SizedBox(height: 14),
+          ],
+          if (_fields.contains('title')) ...[
+            const Text('Title', style: TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 6),
+            TextField(
+              controller: _title,
+              decoration: const InputDecoration(
+                hintText: 'Short summary of incident',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 14),
+          ],
+          if (_fields.contains('description')) ...[
+            const Text('Location & Details', style: TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 6),
+            TextField(
+              controller: _location,
+              decoration: InputDecoration(
+                hintText: widget.checkpointName != null
+                    ? 'Near ${widget.checkpointName}'
+                    : 'Checkpoint or area name',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _desc,
+              maxLines: 4,
+              decoration: const InputDecoration(
+                hintText: 'Describe what happened...',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 14),
+          ],
+          if (_fields.contains('photo')) ...[
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Evidence Photos (${_photos.length}/5)',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
+                if (_photos.length < 5)
+                  TextButton.icon(
+                    onPressed: _sending ? null : _takePhoto,
+                    icon: const Icon(Icons.add_a_photo_outlined),
+                    label: Text(_photos.isEmpty ? 'Take Photo' : 'Add More'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            if (_photos.isEmpty)
               OutlinedButton.icon(
                 onPressed: _sending ? null : _takePhoto,
-                icon: const Icon(Icons.photo_camera_outlined),
-                label: Text(_photo == null ? 'Take photo' : 'Retake photo'),
+                icon: const Icon(Icons.camera_alt_outlined),
+                label: const Text('Capture Incident Photo (Up to 5)'),
+                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+              )
+            else
+              SizedBox(
+                height: 108,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _photos.length + (_photos.length < 5 ? 1 : 0),
+                  separatorBuilder: (_, __) => const SizedBox(width: 8),
+                  itemBuilder: (context, idx) {
+                    if (idx == _photos.length) {
+                      return InkWell(
+                        onTap: _sending ? null : _takePhoto,
+                        child: Container(
+                          width: 96,
+                          decoration: BoxDecoration(
+                            border: Border.all(color: Colors.grey.shade400),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(Icons.add_a_photo_outlined),
+                              SizedBox(height: 4),
+                              Text('Add Photo', style: TextStyle(fontSize: 12)),
+                            ],
+                          ),
+                        ),
+                      );
+                    }
+                    return Stack(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: Image.memory(
+                            _photos[idx],
+                            width: 108,
+                            height: 108,
+                            fit: BoxFit.cover,
+                          ),
+                        ),
+                        Positioned(
+                          top: 4,
+                          right: 4,
+                          child: InkWell(
+                            onTap: _sending ? null : () => _removePhoto(idx),
+                            child: Container(
+                              padding: const EdgeInsets.all(4),
+                              decoration: const BoxDecoration(
+                                color: Colors.black87,
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(Icons.close, size: 14, color: Colors.white),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
               ),
-            ],
-          ));
-          break;
-      }
-      children.add(const SizedBox(height: 16));
-    }
-
-    children.add(FilledButton(
-      onPressed: _sending ? null : _submit,
-      style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
-      child: _sending
-          ? const SizedBox(
-              width: 22,
-              height: 22,
-              child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
-            )
-          : const Text('Submit incident', style: TextStyle(fontSize: 16)),
-    ));
-
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          widget.checkpointName != null && widget.checkpointName!.isNotEmpty
-              ? 'Report incident · ${widget.checkpointName}'
-              : 'Report incident',
-        ),
+            const SizedBox(height: 18),
+          ],
+          ElevatedButton(
+            onPressed: _sending ? null : _submit,
+            style: ElevatedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+            child: Text(_sending ? 'Submitting...' : 'Submit Incident Report'),
+          ),
+        ],
       ),
-      body: ListView(padding: const EdgeInsets.all(16), children: children),
     );
   }
 }

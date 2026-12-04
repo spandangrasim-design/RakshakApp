@@ -38,6 +38,7 @@ interface Incident {
   plant_code?: string | null;
   status: string;
   photo_url: string | null;
+  photo_urls?: string[];
   reported_at: string;
   category?: string;
   assigned_to?: string | null;
