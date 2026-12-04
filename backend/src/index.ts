@@ -3242,9 +3242,9 @@ async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups,
 
 // PHASE14_REPORT_PDF: report mails = short message + PDF (+ the Excel that used to be attached). Falls back to the old HTML mail on any problem.
 
-async function loadImageAssetFromR2OrUrl(env: Bindings, url?: string | null): Promise<import('./reports/pdf').PdfImageAsset | null> {
+async function loadImageAssetFromR2OrUrl(env: Bindings, url?: string | null): Promise<PdfImageAsset | null> {
   if (!url) return null;
-  const { parseImageAsset } = await import('./reports/pdf');
+  
   try {
     const mediaIdx = url.indexOf('/api/v1/media/');
     if (mediaIdx !== -1 && env.R2_BUCKET) {
@@ -3265,7 +3265,7 @@ async function loadImageAssetFromR2OrUrl(env: Bindings, url?: string | null): Pr
   }
 }
 
-async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tenantId: string, html: string): Promise<import('./reports/pdf').PdfBrandingAssets> {
+async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tenantId: string, html: string): Promise<PdfBrandingAssets> {
   const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
   const basePagesUrl = 'https://rakshakapp.pages.dev';
 
@@ -3279,7 +3279,7 @@ async function collectReportBrandingAndPhotos(env: Bindings, supabase: any, tena
   // Bottom-Right: Spandan IT Logo (frontend/public/branding/spandan-it-logo.png)
   const spandanLogo = await loadImageAssetFromR2OrUrl(env, `${basePagesUrl}/branding/spandan-it-logo.png`);
 
-  const photosByUrl: Record<string, import('./reports/pdf').PdfImageAsset> = {};
+  const photosByUrl: Record<string, PdfImageAsset> = {};
   const urls = new Set<string>();
   const re = /data-pdf-photos="([^"]*)"/gi;
   let m: RegExpExecArray | null;
