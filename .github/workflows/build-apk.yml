@@ -1,4 +1,4 @@
-name: Build Rakshak Android APK
+name: Build Rakshak Patrol APK & Play Store AAB
 
 on:
   workflow_dispatch:
@@ -31,73 +31,38 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Generate Android Native Scaffolding
-        run: |
-          if [ ! -d "android" ]; then
-            echo "Generating missing android native folder..."
-            flutter create . --platforms=android --org com.rakshak.patrol --project-name rakshak_mobile
-          fi
-
-      - name: Inject Android Permissions & Features
-        run: |
-          python3 -c '
-          import re
-
-          permissions = """
-              <!-- Network permissions for Cloudflare Worker & Supabase API -->
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
-              <!-- Camera permissions for QR scanner & incident photos -->
-              <uses-permission android:name="android.permission.CAMERA" />
-              <uses-feature android:name="android.hardware.camera" android:required="false" />
-              <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
-
-              <!-- GPS Location permissions for Geofence validation -->
-              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-              <uses-feature android:name="android.hardware.location.gps" android:required="false" />
-          """
-
-          with open("android/app/src/main/AndroidManifest.xml", "r") as f:
-              content = f.read()
-
-          new_content = re.sub(r"(<manifest[^>]*>)", r"\1\n" + permissions, content, count=1)
-
-          with open("android/app/src/main/AndroidManifest.xml", "w") as f:
-              f.write(new_content)
-          '
-
-          if [ -f "android/app/build.gradle" ]; then
-            sed -i 's/flutter.minSdkVersion/21/g' android/app/build.gradle
-          fi
-          if [ -f "android/app/build.gradle.kts" ]; then
-            sed -i 's/flutter.minSdkVersion/21/g' android/app/build.gradle.kts
-          fi
-
-      - name: Configure release signing (only if keystore secrets exist)
+      - name: Configure Release Signing Keystore
         env:
-          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KS_B64: ${{ secrets.RAKSHAK_KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.RAKSHAK_KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RAKSHAK_KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'rakshak_upload' }}
+          KEY_PASS: ${{ secrets.RAKSHAK_KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -n "$KS_B64" ]; then
             echo "$KS_B64" | base64 -d > android/app/release.jks
             printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release.jks\n' "$KS_PASS" "$KEY_PASS" "$KEY_ALIAS" > android/key.properties
-            echo "Release keystore configured."
+            echo "Persistent release keystore configured."
           else
-            echo "No keystore secrets found: building with the debug key."
+            echo "WARNING: No keystore secret found; falling back to debug signing."
           fi
 
-      - name: Install Dependencies
-        run: flutter pub get
+      - name: Install Dependencies & Generate Launcher Icons
+        run: |
+          flutter pub get
+          if [ -f "assets/icon/app_icon.png" ]; then
+            dart run flutter_launcher_icons
+          fi
 
-      - name: Build Production Release APK
-        run: flutter build apk --release
+      - name: Build Signed Release APK & Play Store AAB (Auto-Incremented VersionCode)
+        run: |
+          BUILD_NUM=$((100 + ${{ github.run_number }}))
+          flutter build apk --release --build-name=1.1.0 --build-number=$BUILD_NUM
+          flutter build appbundle --release --build-name=1.1.0 --build-number=$BUILD_NUM
 
-      - name: Upload Production APK
+      - name: Upload Production APK & AAB
         uses: actions/upload-artifact@v4
         with:
-          name: rakshak-patrol-release-apk
-          path: rakshak_mobile/build/app/outputs/flutter-apk/*.apk
+          name: rakshak-patrol-release-v1.1.0-${{ github.run_number }}
+          path: |
+            rakshak_mobile/build/app/outputs/flutter-apk/app-release.apk
+            rakshak_mobile/build/app/outputs/bundle/release/app-release.aab

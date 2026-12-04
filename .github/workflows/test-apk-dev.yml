@@ -1,7 +1,7 @@
-name: Test APK (dev branch, dev server)
+name: Build Signed DEV-SERVER APKs (In-Place Updatable)
 
-# Runs by itself whenever app code (or this file) is pushed to the dev branch. Never runs for main.
 on:
+  workflow_dispatch:
   push:
     branches: [ dev ]
     paths:
@@ -32,26 +32,43 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Install dependencies
+      - name: Configure Release Signing Keystore
         working-directory: ${{ matrix.app }}
-        run: flutter pub get
+        env:
+          KS_B64: ${{ secrets.RAKSHAK_KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.RAKSHAK_KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RAKSHAK_KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'rakshak_upload' }}
+          KEY_PASS: ${{ secrets.RAKSHAK_KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > android/app/release.jks
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release.jks\n' "$KS_PASS" "$KEY_PASS" "$KEY_ALIAS" > android/key.properties
+          fi
 
-      # Errors stop the run (read them in this log). Style hints and warnings are shown but do not stop it.
-      - name: Check the code (flutter analyze)
+      - name: Install Dependencies & Generate Launcher Icons
+        working-directory: ${{ matrix.app }}
+        run: |
+          flutter pub get
+          if [ -f "assets/icon/app_icon.png" ]; then
+            dart run flutter_launcher_icons
+          fi
+
+      - name: Check Code (flutter analyze)
         working-directory: ${{ matrix.app }}
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
-      - name: Build TEST debug APK (points at the DEV server, not production)
+      - name: Build Signed Release APK (Dev Server, Auto-Incremented VersionCode)
         working-directory: ${{ matrix.app }}
         run: |
+          BUILD_NUM=$((100 + ${{ github.run_number }}))
           if [ "${{ matrix.app }}" = "rakshak_mobile" ]; then
-            flutter build apk --debug --dart-define=API_HOST=https://dev-rakshak-api.spandangrasim.workers.dev
+            flutter build apk --release --build-name=1.1.0-dev --build-number=$BUILD_NUM --dart-define=API_HOST=https://dev-rakshak-api.spandangrasim.workers.dev
           else
-            flutter build apk --debug --dart-define=API_BASE=https://dev-rakshak-api.spandangrasim.workers.dev/api/v1
+            flutter build apk --release --build-name=1.1.0-dev --build-number=$BUILD_NUM --dart-define=API_BASE=https://dev-rakshak-api.spandangrasim.workers.dev/api/v1
           fi
 
-      - name: Upload TEST APK
+      - name: Upload Signed DEV APK
         uses: actions/upload-artifact@v4
         with:
-          name: test-apk-${{ matrix.app }}-DEV-SERVER
-          path: ${{ matrix.app }}/build/app/outputs/flutter-apk/*.apk
+          name: signed-dev-apk-${{ matrix.app }}-${{ github.run_number }}
+          path: ${{ matrix.app }}/build/app/outputs/flutter-apk/app-release.apk

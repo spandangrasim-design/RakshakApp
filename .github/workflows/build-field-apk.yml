@@ -1,4 +1,4 @@
-name: Build Rakshak Field APK
+name: Build Rakshak Field APK & Play Store AAB
 
 on:
   workflow_dispatch:
@@ -31,31 +31,48 @@ jobs:
           channel: 'stable'
           cache: true
 
-      # The android/ folder is a copy of the main Rakshak app's known-good project
-      # (same Gradle / Android Gradle Plugin / Kotlin), with its own app id com.rakshak.field.
-      - name: Check Android manifest permissions
+      - name: Verify Field App Manifest & Identity
         run: |
           for perm in CAMERA ACCESS_FINE_LOCATION INTERNET; do
             grep -q "android.permission.$perm" android/app/src/main/AndroidManifest.xml || { echo "Missing permission: $perm"; exit 1; }
           done
-          echo "Manifest permissions OK"
-
-      - name: Check this is the Field app (not a copy of the main app)
-        run: |
           if grep -rq "com.example.rakshak" android/app/build.gradle.kts android/app/src/main/AndroidManifest.xml 2>/dev/null; then
-            echo "android/ still has the MAIN app id (com.example.rakshak). Use the android/ folder from the Field app package."; exit 1
+            echo "android/ still has com.example.rakshak"; exit 1
           fi
           grep -q 'android:label="Rakshak Field"' android/app/src/main/AndroidManifest.xml || { echo 'App label must be "Rakshak Field".'; exit 1; }
-          echo "Field app identity OK"
 
-      - name: Install Dependencies
-        run: flutter pub get
+      - name: Configure Release Signing Keystore
+        env:
+          KS_B64: ${{ secrets.RAKSHAK_KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.RAKSHAK_KEYSTORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RAKSHAK_KEY_ALIAS || secrets.ANDROID_KEY_ALIAS || 'rakshak_upload' }}
+          KEY_PASS: ${{ secrets.RAKSHAK_KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > android/app/release.jks
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=release.jks\n' "$KS_PASS" "$KEY_PASS" "$KEY_ALIAS" > android/key.properties
+            echo "Persistent release keystore configured."
+          else
+            echo "WARNING: No keystore secret found; falling back to debug signing."
+          fi
 
-      - name: Build Release APK
-        run: flutter build apk --release
+      - name: Install Dependencies & Generate Launcher Icons
+        run: |
+          flutter pub get
+          if [ -f "assets/icon/app_icon.png" ]; then
+            dart run flutter_launcher_icons
+          fi
 
-      - name: Upload APK
+      - name: Build Signed Release APK & Play Store AAB (Auto-Incremented VersionCode)
+        run: |
+          BUILD_NUM=$((100 + ${{ github.run_number }}))
+          flutter build apk --release --build-name=1.1.0 --build-number=$BUILD_NUM
+          flutter build appbundle --release --build-name=1.1.0 --build-number=$BUILD_NUM
+
+      - name: Upload Production APK & AAB
         uses: actions/upload-artifact@v4
         with:
-          name: rakshak-field-release-apk
-          path: rakshak_field/build/app/outputs/flutter-apk/*.apk
+          name: rakshak-field-release-v1.1.0-${{ github.run_number }}
+          path: |
+            rakshak_field/build/app/outputs/flutter-apk/app-release.apk
+            rakshak_field/build/app/outputs/bundle/release/app-release.aab
