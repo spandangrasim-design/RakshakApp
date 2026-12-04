@@ -5723,7 +5723,7 @@ app.post('/api/v1/incidents', async (c) => {
       if (!allowed.incident_option_2_category) body.category = 'Security / Patrol';
       if (!allowed.incident_option_4_title) body.title = undefined;
       if (!allowed.incident_option_5_description) body.description = undefined;
-      if (!allowed.incident_option_6_photo) body.photo_url = undefined;
+      if (!allowed.incident_option_6_photo) { body.photo_url = undefined; body.photo_urls = undefined; }
     }
     callerTokenGuardId = authCtx.guard_id;
 
@@ -5767,9 +5767,21 @@ app.post('/api/v1/incidents', async (c) => {
       }
     }
 
-    const finalPhotoUrl = photo_url
-      ? await storeImage(c.env.R2_BUCKET, url.origin, 'incidents', 'photo', photo_url)
-      : null;
+    const rawPhotos: string[] = [];
+    if (Array.isArray(body.photo_urls)) {
+      for (const item of body.photo_urls.slice(0, 5)) {
+        if (typeof item === 'string' && item.trim()) rawPhotos.push(item.trim());
+      }
+    }
+    if (rawPhotos.length === 0 && typeof photo_url === 'string' && photo_url.trim()) {
+      rawPhotos.push(photo_url.trim());
+    }
+    const storedPhotoUrls: string[] = [];
+    for (const p of rawPhotos) {
+      const up = await storeImage(c.env.R2_BUCKET, url.origin, 'incidents', 'photo', p);
+      if (up) storedPhotoUrls.push(up);
+    }
+    const finalPhotoUrl = storedPhotoUrls[0] || null;
 
     // PHASE12_INCIDENT_GROUPS: the alert goes to the plant (if plant routing is on) and/or the assignment group (if groups are on).
     const routing = incidentRouting(authCtx);
@@ -5799,6 +5811,7 @@ app.post('/api/v1/incidents', async (c) => {
       impact: impact || '2 - Medium',
       urgency: urgency || '2 - Medium',
       photo_url: finalPhotoUrl,
+      photo_urls: storedPhotoUrls,
       status: 'OPEN',
       assigned_to: targetAssignee || null,
       tenant_id: authCtx.tenant_id,

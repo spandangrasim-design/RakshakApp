@@ -26,7 +26,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
   final _location = TextEditingController();
   late String _plantName = Api.plants.isNotEmpty ? Api.plants.first : '';   // PHASE12_INCIDENT_APPS
   String _category = 'Security / Patrol';
-  Uint8List? _photo;
+  final List<Uint8List> _photos = [];
   bool _sending = false;
 
   // Plant is selected directly; incident form fields follow the user's permissions.
@@ -50,9 +50,13 @@ class _IncidentScreenState extends State<IncidentScreen> {
   void _toast(String t) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
 
   Future<void> _takePhoto() async {
-    final bytes = await captureImage(context, title: 'Photo of the incident', startFront: false);
+    if (_photos.length >= 5) {
+      _toast('Maximum 5 photos allowed.');
+      return;
+    }
+    final bytes = await captureImage(context, title: 'Photo ${_photos.length + 1} of the incident', startFront: false);
     if (bytes == null || !mounted) return;
-    setState(() => _photo = bytes);
+    setState(() => _photos.add(bytes));
   }
 
   Future<void> _submit() async {
