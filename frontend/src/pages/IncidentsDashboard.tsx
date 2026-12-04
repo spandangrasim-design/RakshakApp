@@ -1172,10 +1172,7 @@ export const IncidentsDashboard: React.FC = () => {
 
               {showPhoto && (
                 <div>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    multiple
+                  <input ref={fileInputRef} type="file" accept="image/*" multiple
                     onChange={async (e) => {
                       const picked = Array.from(e.target.files || []).slice(0, 5 - newPhotoUrls.length);
                       if (!picked.length) return;
@@ -1198,7 +1195,7 @@ export const IncidentsDashboard: React.FC = () => {
                     className="inline-flex items-center gap-1.5 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
                   >
                     <Paperclip className="h-3.5 w-3.5 text-brand-600" />
-                    {newPhotoName ? `Attached: ${newPhotoName}` : 'Attach Photo Evidence ({newPhotoUrls.length}/5)'}
+                    {newPhotoName ? `Attached: ${newPhotoName}` : `Attach Photo Evidence (${newPhotoUrls.length}/5)`}
                   </button>
                 </div>
               )}
