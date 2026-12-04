@@ -44,10 +44,57 @@ function decode(s: string): string {
 
 const clean = (s: string) => decode(s.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
 
-/** Parse raw JPEG or PNG bytes into PDF-embeddable metadata without external libraries */
-export function parseImageAsset(bytes: Uint8Array): PdfImageAsset | null {
+async function inflateZlib(data: Uint8Array): Promise<Uint8Array> {
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  writer.write(data);
+  writer.close();
+  const ab = await new Response(ds.readable).arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+async function deflateZlib(data: Uint8Array): Promise<Uint8Array> {
+  const cs = new CompressionStream('deflate');
+  const writer = cs.writable.getWriter();
+  writer.write(data);
+  writer.close();
+  const ab = await new Response(cs.readable).arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+function unfilterPngScanlines(raw: Uint8Array, width: number, height: number, bpp: number): Uint8Array {
+  const stride = width * bpp;
+  const out = new Uint8Array(height * stride);
+  let inOff = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[inOff++];
+    const rowOff = y * stride;
+    const prevOff = (y - 1) * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = raw[inOff++] || 0;
+      const a = x >= bpp ? out[rowOff + x - bpp] : 0;
+      const b = y > 0 ? out[prevOff + x] : 0;
+      const c = (x >= bpp && y > 0) ? out[prevOff + x - bpp] : 0;
+      let recon = val;
+      if (filter === 1) recon = (val + a) & 0xff;
+      else if (filter === 2) recon = (val + b) & 0xff;
+      else if (filter === 3) recon = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+        recon = (val + pr) & 0xff;
+      }
+      out[rowOff + x] = recon;
+    }
+  }
+  return out;
+}
+
+/** Parse raw JPEG or PNG bytes (including RGBA transparent PNGs) into PDF-embeddable RGB/Gray assets */
+export async function parseImageAsset(bytes: Uint8Array): Promise<PdfImageAsset | null> {
   if (!bytes || bytes.length < 24) return null;
-  // JPEG
+  // 1. JPEG
   if (bytes[0] === 0xff && bytes[1] === 0xd8) {
     for (let p = 2; p + 10 < bytes.length;) {
       if (bytes[p] !== 0xff) { p++; continue; }
@@ -65,12 +112,14 @@ export function parseImageAsset(bytes: Uint8Array): PdfImageAsset | null {
     }
     return { bytes, format: 'jpeg', width: 256, height: 256, colorType: 2 };
   }
-  // PNG (\x89PNG\r\n\x1a\n)
+
+  // 2. PNG (\x89PNG\r\n\x1a\n)
   if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
     let pos = 8;
-    let width = 0, height = 0, bitDepth = 8, colorType = 2;
+    let width = 0, height = 0, bitDepth = 8, colorType = 2, interlace = 0;
     const idatChunks: Uint8Array[] = [];
     let palette: Uint8Array | undefined;
+
     while (pos + 12 <= bytes.length) {
       const len = ((bytes[pos] << 24) | (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]) >>> 0;
       const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
@@ -80,6 +129,7 @@ export function parseImageAsset(bytes: Uint8Array): PdfImageAsset | null {
         height = ((data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]) >>> 0;
         bitDepth = data[8];
         colorType = data[9];
+        interlace = data[12];
       } else if (type === 'PLTE') {
         palette = data;
       } else if (type === 'IDAT') {
@@ -89,13 +139,55 @@ export function parseImageAsset(bytes: Uint8Array): PdfImageAsset | null {
       }
       pos += 12 + len;
     }
-    // Only 8-bit non-alpha RGB (colorType 2), Grayscale (0), or Indexed (3) map directly to PDF FlateDecode without alpha separation
-    if (width > 0 && height > 0 && bitDepth === 8 && (colorType === 2 || colorType === 0 || colorType === 3) && idatChunks.length > 0) {
-      const totalLen = idatChunks.reduce((s, c) => s + c.length, 0);
-      const idat = new Uint8Array(totalLen);
-      let off = 0;
-      for (const c of idatChunks) { idat.set(c, off); off += c.length; }
-      return { bytes, format: 'png', width, height, colorType, idat, palette };
+
+    if (width <= 0 || height <= 0 || bitDepth !== 8 || interlace !== 0 || idatChunks.length === 0) return null;
+
+    const totalLen = idatChunks.reduce((s, c) => s + c.length, 0);
+    const idat = new Uint8Array(totalLen);
+    let off = 0;
+    for (const c of idatChunks) { idat.set(c, off); off += c.length; }
+
+    // Direct RGB (2) or Grayscale (0) without alpha channel
+    if (colorType === 2 || colorType === 0) {
+      return { bytes, format: 'png', width, height, colorType, idat };
+    }
+
+    // RGBA (6), Gray+Alpha (4), or Palette (3) -> flatten onto white background as RGB (2)
+    try {
+      const inflated = await inflateZlib(idat);
+      const bpp = colorType === 6 ? 4 : colorType === 4 ? 2 : 1;
+      const pixels = unfilterPngScanlines(inflated, width, height, bpp);
+      const rgbWithFilter = new Uint8Array(height * (1 + width * 3));
+      let dst = 0;
+      for (let y = 0; y < height; y++) {
+        rgbWithFilter[dst++] = 0; // Filter type 0 (None)
+        const rowStart = y * width * bpp;
+        for (let x = 0; x < width; x++) {
+          const p = rowStart + x * bpp;
+          if (colorType === 6) {
+            const a = pixels[p + 3] / 255;
+            rgbWithFilter[dst++] = Math.round(pixels[p] * a + 255 * (1 - a));
+            rgbWithFilter[dst++] = Math.round(pixels[p + 1] * a + 255 * (1 - a));
+            rgbWithFilter[dst++] = Math.round(pixels[p + 2] * a + 255 * (1 - a));
+          } else if (colorType === 4) {
+            const a = pixels[p + 1] / 255;
+            const g = Math.round(pixels[p] * a + 255 * (1 - a));
+            rgbWithFilter[dst++] = g;
+            rgbWithFilter[dst++] = g;
+            rgbWithFilter[dst++] = g;
+          } else if (colorType === 3 && palette) {
+            const idx = pixels[p] * 3;
+            rgbWithFilter[dst++] = palette[idx] ?? 255;
+            rgbWithFilter[dst++] = palette[idx + 1] ?? 255;
+            rgbWithFilter[dst++] = palette[idx + 2] ?? 255;
+          }
+        }
+      }
+      const compressedRgb = await deflateZlib(rgbWithFilter);
+      return { bytes, format: 'png', width, height, colorType: 2, idat: compressedRgb };
+    } catch (e) {
+      console.error('PNG RGBA flatten error:', e);
+      return null;
     }
   }
   return null;
