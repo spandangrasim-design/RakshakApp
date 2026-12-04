@@ -539,7 +539,6 @@ export const DailyReportsPage: React.FC = () => {
       let pdfBase64: string | undefined;
       let pdfFilename: string | undefined;
 
-      // When sending email from portal, generate the exact compressed @react-pdf/renderer PDF first
       if (mode === 'send') {
         const prep = await post('/daily-reports/send-now', {
           report_type: reportType,
@@ -549,12 +548,12 @@ export const DailyReportsPage: React.FC = () => {
           guard_id: selectedGuardId || undefined,
           shift_name: selectedShift || undefined,
         });
-        if (!prep.success) throw new Error(prep.message || 'Failed to prepare report data.');
-        if (prep.reportData) {
-          const pdfBlob = await buildCompressedPdfBlob(prep.reportData);
-          pdfBase64 = await blobToBase64(pdfBlob);
-          pdfFilename = (prep.filename || `${reportType}_report.xlsx`).replace(/\.xlsx$/i, '.pdf');
-        }
+        if (!prep.success) throw new Error(prep.message || 'Failed to load report data.');
+        if (!prep.reportData) throw new Error('Backend did not return reportData for PDF.');
+
+        const pdfBlob = await buildCompressedPdfBlob(prep.reportData);
+        pdfBase64 = await blobToBase64(pdfBlob);
+        pdfFilename = (prep.filename || `${reportType}_report.xlsx`).replace(/\.xlsx$/i, '.pdf');
       }
 
       const d = await post('/daily-reports/send-now', {

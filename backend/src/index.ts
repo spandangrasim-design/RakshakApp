@@ -3378,22 +3378,39 @@ async function collectReportBrandingAndPhotos(
   return { clientLogo, appLogo, spandanLogo, photosByUrl };
 }
 
-async function sendReportEmail(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment, prebuiltPdfBase64?: string, prebuiltPdfName?: string) {
+async function sendReportEmail(
+  env: Bindings,
+  tenantId: string,
+  m: MailGroups,
+  subject: string,
+  html: string,
+  attachment?: EmailAttachment,
+  prebuiltPdfBase64?: string,
+  prebuiltPdfFilename?: string
+) {
   try {
     const cfg = await loadTenantConfig(getSupabase(env), tenantId);
-    if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
+    if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') {
+      return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
+    }
     const sum = reportMailSummary(html);
-    const maps = await collectReportMaps(html);
-    const pdfAssets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId, html);
     const e = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const body = `<p>Hello,</p><p>${e(sum.title || subject)}${sum.sub ? '<br>' + e(sum.sub) : ''}</p>` +
       (sum.kpis.length ? `<p>${sum.kpis.map(e).join('<br>')}</p>` : '') +
       `<p>The full report is attached as a PDF${attachment ? ' (and as an Excel file)' : ''}.</p><p>Rakshak Security Patrol</p>`;
+
+    let pdfContentBase64 = prebuiltPdfBase64;
+    if (!pdfContentBase64) {
+      const maps = await collectReportMaps(html);
+      const pdfAssets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId, html);
+      pdfContentBase64 = reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, pdfAssets);
+    }
+
     const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
     const pdf: EmailAttachment = {
-      filename: prebuiltPdfName || (fname + '.pdf'),
+      filename: prebuiltPdfFilename || (fname + '.pdf'),
       contentType: 'application/pdf',
-      contentBase64: reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, pdfAssets),
+      contentBase64: pdfContentBase64,
       ...(attachment ? { also: [attachment] } : {}),
     };
     return await sendTenantEmailTo(env, tenantId, m, subject, body, pdf);
@@ -4217,11 +4234,20 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       if (recips.length === 0) {
         return c.json({ success: false, message: `No recipient email configured for ${rType} report.` }, 400);
       }
-      const res = await sendReportEmail(c.env, tenantId, mail, built.subject, built.html, {
-        filename: built.filename,
-        contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        contentBase64: built.excelBase64,
-      });
+      const res = await sendReportEmail(
+        c.env,
+        tenantId,
+        mail,
+        built.subject,
+        built.html,
+        {
+          filename: built.filename,
+          contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          contentBase64: built.excelBase64,
+        },
+        typeof body?.pdfBase64 === 'string' && body.pdfBase64.length > 100 ? body.pdfBase64 : undefined,
+        typeof body?.pdfFilename === 'string' && body.pdfFilename.trim() ? body.pdfFilename.trim() : undefined
+      );
       if (!res.ok) return c.json({ success: false, message: res.error || 'Email send failed' }, 500);
       try {
         await supabase.from('daily_report_log').insert({
