@@ -1178,7 +1178,7 @@ export const IncidentsDashboard: React.FC = () => {
                     accept="image/*"
                     onChange={handlePhotoSelect}
                     className="hidden"
-                  / multiple>
+                  multiple />
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
