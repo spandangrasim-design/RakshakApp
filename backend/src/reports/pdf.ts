@@ -193,7 +193,18 @@ export async function parseImageAsset(bytes: Uint8Array): Promise<PdfImageAsset 
   return null;
 }
 
+// Remove evidence-only wrappers before stripping comments (the closing marker is a comment).
+export function stripReportEvidencePhotos(html: string): string {
+  return html
+    .replace(/<div\b[^>]*data-html-only="1"[^>]*>[\s\S]*?<\/div><!--end-html-only-->/gi, '')
+    .replace(/<div\b[^>]*data-pdf-photos="[^"]*"[^>]*>\s*<\/div>/gi, '')
+    .replace(/<h3\b[^>]*>\s*Incident Evidence Photographs\s*\(\d+\)\s*<\/h3>/gi, '')
+    .replace(/<p\b[^>]*>No checkpoint photos captured for this route in the selected window\.<\/p>/gi, '')
+    .replace(/GPS Map &amp; Checkpoint Visual Proofs/g, 'GPS Map');
+}
+
 export function parseReportHtml(html: string): Block[] {
+  html = stripReportEvidencePhotos(html);
   const src = html.replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style|head)[\s\S]*?<\/\1>/gi, '');
   const blocks: Block[] = [];
 
@@ -457,7 +468,7 @@ export function reportHtmlToPdfBase64(
 
     o.push(`BT /F2 8 Tf 0.22 0.74 0.97 rg ${leftOffset} ${by + 42} Td (${esc(toWin('ENTERPRISE SECURITY & PATROL COMPLIANCE'))}) Tj ET`);
     o.push(`BT /F2 12.5 Tf 1 1 1 rg ${leftOffset} ${by + 26} Td (${esc(toWin('RAKSHAK SMART PATROL SYSTEM'))}) Tj ET`);
-    o.push(`BT /F1 7.8 Tf 0.78 0.83 0.90 rg ${leftOffset} ${by + 12} Td (${esc(toWin('Route-Wise GPS Audit  |  Photographic Proofs  |  Incident Log'))}) Tj ET`);
+    o.push(`BT /F1 7.8 Tf 0.78 0.83 0.90 rg ${leftOffset} ${by + 12} Td (${esc(toWin('Route-Wise GPS Audit  |  Incident Log'))}) Tj ET`);
     y = by - 14;
   };
 

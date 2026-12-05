@@ -6,7 +6,7 @@ import { sign, verify } from 'hono/jwt'
 import { createClient } from '@supabase/supabase-js'
 import { registerGeofenceRoutes } from './geofence/routes'
 import { registerGroupRoutes } from './groups/routes'
-import { reportHtmlToPdfBase64, reportMailSummary, collectReportMaps, PdfImageAsset, parseImageAsset, PdfBrandingAssets } from './reports/pdf' // PHASE14_REPORT_PDF
+import { stripReportEvidencePhotos, reportHtmlToPdfBase64, reportMailSummary, collectReportMaps, PdfImageAsset, parseImageAsset, PdfBrandingAssets } from './reports/pdf' // PHASE14_REPORT_PDF
 import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
@@ -3463,9 +3463,7 @@ async function loadImageAssetFromR2OrUrl(
 async function collectReportBrandingAndPhotos(
   env: Bindings,
   supabase: any,
-  tenantId: string,
-  html: string,
-  directPhotoUrls: string[] = []
+  tenantId: string
 ): Promise<PdfBrandingAssets> {
   // Bound HTTP fallbacks; R2 and map operations also consume platform resources.
   const fetchBudget = { remaining: 12 };
@@ -3483,75 +3481,14 @@ async function collectReportBrandingAndPhotos(
   // Bottom-Right: Spandan IT Logo
   const spandanLogo = await loadImageAssetFromR2OrUrl(env, `${pagesOrigin}/branding/spandan-it-logo.png`, fetchBudget);
 
-  const photosByUrl: Record<string, PdfImageAsset> = {};
-  const urls = new Set<string>(directPhotoUrls.filter(Boolean));
-
-  // Also extract any photo URLs embedded in data-pdf-photos attributes
-  const re = /data-pdf-photos="([^"]*)"/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
-    try {
-      const decoded = m[1]
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&amp;/g, '&');
-      const arr = JSON.parse(decoded);
-      const pushVal = (v: any) => {
-        if (!v) return;
-        if (Array.isArray(v)) v.forEach(pushVal);
-        else if (typeof v === "string") urls.add(v);
-      };
-      for (const item of Array.isArray(arr) ? arr : [arr]) {
-        if (!item || typeof item !== "object") continue;
-        pushVal((item as any).img1);
-        pushVal((item as any).img2);
-        pushVal((item as any).selfie);
-        pushVal((item as any).location);
-        pushVal((item as any).photo);
-        pushVal((item as any).photo_url);
-        pushVal((item as any).evidence_url);
-        pushVal((item as any).image);
-        pushVal((item as any).image_url);
-      }
-    } catch {}
-  }
-
-  const imgRe = /<img[^>]+src=["']([^"']+)["']/gi;
-
-  let im: RegExpExecArray | null;
-
-  while ((im = imgRe.exec(html))) {
-    if (im[1]) urls.add(im[1]);
-  }
-
-  const photoUrls = [...urls];
-
-  for (let i = 0; i < photoUrls.length; i += 4) {
-    await Promise.all(
-      photoUrls.slice(i, i + 4).map(async (u) => {
-        const asset = await loadImageAssetFromR2OrUrl(
-          env,
-          u,
-          fetchBudget
-        );
-
-        if (asset) photosByUrl[u] = asset;
-      })
-    );
-  }
-
-  console.info('report photo summary', {
-    requested: photoUrls.length,
-    loaded: Object.keys(photosByUrl).length
-  });
-
-  return { clientLogo, appLogo, spandanLogo, photosByUrl };
+  // Report attachments deliberately omit all patrol and incident evidence photos.
+  console.info('report photo summary', { requested: 0, loaded: 0, disabled: true });
+  return { clientLogo, appLogo, spandanLogo };
 }
 
 async function buildServerReportPdf(env: Bindings, tenantId: string, html: string): Promise<string> {
-  const assets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId, html);
+  const assets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId);
+  html = stripReportEvidencePhotos(html);
   const maps = await collectReportMaps(html);
   return reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, assets);
 }
@@ -3566,6 +3503,7 @@ async function sendReportEmail(
   prebuiltPdfBase64?: string,
   prebuiltPdfFilename?: string
 ) {
+  html = stripReportEvidencePhotos(html);
   try {
     const cfg = await loadTenantConfig(getSupabase(env), tenantId);
     if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') {
@@ -3577,10 +3515,7 @@ async function sendReportEmail(
       (sum.kpis.length ? `<p>${sum.kpis.map(e).join('<br>')}</p>` : '') +
       `<p>The full report is attached as a PDF${attachment ? ' (and as an Excel file)' : ''}.</p><p>Rakshak Security Patrol</p>`;
 
-    let pdfContentBase64 = prebuiltPdfBase64;
-    if (!pdfContentBase64) {
-      pdfContentBase64 = await buildServerReportPdf(env, tenantId, html);
-    }
+    const pdfContentBase64 = await buildServerReportPdf(env, tenantId, html);
 
     const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
     const rawPdfName = prebuiltPdfFilename || (fname + '.pdf');
