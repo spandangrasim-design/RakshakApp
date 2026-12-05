@@ -30,3 +30,16 @@ SUPABASE_URL = "https://subydhacosoarzfsusxz.supabase.co"
 binding = "R2_BUCKET"
 bucket_name = "rakshak-images"
 preview_bucket_name = "rakshak-images"
+
+[previews.observability]
+enabled = true
+
+[previews.observability.logs]
+enabled = true
+invocation_logs = true
+persist = true
+
+[previews.observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true

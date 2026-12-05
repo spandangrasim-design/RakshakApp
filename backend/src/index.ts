@@ -6,7 +6,7 @@ import { sign, verify } from 'hono/jwt'
 import { createClient } from '@supabase/supabase-js'
 import { registerGeofenceRoutes } from './geofence/routes'
 import { registerGroupRoutes } from './groups/routes'
-import { reportHtmlToPdfBase64, reportMailSummary, collectReportMaps } from './reports/pdf' // PHASE14_REPORT_PDF
+import { stripReportEvidencePhotos, reportHtmlToPdfBase64, reportMailSummary, collectReportMaps, PdfImageAsset, parseImageAsset, PdfBrandingAssets } from './reports/pdf' // PHASE14_REPORT_PDF
 import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
@@ -3414,11 +3414,18 @@ async function loadImageAssetFromR2OrUrl(
     // 2. Direct R2 bucket binding read (0 fetch subrequests — ideal for background cron)
     const r2Key = extractR2StorageKey(trimmed);
     if (r2Key && env.R2_BUCKET) {
-      const obj = await env.R2_BUCKET.get(r2Key);
-      if (obj) {
-        const bytes = new Uint8Array(await obj.arrayBuffer());
-        const parsed = await parseImageAsset(bytes);
-        if (parsed) return parsed;
+      const candidates = Array.from(new Set([
+        r2Key,
+        r2Key.replace(/^rakshak-images\//, ''),
+        `rakshak-images/${r2Key.replace(/^rakshak-images\//, '')}`,
+      ])).filter(Boolean);
+      for (const k of candidates) {
+        const obj = await env.R2_BUCKET.get(k);
+        if (obj) {
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          const parsed = await parseImageAsset(bytes);
+          if (parsed) return parsed;
+        }
       }
     }
 
@@ -3431,10 +3438,14 @@ async function loadImageAssetFromR2OrUrl(
         ? `https://rakshak-api.spandangrasim.workers.dev/api/v1/media/${r2Key}`
         : null;
 
-    if (!targetUrl) return null;
+    if (!targetUrl) {
+      console.warn("PDF photo skipped (no targetUrl or R2 hit):", trimmed.slice(0, 120));
+      return null;
+    }
     if (fetchBudget) fetchBudget.remaining--;
 
     const res = await fetch(targetUrl, {
+      signal: AbortSignal.timeout(8000),
       headers: {
         'User-Agent': 'Rakshak-Cron-PDF-Engine/1.0',
         'Accept': 'image/jpeg,image/png,image/*,*/*',
@@ -3452,12 +3463,10 @@ async function loadImageAssetFromR2OrUrl(
 async function collectReportBrandingAndPhotos(
   env: Bindings,
   supabase: any,
-  tenantId: string,
-  html: string,
-  directPhotoUrls: string[] = []
+  tenantId: string
 ): Promise<PdfBrandingAssets> {
-  // Keep external HTTP fetches <= 16 so multi-report cron runs never hit the 50-subrequest limit
-  const fetchBudget = { remaining: 24 };
+  // Bound HTTP fallbacks; R2 and map operations also consume platform resources.
+  const fetchBudget = { remaining: 12 };
   const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
   const pagesOrigin = 'https://rakshakapp.pages.dev';
 
@@ -3472,37 +3481,16 @@ async function collectReportBrandingAndPhotos(
   // Bottom-Right: Spandan IT Logo
   const spandanLogo = await loadImageAssetFromR2OrUrl(env, `${pagesOrigin}/branding/spandan-it-logo.png`, fetchBudget);
 
-  const photosByUrl: Record<string, PdfImageAsset> = {};
-  const urls = new Set<string>(directPhotoUrls.filter(Boolean));
+  // Report attachments deliberately omit all patrol and incident evidence photos.
+  console.info('report photo summary', { requested: 0, loaded: 0, disabled: true });
+  return { clientLogo, appLogo, spandanLogo };
+}
 
-  // Also extract any photo URLs embedded in data-pdf-photos attributes
-  const re = /data-pdf-photos="([^"]*)"/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
-    try {
-      const decoded = m[1]
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&amp;/g, '&');
-      const arr = JSON.parse(decoded);
-      for (const item of arr) {
-        if (item.img1) urls.add(item.img1);
-        if (item.img2) urls.add(item.img2);
-        if (item.selfie) urls.add(item.selfie);
-        if (item.location) urls.add(item.location);
-      }
-    } catch {}
-  }
-
-  // R2_BUCKET.get() calls cost 0 fetch subrequests; HTTP fallbacks stop cleanly when fetchBudget reaches 0
-  for (const u of [...urls].slice(0, 36)) {
-    const asset = await loadImageAssetFromR2OrUrl(env, u, fetchBudget);
-    if (asset) photosByUrl[u] = asset;
-  }
-
-  return { clientLogo, appLogo, spandanLogo, photosByUrl };
+async function buildServerReportPdf(env: Bindings, tenantId: string, html: string): Promise<string> {
+  const assets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId);
+  html = stripReportEvidencePhotos(html);
+  const maps = await collectReportMaps(html);
+  return reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, assets);
 }
 
 async function sendReportEmail(
@@ -3515,6 +3503,7 @@ async function sendReportEmail(
   prebuiltPdfBase64?: string,
   prebuiltPdfFilename?: string
 ) {
+  html = stripReportEvidencePhotos(html);
   try {
     const cfg = await loadTenantConfig(getSupabase(env), tenantId);
     if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') {
@@ -3526,12 +3515,7 @@ async function sendReportEmail(
       (sum.kpis.length ? `<p>${sum.kpis.map(e).join('<br>')}</p>` : '') +
       `<p>The full report is attached as a PDF${attachment ? ' (and as an Excel file)' : ''}.</p><p>Rakshak Security Patrol</p>`;
 
-    let pdfContentBase64 = prebuiltPdfBase64;
-    if (!pdfContentBase64) {
-      const maps = await collectReportMaps(html);
-      const pdfAssets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId, html);
-      pdfContentBase64 = reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, pdfAssets);
-    }
+    const pdfContentBase64 = await buildServerReportPdf(env, tenantId, html);
 
     const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
     const rawPdfName = prebuiltPdfFilename || (fname + '.pdf');
@@ -3861,8 +3845,8 @@ async function generateTypedReport(
   windowLabel?: string
 ) {
   const nowMs = customEndMs || Date.now();
-  const siteDayStartMs = new Date(startOfSiteDayISO(env)).getTime();
-  let startMs = customStartMs ?? siteDayStartMs;
+  const last24hMs = nowMs - 24 * 60 * 60 * 1000;
+  let startMs = customStartMs ?? (reportType === 'daily' ? last24hMs : last24hMs);
   if (!customStartMs) {
     if (reportType === 'weekly') startMs = nowMs - 7 * 86400000;
     else if (reportType === 'monthly') startMs = nowMs - 30 * 86400000;
@@ -4363,6 +4347,10 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       const filterGuardId = body?.guard_id ? String(body.guard_id) : undefined;
       const shiftLabel = body?.shift_name ? String(body.shift_name) : undefined;
       const built = await generateTypedReport(supabase, c.env, tenantId, plantName, rType, customStartMs, customEndMs, shiftLabel, filterGuardId);
+      if (body?.pdf === true) {
+        const pdfBase64 = await buildServerReportPdf(c.env, tenantId, built.html);
+        return c.json({ success: true, filename: built.filename, pdfBase64 });
+      }
       if (body?.preview || body?.download) {
         return c.json({
           success: true,
@@ -6015,7 +6003,7 @@ app.post('/api/v1/incidents', async (c) => {
 
     // Only dispatch Gmail if licensed to this tenant
     let emailResult: { ok: boolean; recipients: string[]; error?: string } = { ok: false, recipients: [], error: 'Module not licensed' };
-    if (tenantFeatures.module_integrations?.channels?.gmail_oauth || tenantFeatures.module_integrations?.channels?.smtp) {
+    if (tenantFeatures.module_integrations?.channels?.gmail_oauth || tenantFeatures.module_integrations?.channels?.smtp_email) {
       emailResult = await sendPlantIncidentEmail(c.env, {
         incidentId: incidentUuid,
         priority: body.priority || '',
@@ -6634,6 +6622,7 @@ app.post('/api/v1/admin/test-smtp', async (c) => {
   try {
     const supabase = getSupabase(c.env);
     const tenantId = await resolveAdminTenantId(c, supabase);
+    if (!tenantId) return c.json({ success: false, message: 'tenant_id is required.' }, 400);
     const body = await c.req.json().catch(() => ({}));
     const cfg = await loadTenantConfig(supabase, tenantId);
 

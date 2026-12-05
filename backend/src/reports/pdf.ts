@@ -193,7 +193,18 @@ export async function parseImageAsset(bytes: Uint8Array): Promise<PdfImageAsset 
   return null;
 }
 
+// Remove evidence-only wrappers before stripping comments (the closing marker is a comment).
+export function stripReportEvidencePhotos(html: string): string {
+  return html
+    .replace(/<div\b[^>]*data-html-only="1"[^>]*>[\s\S]*?<\/div><!--end-html-only-->/gi, '')
+    .replace(/<div\b[^>]*data-pdf-photos="[^"]*"[^>]*>\s*<\/div>/gi, '')
+    .replace(/<h3\b[^>]*>\s*Incident Evidence Photographs\s*\(\d+\)\s*<\/h3>/gi, '')
+    .replace(/<p\b[^>]*>No checkpoint photos captured for this route in the selected window\.<\/p>/gi, '')
+    .replace(/GPS Map &amp; Checkpoint Visual Proofs/g, 'GPS Map');
+}
+
 export function parseReportHtml(html: string): Block[] {
+  html = stripReportEvidencePhotos(html);
   const src = html.replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style|head)[\s\S]*?<\/\1>/gi, '');
   const blocks: Block[] = [];
 
@@ -319,7 +330,7 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
       for (let ty = Math.floor(tly / 256); ty <= Math.floor((tly + H) / 256); ty++) {
         const dx = Math.round(tx * 256 - tlx), dy = Math.round(ty * 256 - tly);
         jobs.push(
-          fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${tx}`)
+          fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${tx}`, { signal: AbortSignal.timeout(8000) })
             .then(async (r) => {
               if (!r.ok) return;
               const b = new Uint8Array(await r.arrayBuffer());
@@ -457,7 +468,7 @@ export function reportHtmlToPdfBase64(
 
     o.push(`BT /F2 8 Tf 0.22 0.74 0.97 rg ${leftOffset} ${by + 42} Td (${esc(toWin('ENTERPRISE SECURITY & PATROL COMPLIANCE'))}) Tj ET`);
     o.push(`BT /F2 12.5 Tf 1 1 1 rg ${leftOffset} ${by + 26} Td (${esc(toWin('RAKSHAK SMART PATROL SYSTEM'))}) Tj ET`);
-    o.push(`BT /F1 7.8 Tf 0.78 0.83 0.90 rg ${leftOffset} ${by + 12} Td (${esc(toWin('Route-Wise GPS Audit  |  Photographic Proofs  |  Incident Log'))}) Tj ET`);
+    o.push(`BT /F1 7.8 Tf 0.78 0.83 0.90 rg ${leftOffset} ${by + 12} Td (${esc(toWin('Route-Wise GPS Audit  |  Incident Log'))}) Tj ET`);
     y = by - 14;
   };
 
@@ -544,6 +555,24 @@ export function reportHtmlToPdfBase64(
       const cardH = b.variant === 'incident' ? 112 : 90;
       const imgSize = b.variant === 'incident' ? 76 : 54;
 
+      const lookupPhotoAsset = (photosByUrl: Record<string, PdfImageAsset> | undefined, src?: unknown): PdfImageAsset | null => {
+        if (!photosByUrl || typeof src !== 'string' || !src) return null;
+        const candidates = [src];
+        try {
+          const decoded = decodeURIComponent(src);
+          if (decoded !== src) candidates.push(decoded);
+        } catch {}
+        for (const candidate of candidates) {
+          if (photosByUrl[candidate]) return photosByUrl[candidate];
+          try {
+            const u = new URL(candidate, 'https://rakshak.local');
+            if (photosByUrl[u.href]) return photosByUrl[u.href];
+            if (photosByUrl[u.pathname]) return photosByUrl[u.pathname];
+          } catch {}
+        }
+        return null;
+      };
+
       for (let i = 0; i < b.items.length; i += cols) {
         need(cardH + 8);
         const rowItems = b.items.slice(i, i + cols);
@@ -557,7 +586,7 @@ export function reportHtmlToPdfBase64(
           const title = item.label.length > 26 ? item.label.slice(0, 24) + '..' : item.label;
           text(title, cx + 5, cy + cardH - 11, 7.2, true, '0.06 0.09 0.16');
 
-          const id1 = registerAsset(assets.photosByUrl?.[item.img1 || (item as any).selfie]);
+          const id1 = registerAsset(lookupPhotoAsset(assets.photosByUrl, item.img1 || (item as any).selfie));
           const imgY = cy + 16;
 
           if (b.variant === 'incident') {
@@ -567,7 +596,7 @@ export function reportHtmlToPdfBase64(
             else text('No Photo Attached', ix + 10, imgY + 34, 6.5, false, '0.5 0.55 0.6');
             text(item.img1Label || 'Incident Evidence', cx + 8, cy + 6, 6.5, true, '0.76 0.25 0.05');
           } else {
-            const id2 = registerAsset((item.img2 || (item as any).location) ? assets.photosByUrl?.[item.img2 || (item as any).location] : null);
+            const id2 = registerAsset((item.img2 || (item as any).location) ? lookupPhotoAsset(assets.photosByUrl, item.img2 || (item as any).location) : null);
             const sx = cx + 8;
             rect(sx, imgY, imgSize, imgSize, '0.92 0.94 0.96', '0.78 0.82 0.87');
             if (id1) ops().push(`q ${imgSize} 0 0 ${imgSize} ${sx} ${imgY} cm ${id1} Do Q`);
