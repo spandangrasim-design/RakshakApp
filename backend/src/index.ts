@@ -6,7 +6,7 @@ import { sign, verify } from 'hono/jwt'
 import { createClient } from '@supabase/supabase-js'
 import { registerGeofenceRoutes } from './geofence/routes'
 import { registerGroupRoutes } from './groups/routes'
-import { reportHtmlToPdfBase64, reportMailSummary, collectReportMaps } from './reports/pdf' // PHASE14_REPORT_PDF
+import { reportHtmlToPdfBase64, reportMailSummary, collectReportMaps, PdfImageAsset, parseImageAsset, PdfBrandingAssets } from './reports/pdf' // PHASE14_REPORT_PDF
 import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
@@ -3861,8 +3861,8 @@ async function generateTypedReport(
   windowLabel?: string
 ) {
   const nowMs = customEndMs || Date.now();
-  const siteDayStartMs = new Date(startOfSiteDayISO(env)).getTime();
-  let startMs = customStartMs ?? siteDayStartMs;
+  const last24hMs = nowMs - 24 * 60 * 60 * 1000;
+  let startMs = customStartMs ?? (reportType === 'daily' ? last24hMs : last24hMs);
   if (!customStartMs) {
     if (reportType === 'weekly') startMs = nowMs - 7 * 86400000;
     else if (reportType === 'monthly') startMs = nowMs - 30 * 86400000;
@@ -6015,7 +6015,7 @@ app.post('/api/v1/incidents', async (c) => {
 
     // Only dispatch Gmail if licensed to this tenant
     let emailResult: { ok: boolean; recipients: string[]; error?: string } = { ok: false, recipients: [], error: 'Module not licensed' };
-    if (tenantFeatures.module_integrations?.channels?.gmail_oauth || tenantFeatures.module_integrations?.channels?.smtp) {
+    if (tenantFeatures.module_integrations?.channels?.gmail_oauth || tenantFeatures.module_integrations?.channels?.smtp_email) {
       emailResult = await sendPlantIncidentEmail(c.env, {
         incidentId: incidentUuid,
         priority: body.priority || '',
@@ -6634,6 +6634,7 @@ app.post('/api/v1/admin/test-smtp', async (c) => {
   try {
     const supabase = getSupabase(c.env);
     const tenantId = await resolveAdminTenantId(c, supabase);
+    if (!tenantId) return c.json({ success: false, message: 'tenant_id is required.' }, 400);
     const body = await c.req.json().catch(() => ({}));
     const cfg = await loadTenantConfig(supabase, tenantId);
 
