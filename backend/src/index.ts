@@ -3534,11 +3534,24 @@ async function sendReportEmail(
     }
 
     const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
+    const rawPdfName = prebuiltPdfFilename || (fname + '.pdf');
+    const safePdfName = rawPdfName.replace(/\.xlsx$/i, '.pdf').endsWith('.pdf')
+      ? rawPdfName.replace(/\.xlsx$/i, '.pdf')
+      : rawPdfName + '.pdf';
+    const safeXlsxAttachment = attachment
+      ? {
+          ...attachment,
+          filename: attachment.filename.endsWith('.xlsx')
+            ? attachment.filename
+            : (fname + '.xlsx'),
+          contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        }
+      : undefined;
     const pdf: EmailAttachment = {
-      filename: prebuiltPdfFilename || (fname + '.pdf'),
+      filename: safePdfName,
       contentType: 'application/pdf',
       contentBase64: pdfContentBase64,
-      ...(attachment ? { also: [attachment] } : {}),
+      ...(safeXlsxAttachment ? { also: [safeXlsxAttachment] } : {}),
     };
     return await sendTenantEmailTo(env, tenantId, m, subject, body, pdf);
   } catch (err) {
