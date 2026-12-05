@@ -544,6 +544,24 @@ export function reportHtmlToPdfBase64(
       const cardH = b.variant === 'incident' ? 112 : 90;
       const imgSize = b.variant === 'incident' ? 76 : 54;
 
+      const lookupPhotoAsset = (photosByUrl: Record<string, PdfImageAsset> | undefined, src?: unknown): PdfImageAsset | null => {
+        if (!photosByUrl || typeof src !== 'string' || !src) return null;
+        const candidates = [src];
+        try {
+          const decoded = decodeURIComponent(src);
+          if (decoded !== src) candidates.push(decoded);
+        } catch {}
+        for (const candidate of candidates) {
+          if (photosByUrl[candidate]) return photosByUrl[candidate];
+          try {
+            const u = new URL(candidate, 'https://rakshak.local');
+            if (photosByUrl[u.href]) return photosByUrl[u.href];
+            if (photosByUrl[u.pathname]) return photosByUrl[u.pathname];
+          } catch {}
+        }
+        return null;
+      };
+
       for (let i = 0; i < b.items.length; i += cols) {
         need(cardH + 8);
         const rowItems = b.items.slice(i, i + cols);
