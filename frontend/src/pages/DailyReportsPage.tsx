@@ -14,6 +14,7 @@ interface RouteOption { id: string; name: string }
 interface ScheduleRule { enabled: boolean; emails: string; cc?: string; bcc?: string; plants_to?: string[]; plants_cc?: string[]; plants_bcc?: string[] }
 interface PlantOption { id: string; name: string; plant_code?: string | null }
 interface LogRow {
+  id?: string | number;
   guard_id?: string;
   guard_name?: string;
   shift_name: string;
@@ -171,56 +172,7 @@ const EmailTagInput: React.FC<{
   const removeTag = (idx: number) => {
     onChange(tags.filter((_, i) => i !== idx).join(', '));
   };
-
-  const [resendingLogId, setResendingLogId] = useState<string | null>(null);
-
-  const handleResendFailedLog = async (r: any) => {
-    const rowKey = String(r.id || `${r.report_date}-${r.shift_name}`);
-    setResendingLogId(rowKey);
-    try {
-      const shiftStr = String(r.shift_name || '').toLowerCase();
-      let reportType = 'daily';
-      if (shiftStr.includes('individual')) reportType = 'individual';
-      else if (shiftStr.includes('weekly')) reportType = 'weekly';
-      else if (shiftStr.includes('monthly')) reportType = 'monthly';
-      else if (shiftStr.includes('incident')) reportType = 'incident';
-      else if (shiftStr.includes('shift')) reportType = 'shift';
-      else if (shiftStr.includes('route completed')) reportType = 'individual';
-
-      const reportDate = String(r.report_date || '').slice(0, 10);
-      const token = localStorage.getItem('rakshak_token') || localStorage.getItem('token') || '';
-      const apiBase = (import.meta as any).env?.VITE_API_URL || 'https://rakshak-api.spandangrasim.workers.dev';
-
-      const res = await fetch(`${apiBase}/api/v1/daily-reports/send-now`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          report_type: reportType,
-          date_from: reportDate,
-          date_to: reportDate,
-          ...(r.guard_id && r.guard_name !== 'Automated Schedule' && r.guard_name !== 'Consolidated Report'
-            ? { guard_id: r.guard_id }
-            : {}),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data?.success === false) {
-        alert(`Resend failed: ${data?.message || data?.error || res.statusText}`);
-      } else {
-        alert(`Report resent successfully (${reportType.toUpperCase()} for ${reportDate}).`);
-        window.location.reload();
-      }
-    } catch (err: any) {
-      alert(`Resend error: ${err?.message || 'Network error'}`);
-    } finally {
-      setResendingLogId(null);
-    }
-  };
-
-  return (
+return (
     <div>
       <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-1.5 transition focus-within:border-brand-500 focus-within:bg-white">
         {tags.map((email, idx) => (
@@ -353,6 +305,7 @@ export const DailyReportsPage: React.FC = () => {
   const [plantsList, setPlantsList] = useState<PlantOption[]>([]);
   const [incidentCc, setIncidentCc] = useState('');
   const [incidentBcc, setIncidentBcc] = useState('');
+  const [resendingLogId, setResendingLogId] = useState<string | null>(null);
 
   const token = localStorage.getItem('token');
   const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
@@ -420,6 +373,52 @@ export const DailyReportsPage: React.FC = () => {
   const updateShift = (i: number, patch: Partial<Shift>) => {
     setShifts((prev) => prev.map((s, idx) => (idx === i ? { ...s, ...patch } : s)));
     setDirty(true);
+  };
+
+  const handleResendFailedLog = async (r: LogRow) => {
+    const rowKey = String(r.id || `${r.report_date}-${r.shift_name}`);
+    setResendingLogId(rowKey);
+    try {
+      const shiftStr = String(r.shift_name || '').toLowerCase();
+      let reportType = 'daily';
+      if (shiftStr.includes('individual')) reportType = 'individual';
+      else if (shiftStr.includes('weekly')) reportType = 'weekly';
+      else if (shiftStr.includes('monthly')) reportType = 'monthly';
+      else if (shiftStr.includes('incident')) reportType = 'incident';
+      else if (shiftStr.includes('shift')) reportType = 'shift';
+      else if (shiftStr.includes('route completed')) reportType = 'individual';
+
+      const reportDate = String(r.report_date || '').slice(0, 10);
+      const token = localStorage.getItem('rakshak_token') || localStorage.getItem('token') || '';
+      const apiBase = (import.meta as any).env?.VITE_API_URL || 'https://rakshak-api.spandangrasim.workers.dev';
+
+      const res = await fetch(`${apiBase}/api/v1/daily-reports/send-now`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          report_type: reportType,
+          date_from: reportDate,
+          date_to: reportDate,
+          ...(r.guard_id && r.guard_name !== 'Automated Schedule' && r.guard_name !== 'Consolidated Report'
+            ? { guard_id: r.guard_id }
+            : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        alert(`Resend failed: ${data?.message || data?.error || res.statusText}`);
+      } else {
+        alert(`Report resent successfully (${reportType.toUpperCase()} for ${reportDate}).`);
+        window.location.reload();
+      }
+    } catch (err: any) {
+      alert(`Resend error: ${err?.message || 'Network error'}`);
+    } finally {
+      setResendingLogId(null);
+    }
   };
 
   const applyQuickRange = (days: number) => {
