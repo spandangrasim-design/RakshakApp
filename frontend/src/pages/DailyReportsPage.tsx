@@ -1,6 +1,3 @@
-import { getSecureMediaUrl } from '../utils/secureMedia';
-import { pdf } from '@react-pdf/renderer';
-import PatrolReportPDF from '../components/PatrolReportPDF';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Mail, Plus, Trash2, Eye, Send, Save, X, Clock, CheckCircle2, AlertTriangle, Loader2, Download, MapPin, Users, Calendar, ShieldAlert, FileSpreadsheet, Filter, ChevronDown, ChevronUp, RefreshCw, Check, ChevronLeft, ChevronRight, Layers, SlidersHorizontal, FileText } from 'lucide-react';
 
@@ -132,9 +129,10 @@ const parseEmailList = (raw: string): string[] =>
 
 const isValidEmail = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 
-const post = (path: string, body: any) =>
+const post = (path: string, body: any, signal?: AbortSignal) =>
   fetch(`${API}${path}`, {
     method: 'POST',
+    signal,
     headers: {
       'Content-Type': 'application/json',
       ...(localStorage.getItem('token') ? { Authorization: `Bearer ${localStorage.getItem('token')}` } : {}),
@@ -391,32 +389,10 @@ export const DailyReportsPage: React.FC = () => {
       const gid = r?.guard_id && r.guard_name !== "Automated Schedule"
         && r.guard_name !== "Consolidated Report"
         ? String(r.guard_id) : undefined;
-      let pdfBase64: string | undefined;
-      let pdfFilename: string | undefined;
-      try {
-        const prep = await post("/daily-reports/send-now", {
-          report_type: reportType, preview: true,
-          date_from: d, date_to: d, guard_id: gid,
-        });
-        if (prep?.success && prep?.reportData) {
-          const blob = await pdf(
-            <PatrolReportPDF data={prep.reportData} />
-          ).toBlob();
-          const b = new Uint8Array(await blob.arrayBuffer());
-          let bin = "";
-          for (let i = 0; i < b.byteLength; i++) {
-            bin += String.fromCharCode(b[i]);
-          }
-          pdfBase64 = btoa(bin);
-          const baseName = String(prep.filename || `Rakshak_${reportType}_${d}`).replace(/\.(xlsx|pdf)$/i, "");
-          pdfFilename = `${baseName}.pdf`;
-        }
-      } catch (_) {}
       const res = await post("/daily-reports/send-now", {
         report_type: reportType, date_from: d, date_to: d,
         guard_id: gid,
-        ...(pdfBase64 ? { pdfBase64, pdfFilename } : {}),
-      });
+      }, AbortSignal.timeout(120_000));
       if (!res?.success) {
         alert(`Resend failed: ${res?.message || res?.error || "Error"}`);
       } else {
@@ -467,116 +443,6 @@ export const DailyReportsPage: React.FC = () => {
     }
   };
 
-  const compressImageToDataUri = async (
-    rawUrl?: string | null,
-    maxW = 160,
-    maxH = 120,
-    quality = 0.52,
-    asPng = false
-  ): Promise<string | null> => {
-    if (!rawUrl) return null;
-    const resolvedUrl = rawUrl.startsWith('/') || rawUrl.startsWith('data:image/')
-      ? rawUrl
-      : (getSecureMediaUrl(rawUrl) || rawUrl);
-    try {
-      const res = await fetch(resolvedUrl);
-      if (!res.ok) return null;
-      const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
-      return await new Promise<string | null>((resolve) => {
-        const img = new window.Image();
-        img.crossOrigin = 'anonymous';
-        img.onload = () => {
-          const nw = img.naturalWidth || maxW;
-          const nh = img.naturalHeight || maxH;
-          const scale = Math.min(1, maxW / nw, maxH / nh);
-          const cw = Math.max(1, Math.round(nw * scale));
-          const ch = Math.max(1, Math.round(nh * scale));
-          const canvas = document.createElement('canvas');
-          canvas.width = cw;
-          canvas.height = ch;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            if (!asPng) {
-              ctx.fillStyle = '#ffffff';
-              ctx.fillRect(0, 0, cw, ch);
-            }
-            ctx.drawImage(img, 0, 0, cw, ch);
-          }
-          URL.revokeObjectURL(objUrl);
-          resolve(asPng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', quality));
-        };
-        img.onerror = () => {
-          URL.revokeObjectURL(objUrl);
-          resolve(null);
-        };
-        img.src = objUrl;
-      });
-    } catch {
-      return null;
-    }
-  };
-
-  const buildCompressedPdfBlob = async (reportData: any): Promise<Blob> => {
-    const origin = window.location.origin;
-    const [clientLogoUri, appLogoUri, spandanLogoUri] = await Promise.all([
-      compressImageToDataUri(`${origin}/branding/grasim.png`, 140, 120, 0.85, true),
-      compressImageToDataUri(`${origin}/branding/rakshak-logo.png`, 140, 120, 0.85, true),
-      compressImageToDataUri(`${origin}/branding/spandan-it-logo.png`, 180, 72, 0.85, true),
-    ]);
-
-    const routesWithCompressedMedia = await Promise.all(
-      (reportData.routes || []).map(async (rt: any) => {
-        const [mapDataUri, compressedPhotos] = await Promise.all([
-          rt.mapSvgUrl ? compressImageToDataUri(rt.mapSvgUrl, 660, 250, 0.65, false) : Promise.resolve(null),
-          Promise.all(
-            (rt.photos || []).map(async (p: any) => {
-              const [cImg1, cImg2] = await Promise.all([
-                p.img1 ? compressImageToDataUri(p.img1, 160, 120, 0.52, false) : Promise.resolve(null),
-                p.img2 ? compressImageToDataUri(p.img2, 160, 120, 0.52, false) : Promise.resolve(null),
-              ]);
-              return { ...p, img1: cImg1 || '', img2: cImg2 || '' };
-            })
-          ),
-        ]);
-        return { ...rt, mapDataUri, photos: compressedPhotos };
-      })
-    );
-
-    const incidentsWithCompressedMedia = await Promise.all(
-      (reportData.incidents || []).map(async (inc: any) => ({
-        ...inc,
-        photo_url: inc.photo_url ? (await compressImageToDataUri(inc.photo_url, 220, 165, 0.58, false)) || '' : '',
-      }))
-    );
-
-    const pdfPayload = {
-      ...reportData,
-      routes: routesWithCompressedMedia,
-      incidents: incidentsWithCompressedMedia,
-    };
-
-    return await pdf(
-      <PatrolReportPDF
-        data={pdfPayload}
-        clientLogoUri={clientLogoUri}
-        appLogoUri={appLogoUri}
-        spandanLogoUri={spandanLogoUri}
-      />
-    ).toBlob();
-  };
-
-  const blobToBase64 = (blob: Blob): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const res = String(reader.result || '');
-        resolve(res.includes(',') ? res.split(',')[1] : res);
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-
   const handleReportAction = async (reportType: ReportCategory, mode: 'preview' | 'download' | 'pdf' | 'send') => {
     const key = `${reportType}:${mode}`;
     setActionBusy(key);
@@ -588,30 +454,11 @@ export const DailyReportsPage: React.FC = () => {
         return;
       }
 
-      let pdfBase64: string | undefined;
-      let pdfFilename: string | undefined;
-
-      if (mode === 'send') {
-        const prep = await post('/daily-reports/send-now', {
-          report_type: reportType,
-          preview: true,
-          date_from: dateFrom || undefined,
-          date_to: dateTo || undefined,
-          guard_id: selectedGuardId || undefined,
-          shift_name: selectedShift || undefined,
-        });
-        if (!prep.success) throw new Error(prep.message || 'Failed to load report data.');
-        if (!prep.reportData) throw new Error('Backend did not return reportData for PDF.');
-
-        const pdfBlob = await buildCompressedPdfBlob(prep.reportData);
-        pdfBase64 = await blobToBase64(pdfBlob);
-        pdfFilename = (prep.filename || `${reportType}_report.xlsx`).replace(/\.xlsx$/i, '.pdf');
-      }
-
       const d = await post('/daily-reports/send-now', {
         report_type: reportType,
         preview: mode === 'preview',
-        download: mode === 'download' || mode === 'pdf',
+        download: mode === 'download',
+        pdf: mode === 'pdf',
         recipients,
         cc: rule?.cc || '',
         bcc: rule?.bcc || '',
@@ -622,16 +469,14 @@ export const DailyReportsPage: React.FC = () => {
         date_to: dateTo || undefined,
         guard_id: selectedGuardId || undefined,
         shift_name: selectedShift || undefined,
-        pdfBase64,
-        pdfFilename,
-      });
+      }, AbortSignal.timeout(120_000));
       if (!d.success) throw new Error(d.message);
 
       if (mode === 'preview') {
         setPreview({ subject: d.subject, html: d.html });
       } else if (mode === 'pdf') {
-        if (!d.reportData) throw new Error('Report data unavailable for PDF generation.');
-        const blob = await buildCompressedPdfBlob(d.reportData);
+        if (!d.pdfBase64) throw new Error('Backend PDF unavailable. Deploy the updated Worker first.');
+        const blob = new Blob([Uint8Array.from(atob(d.pdfBase64), c => c.charCodeAt(0))], { type: 'application/pdf' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -660,7 +505,7 @@ export const DailyReportsPage: React.FC = () => {
         loadLog();
       }
     } catch (e: any) {
-      alert(e.message || 'Report action failed.');
+      alert(e.name === 'TimeoutError' ? 'Report request timed out. For Send Now, check the delivery log before retrying.' : (e.message || 'Report action failed.'));
     } finally {
       setActionBusy('');
     }

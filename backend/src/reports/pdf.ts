@@ -319,7 +319,7 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
       for (let ty = Math.floor(tly / 256); ty <= Math.floor((tly + H) / 256); ty++) {
         const dx = Math.round(tx * 256 - tlx), dy = Math.round(ty * 256 - tly);
         jobs.push(
-          fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${tx}`)
+          fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${tx}`, { signal: AbortSignal.timeout(8000) })
             .then(async (r) => {
               if (!r.ok) return;
               const b = new Uint8Array(await r.arrayBuffer());

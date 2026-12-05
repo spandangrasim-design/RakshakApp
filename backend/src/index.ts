@@ -3445,6 +3445,7 @@ async function loadImageAssetFromR2OrUrl(
     if (fetchBudget) fetchBudget.remaining--;
 
     const res = await fetch(targetUrl, {
+      signal: AbortSignal.timeout(8000),
       headers: {
         'User-Agent': 'Rakshak-Cron-PDF-Engine/1.0',
         'Accept': 'image/jpeg,image/png,image/*,*/*',
@@ -3466,8 +3467,8 @@ async function collectReportBrandingAndPhotos(
   html: string,
   directPhotoUrls: string[] = []
 ): Promise<PdfBrandingAssets> {
-  // Keep external HTTP fetches <= 16 so multi-report cron runs never hit the 50-subrequest limit
-  const fetchBudget = { remaining: 45 };
+  // Bound HTTP fallbacks; R2 and map operations also consume platform resources.
+  const fetchBudget = { remaining: 12 };
   const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
   const pagesOrigin = 'https://rakshakapp.pages.dev';
 
@@ -3517,19 +3518,23 @@ async function collectReportBrandingAndPhotos(
     } catch {}
   }
 
-  const imgRe = /<img[^>]+src=["']([^"']+)["']/gi;
-  let im: RegExpExecArray | null;
-  while ((im = imgRe.exec(html))) {
-    if (im[1]) urls.add(im[1]);
+  const photoUrls = [...urls];
+  // Limit concurrent reads to avoid opening too many connections.
+  for (let i = 0; i < photoUrls.length; i += 4) {
+    await Promise.all(photoUrls.slice(i, i + 4).map(async (u) => {
+      const asset = await loadImageAssetFromR2OrUrl(env, u, fetchBudget);
+      if (asset) photosByUrl[u] = asset;
+    }));
   }
-
-  // R2_BUCKET.get() calls cost 0 fetch subrequests; HTTP fallbacks stop cleanly when fetchBudget reaches 0
-  for (const u of [...urls].slice(0, 80)) {
-    const asset = await loadImageAssetFromR2OrUrl(env, u, fetchBudget);
-    if (asset) photosByUrl[u] = asset;
-  }
+  console.info('report photo summary', { requested: photoUrls.length, loaded: Object.keys(photosByUrl).length });
 
   return { clientLogo, appLogo, spandanLogo, photosByUrl };
+}
+
+async function buildServerReportPdf(env: Bindings, tenantId: string, html: string): Promise<string> {
+  const assets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId, html);
+  const maps = await collectReportMaps(html);
+  return reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, assets);
 }
 
 async function sendReportEmail(
@@ -3555,9 +3560,7 @@ async function sendReportEmail(
 
     let pdfContentBase64 = prebuiltPdfBase64;
     if (!pdfContentBase64) {
-      const maps = await collectReportMaps(html);
-      const pdfAssets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId, html);
-      pdfContentBase64 = reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, pdfAssets);
+      pdfContentBase64 = await buildServerReportPdf(env, tenantId, html);
     }
 
     const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
@@ -4390,6 +4393,10 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       const filterGuardId = body?.guard_id ? String(body.guard_id) : undefined;
       const shiftLabel = body?.shift_name ? String(body.shift_name) : undefined;
       const built = await generateTypedReport(supabase, c.env, tenantId, plantName, rType, customStartMs, customEndMs, shiftLabel, filterGuardId);
+      if (body?.pdf === true) {
+        const pdfBase64 = await buildServerReportPdf(c.env, tenantId, built.html);
+        return c.json({ success: true, filename: built.filename, pdfBase64 });
+      }
       if (body?.preview || body?.download) {
         return c.json({
           success: true,
