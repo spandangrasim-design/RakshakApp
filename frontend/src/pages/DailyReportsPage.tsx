@@ -375,300 +375,61 @@ export const DailyReportsPage: React.FC = () => {
     setDirty(true);
   };
 
-  const handleResendFailedLog = async (r: LogRow) => {
-    const rowKey = String(r.id || `${r.report_date}-${r.shift_name}`);
-    setResendingLogId(rowKey);
+  const handleResendFailedLog = async (r: any) => {
+    const k = String(r?.id || `${r.report_date}-${r.shift_name}`);
+    setResendingLogId(k);
     try {
-      const shiftStr = String(r.shift_name || '').toLowerCase();
-      let reportType = 'daily';
-      if (shiftStr.includes('individual')) reportType = 'individual';
-      else if (shiftStr.includes('weekly')) reportType = 'weekly';
-      else if (shiftStr.includes('monthly')) reportType = 'monthly';
-      else if (shiftStr.includes('incident')) reportType = 'incident';
-      else if (shiftStr.includes('shift')) reportType = 'shift';
-      else if (shiftStr.includes('route completed')) reportType = 'individual';
-
-      const reportDate = String(r.report_date || '').slice(0, 10);
-      const token = localStorage.getItem('rakshak_token') || localStorage.getItem('token') || '';
-      const apiBase = (import.meta as any).env?.VITE_API_URL || 'https://rakshak-api.spandangrasim.workers.dev';
-
-      const res = await fetch(`${apiBase}/api/v1/daily-reports/send-now`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          report_type: reportType,
-          date_from: reportDate,
-          date_to: reportDate,
-          ...(r.guard_id && r.guard_name !== 'Automated Schedule' && r.guard_name !== 'Consolidated Report'
-            ? { guard_id: r.guard_id }
-            : {}),
-        }),
+      const sh = String(r.shift_name || "").toLowerCase();
+      const reportType: ReportCategory =
+        sh.includes("individual") || sh.includes("route completed")
+          ? "individual"
+          : sh.includes("weekly") ? "weekly"
+          : sh.includes("monthly") ? "monthly"
+          : sh.includes("incident") ? "incident"
+          : sh.includes("shift") ? "shift" : "daily";
+      const d = String(r.report_date || "").slice(0, 10);
+      const gid = r?.guard_id && r.guard_name !== "Automated Schedule"
+        && r.guard_name !== "Consolidated Report"
+        ? String(r.guard_id) : undefined;
+      let pdfBase64: string | undefined;
+      let pdfFilename: string | undefined;
+      try {
+        const prep = await post("/daily-reports/send-now", {
+          report_type: reportType, preview: true,
+          date_from: d, date_to: d, guard_id: gid,
+        });
+        if (prep?.success && prep?.reportData) {
+          const blob = await pdf(
+            <PatrolReportPDF data={prep.reportData} />
+          ).toBlob();
+          const b = new Uint8Array(await blob.arrayBuffer());
+          let bin = "";
+          for (let i = 0; i < b.byteLength; i++) {
+            bin += String.fromCharCode(b[i]);
+          }
+          pdfBase64 = btoa(bin);
+          pdfFilename = prep.filename || `${reportType}_${d}.pdf`;
+        }
+      } catch (_) {}
+      const res = await post("/daily-reports/send-now", {
+        report_type: reportType, date_from: d, date_to: d,
+        guard_id: gid,
+        ...(pdfBase64 ? { pdfBase64, pdfFilename } : {}),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data?.success === false) {
-        alert(`Resend failed: ${data?.message || data?.error || res.statusText}`);
+      if (!res?.success) {
+        alert(`Resend failed: ${res?.message || res?.error || "Error"}`);
       } else {
-        alert(`Report resent successfully (${reportType.toUpperCase()} for ${reportDate}).`);
-        window.location.reload();
+        alert(`Resent (${reportType.toUpperCase()} for ${d}).`);
+        if (typeof fetchLogs === "function") await fetchLogs();
       }
-    } catch (err: any) {
-      alert(`Resend error: ${err?.message || 'Network error'}`);
+    } catch (e: any) {
+      alert(`Resend error: ${e?.message || "Unexpected error"}`);
     } finally {
       setResendingLogId(null);
     }
   };
 
-  const applyQuickRange = (days: number) => {
-    setActiveQuickDays(days);
-    const end = new Date();
-    const start = new Date(Date.now() - (days - 1) * 86400000);
-    setDateFrom(start.toISOString().slice(0, 10));
-    setDateTo(end.toISOString().slice(0, 10));
-  };
-
-  const save = async () => {
-    const clean = shifts
-      .filter((s) => s.name.trim() && s.start && s.end)
-      .map((s) => ({ name: s.name.trim(), start: s.start, end: s.end }));
-    setSaving(true);
-    try {
-      const d = await post('/admin/configs', [
-        { key_name: 'DAILY_REPORT_ENABLED', key_value: enabled ? 'true' : 'false' },
-        { key_name: 'DAILY_REPORT_SEND_TIME', key_value: sendTime || '20:00' },
-        { key_name: 'DAILY_REPORT_SHIFTS', key_value: JSON.stringify(clean) },
-        { key_name: 'DAILY_REPORT_DELAY_MIN', key_value: String(Math.max(0, Math.min(180, Number(delay) || 15))) },
-        { key_name: 'DAILY_REPORT_EMAILS', key_value: emails.trim() },
-        { key_name: 'DAILY_REPORT_TO_SUPERVISOR', key_value: toSupervisor ? 'true' : 'false' },
-        { key_name: 'REPORT_EMAIL_FORMAT', key_value: reportFormat },
-        { key_name: 'REPORT_SCHEDULES_JSON', key_value: JSON.stringify(schedules) },
-        { key_name: 'ROUTE_COMPLETION_EMAILS_JSON', key_value: JSON.stringify(routeEmailsMap) },
-        { key_name: 'INCIDENT_ALERT_CC', key_value: incidentCc.trim() },
-        { key_name: 'INCIDENT_ALERT_BCC', key_value: incidentBcc.trim() },
-      ]);
-      if (!d.success) throw new Error(d.message);
-      setShifts(clean);
-      setDirty(false);
-    } catch (e: any) {
-      alert(e.message || 'Could not save report settings.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  
-  const compressImageToDataUri = async (
-    rawUrl?: string | null,
-    maxW = 160,
-    maxH = 120,
-    quality = 0.52,
-    asPng = false
-  ): Promise<string | null> => {
-    if (!rawUrl) return null;
-    const resolvedUrl = rawUrl.startsWith('/') || rawUrl.startsWith('data:image/')
-      ? rawUrl
-      : (getSecureMediaUrl(rawUrl) || rawUrl);
-    try {
-      const res = await fetch(resolvedUrl);
-      if (!res.ok) return null;
-      const blob = await res.blob();
-      const objUrl = URL.createObjectURL(blob);
-      return await new Promise<string | null>((resolve) => {
-        const img = new window.Image();
-        img.crossOrigin = 'anonymous';
-        img.onload = () => {
-          const nw = img.naturalWidth || maxW;
-          const nh = img.naturalHeight || maxH;
-          const scale = Math.min(1, maxW / nw, maxH / nh);
-          const cw = Math.max(1, Math.round(nw * scale));
-          const ch = Math.max(1, Math.round(nh * scale));
-          const canvas = document.createElement('canvas');
-          canvas.width = cw;
-          canvas.height = ch;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            if (!asPng) {
-              ctx.fillStyle = '#ffffff';
-              ctx.fillRect(0, 0, cw, ch);
-            }
-            ctx.drawImage(img, 0, 0, cw, ch);
-          }
-          URL.revokeObjectURL(objUrl);
-          resolve(asPng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', quality));
-        };
-        img.onerror = () => {
-          URL.revokeObjectURL(objUrl);
-          resolve(null);
-        };
-        img.src = objUrl;
-      });
-    } catch {
-      return null;
-    }
-  };
-
-  const buildCompressedPdfBlob = async (reportData: any): Promise<Blob> => {
-    const origin = window.location.origin;
-    const [clientLogoUri, appLogoUri, spandanLogoUri] = await Promise.all([
-      compressImageToDataUri(`${origin}/branding/grasim.png`, 140, 120, 0.85, true),
-      compressImageToDataUri(`${origin}/branding/rakshak-logo.png`, 140, 120, 0.85, true),
-      compressImageToDataUri(`${origin}/branding/spandan-it-logo.png`, 180, 72, 0.85, true),
-    ]);
-
-    // Compress route maps (660x250 JPEG @ 0.65 -> ~35 KB each) and checkpoint photos (160x120 JPEG @ 0.52 -> ~6 KB each)
-    const routesWithCompressedMedia = await Promise.all(
-      (reportData.routes || []).map(async (rt: any) => {
-        const [mapDataUri, compressedPhotos] = await Promise.all([
-          rt.mapSvgUrl ? compressImageToDataUri(rt.mapSvgUrl, 660, 250, 0.65, false) : Promise.resolve(null),
-          Promise.all(
-            (rt.photos || []).map(async (p: any) => {
-              const [cImg1, cImg2] = await Promise.all([
-                p.img1 ? compressImageToDataUri(p.img1, 160, 120, 0.52, false) : Promise.resolve(null),
-                p.img2 ? compressImageToDataUri(p.img2, 160, 120, 0.52, false) : Promise.resolve(null),
-              ]);
-              return { ...p, img1: cImg1 || '', img2: cImg2 || '' };
-            })
-          ),
-        ]);
-        return { ...rt, mapDataUri, photos: compressedPhotos };
-      })
-    );
-
-    // Compress incident evidence photos (220x165 JPEG @ 0.58 -> ~10 KB each)
-    const incidentsWithCompressedMedia = await Promise.all(
-      (reportData.incidents || []).map(async (inc: any) => ({
-        ...inc,
-        photo_url: inc.photo_url ? (await compressImageToDataUri(inc.photo_url, 220, 165, 0.58, false)) || '' : '',
-      }))
-    );
-
-    const pdfPayload = {
-      ...reportData,
-      routes: routesWithCompressedMedia,
-      incidents: incidentsWithCompressedMedia,
-    };
-
-    return await pdf(
-      <PatrolReportPDF
-        data={pdfPayload}
-        clientLogoUri={clientLogoUri}
-        appLogoUri={appLogoUri}
-        spandanLogoUri={spandanLogoUri}
-      />
-    ).toBlob();
-  };
-
-  
-  const blobToBase64 = (blob: Blob): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const res = String(reader.result || '');
-        resolve(res.includes(',') ? res.split(',')[1] : res);
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-
-  const handleReportAction = async (reportType: ReportCategory, mode: 'preview' | 'download' | 'pdf' | 'send') => {
-    const key = `${reportType}:${mode}`;
-    setActionBusy(key);
-    try {
-      const rule = schedules[reportType];
-      const recipients = rule?.emails?.trim() || emails.trim();
-      if (mode === 'send' && !recipients && !(rule?.plants_to && rule.plants_to.length > 0)) {
-        alert('Enter at least one recipient email address for this report first.');
-        return;
-      }
-
-      let pdfBase64: string | undefined;
-      let pdfFilename: string | undefined;
-
-      if (mode === 'send') {
-        const prep = await post('/daily-reports/send-now', {
-          report_type: reportType,
-          preview: true,
-          date_from: dateFrom || undefined,
-          date_to: dateTo || undefined,
-          guard_id: selectedGuardId || undefined,
-          shift_name: selectedShift || undefined,
-        });
-        if (!prep.success) throw new Error(prep.message || 'Failed to load report data.');
-        if (!prep.reportData) throw new Error('Backend did not return reportData for PDF.');
-
-        const pdfBlob = await buildCompressedPdfBlob(prep.reportData);
-        pdfBase64 = await blobToBase64(pdfBlob);
-        pdfFilename = (prep.filename || `${reportType}_report.xlsx`).replace(/\.xlsx$/i, '.pdf');
-      }
-
-      const d = await post('/daily-reports/send-now', {
-        report_type: reportType,
-        preview: mode === 'preview',
-        download: mode === 'download' || mode === 'pdf',
-        recipients,
-        cc: rule?.cc || '',
-        bcc: rule?.bcc || '',
-        plants_to: rule?.plants_to || [],
-        plants_cc: rule?.plants_cc || [],
-        plants_bcc: rule?.plants_bcc || [],
-        date_from: dateFrom || undefined,
-        date_to: dateTo || undefined,
-        guard_id: selectedGuardId || undefined,
-        shift_name: selectedShift || undefined,
-        pdfBase64,
-        pdfFilename,
-      });
-      if (!d.success) throw new Error(d.message);
-
-      if (mode === 'preview') {
-        setPreview({ subject: d.subject, html: d.html });
-      } else if (mode === 'pdf') {
-        if (!d.reportData) throw new Error('Report data unavailable for PDF generation.');
-        const blob = await buildCompressedPdfBlob(d.reportData);
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = (d.filename || `${reportType}_report.xlsx`).replace(/\.xlsx$/i, '.pdf');
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-      } else if (mode === 'download') {
-        const byteChars = atob(d.excelBase64);
-        const byteNumbers = new Array(byteChars.length);
-        for (let i = 0; i < byteChars.length; i++) byteNumbers[i] = byteChars.charCodeAt(i);
-        const blob = new Blob([new Uint8Array(byteNumbers)], {
-          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = d.filename || `${reportType}_report.xlsx`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-      } else {
-        alert(d.message || 'Report emailed successfully with compressed PDF & Excel.');
-        loadLog();
-      }
-    } catch (e: any) {
-      alert(e.message || 'Report action failed.');
-    } finally {
-      setActionBusy('');
-    }
-  };
-
-  const [workspaceView, setWorkspaceView] = useState<'dispatch' | 'automation' | 'logs'>('dispatch');
-  const [selectedReportKey, setSelectedReportKey] = useState<ReportCategory | 'ALL'>('daily');
-  const [logStatusFilter, setLogStatusFilter] = useState<'ALL' | 'SENT' | 'FAILED'>('ALL');
-  const [logPage, setLogPage] = useState<number>(1);
-  const [logPageSize, setLogPageSize] = useState<number>(20);
-
-  if (loading) {
-    return (
+  return (
       <div className="mx-auto max-w-[1600px] space-y-4 p-6">
         {[0, 1, 2].map((i) => (
           <div key={i} className="skeleton h-28 rounded-2xl" />
