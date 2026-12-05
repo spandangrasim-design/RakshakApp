@@ -172,6 +172,54 @@ const EmailTagInput: React.FC<{
     onChange(tags.filter((_, i) => i !== idx).join(', '));
   };
 
+  const [resendingLogId, setResendingLogId] = useState<string | null>(null);
+
+  const handleResendFailedLog = async (r: any) => {
+    const rowKey = String(r.id || `${r.report_date}-${r.shift_name}`);
+    setResendingLogId(rowKey);
+    try {
+      const shiftStr = String(r.shift_name || '').toLowerCase();
+      let reportType = 'daily';
+      if (shiftStr.includes('individual')) reportType = 'individual';
+      else if (shiftStr.includes('weekly')) reportType = 'weekly';
+      else if (shiftStr.includes('monthly')) reportType = 'monthly';
+      else if (shiftStr.includes('incident')) reportType = 'incident';
+      else if (shiftStr.includes('shift')) reportType = 'shift';
+      else if (shiftStr.includes('route completed')) reportType = 'individual';
+
+      const reportDate = String(r.report_date || '').slice(0, 10);
+      const token = localStorage.getItem('rakshak_token') || localStorage.getItem('token') || '';
+      const apiBase = (import.meta as any).env?.VITE_API_URL || 'https://rakshak-api.spandangrasim.workers.dev';
+
+      const res = await fetch(`${apiBase}/api/v1/daily-reports/send-now`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          report_type: reportType,
+          date_from: reportDate,
+          date_to: reportDate,
+          ...(r.guard_id && r.guard_name !== 'Automated Schedule' && r.guard_name !== 'Consolidated Report'
+            ? { guard_id: r.guard_id }
+            : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        alert(`Resend failed: ${data?.message || data?.error || res.statusText}`);
+      } else {
+        alert(`Report resent successfully (${reportType.toUpperCase()} for ${reportDate}).`);
+        window.location.reload();
+      }
+    } catch (err: any) {
+      alert(`Resend error: ${err?.message || 'Network error'}`);
+    } finally {
+      setResendingLogId(null);
+    }
+  };
+
   return (
     <div>
       <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-1.5 transition focus-within:border-brand-500 focus-within:bg-white">
@@ -1302,13 +1350,25 @@ export const DailyReportsPage: React.FC = () => {
                           {r.error ? <span className="text-rose-600 font-semibold">{r.error}</span> : r.recipients || '—'}
                         </td>
                         <td className="whitespace-nowrap py-3.5 pl-3 pr-5 text-right">
-                          <span
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <span
                             className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[10px] font-extrabold uppercase ${
                               STATUS[r.status] || STATUS.PENDING
                             }`}
                           >
                             {r.status}
                           </span>
+                            {r.status === 'FAILED' && (
+                              <button
+                                type="button"
+                                onClick={() => handleResendFailedLog(r)}
+                                disabled={resendingLogId === String(r.id || `${r.report_date}-${r.shift_name}`)}
+                                className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50"
+                              >
+                                {resendingLogId === String(r.id || `${r.report_date}-${r.shift_name}`) ? 'Sending...' : 'Resend'}
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))
