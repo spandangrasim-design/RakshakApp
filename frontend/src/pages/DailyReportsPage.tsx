@@ -408,7 +408,8 @@ export const DailyReportsPage: React.FC = () => {
             bin += String.fromCharCode(b[i]);
           }
           pdfBase64 = btoa(bin);
-          pdfFilename = prep.filename || `${reportType}_${d}.pdf`;
+          const baseName = String(prep.filename || `Rakshak_${reportType}_${d}`).replace(/\.(xlsx|pdf)$/i, "");
+          pdfFilename = `${baseName}.pdf`;
         }
       } catch (_) {}
       const res = await post("/daily-reports/send-now", {
