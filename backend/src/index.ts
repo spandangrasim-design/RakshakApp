@@ -3518,15 +3518,34 @@ async function collectReportBrandingAndPhotos(
     } catch {}
   }
 
-  const photoUrls = [...urls];
-  // Limit concurrent reads to avoid opening too many connections.
-  for (let i = 0; i < photoUrls.length; i += 4) {
-    await Promise.all(photoUrls.slice(i, i + 4).map(async (u) => {
-      const asset = await loadImageAssetFromR2OrUrl(env, u, fetchBudget);
-      if (asset) photosByUrl[u] = asset;
-    }));
+  const imgRe = /<img[^>]+src=["']([^"']+)["']/gi;
+
+  let im: RegExpExecArray | null;
+
+  while ((im = imgRe.exec(html))) {
+    if (im[1]) urls.add(im[1]);
   }
-  console.info('report photo summary', { requested: photoUrls.length, loaded: Object.keys(photosByUrl).length });
+
+  const photoUrls = [...urls];
+
+  for (let i = 0; i < photoUrls.length; i += 4) {
+    await Promise.all(
+      photoUrls.slice(i, i + 4).map(async (u) => {
+        const asset = await loadImageAssetFromR2OrUrl(
+          env,
+          u,
+          fetchBudget
+        );
+
+        if (asset) photosByUrl[u] = asset;
+      })
+    );
+  }
+
+  console.info('report photo summary', {
+    requested: photoUrls.length,
+    loaded: Object.keys(photosByUrl).length
+  });
 
   return { clientLogo, appLogo, spandanLogo, photosByUrl };
 }
