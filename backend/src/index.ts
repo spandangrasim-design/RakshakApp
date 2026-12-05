@@ -3431,7 +3431,10 @@ async function loadImageAssetFromR2OrUrl(
         ? `https://rakshak-api.spandangrasim.workers.dev/api/v1/media/${r2Key}`
         : null;
 
-    if (!targetUrl) return null;
+    if (!targetUrl) {
+      console.warn("PDF photo skipped (no targetUrl or R2 hit):", trimmed.slice(0, 120));
+      return null;
+    }
     if (fetchBudget) fetchBudget.remaining--;
 
     const res = await fetch(targetUrl, {
