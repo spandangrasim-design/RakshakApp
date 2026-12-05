@@ -557,7 +557,7 @@ export function reportHtmlToPdfBase64(
           const title = item.label.length > 26 ? item.label.slice(0, 24) + '..' : item.label;
           text(title, cx + 5, cy + cardH - 11, 7.2, true, '0.06 0.09 0.16');
 
-          const id1 = registerAsset(assets.photosByUrl?.[item.img1 || (item as any).selfie]);
+          const id1 = registerAsset(lookupPhotoAsset(assets.photosByUrl, item.img1 || (item as any).selfie));
           const imgY = cy + 16;
 
           if (b.variant === 'incident') {
@@ -567,7 +567,7 @@ export function reportHtmlToPdfBase64(
             else text('No Photo Attached', ix + 10, imgY + 34, 6.5, false, '0.5 0.55 0.6');
             text(item.img1Label || 'Incident Evidence', cx + 8, cy + 6, 6.5, true, '0.76 0.25 0.05');
           } else {
-            const id2 = registerAsset((item.img2 || (item as any).location) ? assets.photosByUrl?.[item.img2 || (item as any).location] : null);
+            const id2 = registerAsset((item.img2 || (item as any).location) ? lookupPhotoAsset(assets.photosByUrl, item.img2 || (item as any).location) : null);
             const sx = cx + 8;
             rect(sx, imgY, imgSize, imgSize, '0.92 0.94 0.96', '0.78 0.82 0.87');
             if (id1) ops().push(`q ${imgSize} 0 0 ${imgSize} ${sx} ${imgY} cm ${id1} Do Q`);
