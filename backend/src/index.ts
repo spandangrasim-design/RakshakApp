@@ -2993,14 +2993,25 @@ function chunkBase64(str: string, size = 76): string {
 
 
 
-function resolveEmailProvider(cfg: Record<string, string>): 'M365_GRAPH' | 'SMTP' | 'GMAIL_OAUTH' {
+function resolveEmailProvider(
+  cfg: Record<string, string>,
+  forceProvider?: 'M365_GRAPH' | 'SMTP' | 'GMAIL_OAUTH'
+): 'M365_GRAPH' | 'SMTP' | 'GMAIL_OAUTH' | 'NONE' {
+  if (forceProvider) return forceProvider;
+
   const explicit = String(cfg['EMAIL_PROVIDER'] || '').trim().toUpperCase();
-  if (explicit === 'M365_GRAPH' || explicit === 'GRAPH' || explicit === 'MICROSOFT_GRAPH') return 'M365_GRAPH';
-  if (explicit === 'SMTP' || explicit === 'OFFICE365' || explicit === 'CUSTOM_SMTP') return 'SMTP';
-  if (explicit === 'GMAIL_OAUTH' || explicit === 'OAUTH') return 'GMAIL_OAUTH';
+  if ((explicit === 'M365_GRAPH' || explicit === 'GRAPH' || explicit === 'MICROSOFT_GRAPH') && cfg['ENABLE_M365_GRAPH'] !== 'false') return 'M365_GRAPH';
+  if ((explicit === 'SMTP' || explicit === 'OFFICE365' || explicit === 'CUSTOM_SMTP') && cfg['ENABLE_SMTP'] === 'true') return 'SMTP';
+  if ((explicit === 'GMAIL_OAUTH' || explicit === 'OAUTH') && cfg['ENABLE_GMAIL'] !== 'false') return 'GMAIL_OAUTH';
+
+  // Priority based strictly on what is actively ENABLED in Integrations UI
   if (cfg['ENABLE_M365_GRAPH'] === 'true' && String(cfg['M365_TENANT_ID'] || '').trim()) return 'M365_GRAPH';
-  if (String(cfg['SMTP_HOST'] || '').trim()) return 'SMTP';
-  return 'GMAIL_OAUTH';
+  if (cfg['ENABLE_SMTP'] === 'true' && String(cfg['SMTP_HOST'] || '').trim()) return 'SMTP';
+  if (cfg['ENABLE_GMAIL'] !== 'false' && (String(cfg['GMAIL_REFRESH_TOKEN'] || '').trim() || String(cfg['GMAIL_ACCESS_TOKEN'] || '').trim())) {
+    return 'GMAIL_OAUTH';
+  }
+  if (cfg['ENABLE_GMAIL'] !== 'false') return 'GMAIL_OAUTH';
+  return 'NONE';
 }
 
 async function sendViaMicrosoftGraph(
@@ -6668,6 +6679,7 @@ app.post('/api/v1/admin/test-gmail', async (c) => {
     status: 'ACTIVE',
     includeManagerFallback: true,
     tenantId,
+    forceProvider: 'GMAIL_OAUTH',
   });
 
 
@@ -6891,6 +6903,7 @@ async function sendPlantIncidentEmail(
     caseNumber?: number | null;
     groupId?: string | null;
     groupName?: string;
+    forceProvider?: 'M365_GRAPH' | 'SMTP' | 'GMAIL_OAUTH';
   }
 ): Promise<{ ok: boolean; recipients: string[]; error?: string }> {
   const supabase = getSupabase(env);
@@ -6903,8 +6916,9 @@ async function sendPlantIncidentEmail(
   ]);
   if (blobRes.data?.key_value) configMap['GUARD_EXTENDED_PROFILES'] = blobRes.data.key_value;
 
-  if (configMap['ENABLE_GMAIL'] === 'false') {
-    return { ok: false, recipients: [], error: 'Gmail integration is disabled' };
+  const selectedProvider = resolveEmailProvider(configMap, params.forceProvider);
+  if (selectedProvider === 'NONE') {
+    return { ok: false, recipients: [], error: 'All email gateways (Gmail OAuth2 / Office 365 / SMTP) are disabled in Integrations.' };
   }
 
   let extProfilesMap: Record<string, GuardExtendedProfile> = {};
@@ -7073,7 +7087,19 @@ async function sendPlantIncidentEmail(
     </div>
   `;
 
-  if (resolveEmailProvider(configMap) === 'SMTP') {
+  if (selectedProvider === 'M365_GRAPH') {
+    const graphRes = await sendViaMicrosoftGraph(configMap, {
+      to: recipients,
+      cc: extra.cc,
+      bcc: extra.bcc,
+      subject: subjectText,
+      html: htmlBody,
+      senderEmail: configMap['M365_SENDER_EMAIL'] || configMap['GMAIL_SENDER_EMAIL'] || configMap['MANAGER_EMAIL'],
+    });
+    return { ok: graphRes.ok, recipients, error: graphRes.error };
+  }
+
+  if (selectedProvider === 'SMTP') {
     const smtpRes = await sendViaSmtp(configMap, {
       to: recipients,
       subject: subjectText,
@@ -7136,7 +7162,7 @@ async function sendPlantIncidentEmail(
 async function sendWhatsAppAlert(env: Bindings, tenantId: string, incidentId: string, priority: string, description: string) {
   const supabase = getSupabase(env);
   const configMap = await loadTenantConfig(supabase, tenantId);
-  if (configMap['ENABLE_WHATSAPP'] === 'false') return false;
+  if (configMap['ENABLE_WHATSAPP'] !== 'true') return false;
 
   const token = configMap['WHATSAPP_API_TOKEN'];
   const phoneId = configMap['WHATSAPP_PHONE_ID']; 
