@@ -3414,11 +3414,18 @@ async function loadImageAssetFromR2OrUrl(
     // 2. Direct R2 bucket binding read (0 fetch subrequests — ideal for background cron)
     const r2Key = extractR2StorageKey(trimmed);
     if (r2Key && env.R2_BUCKET) {
-      const obj = await env.R2_BUCKET.get(r2Key);
-      if (obj) {
-        const bytes = new Uint8Array(await obj.arrayBuffer());
-        const parsed = await parseImageAsset(bytes);
-        if (parsed) return parsed;
+      const candidates = Array.from(new Set([
+        r2Key,
+        r2Key.replace(/^rakshak-images\//, ''),
+        `rakshak-images/${r2Key.replace(/^rakshak-images\//, '')}`,
+      ])).filter(Boolean);
+      for (const k of candidates) {
+        const obj = await env.R2_BUCKET.get(k);
+        if (obj) {
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          const parsed = await parseImageAsset(bytes);
+          if (parsed) return parsed;
+        }
       }
     }
 
@@ -3460,7 +3467,7 @@ async function collectReportBrandingAndPhotos(
   directPhotoUrls: string[] = []
 ): Promise<PdfBrandingAssets> {
   // Keep external HTTP fetches <= 16 so multi-report cron runs never hit the 50-subrequest limit
-  const fetchBudget = { remaining: 24 };
+  const fetchBudget = { remaining: 45 };
   const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
   const pagesOrigin = 'https://rakshakapp.pages.dev';
 
