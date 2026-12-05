@@ -3487,17 +3487,34 @@ async function collectReportBrandingAndPhotos(
         .replace(/&gt;/g, '>')
         .replace(/&amp;/g, '&');
       const arr = JSON.parse(decoded);
-      for (const item of arr) {
-        if (item.img1) urls.add(item.img1);
-        if (item.img2) urls.add(item.img2);
-        if (item.selfie) urls.add(item.selfie);
-        if (item.location) urls.add(item.location);
+      const pushVal = (v: any) => {
+        if (!v) return;
+        if (Array.isArray(v)) v.forEach(pushVal);
+        else if (typeof v === "string") urls.add(v);
+      };
+      for (const item of Array.isArray(arr) ? arr : [arr]) {
+        if (!item || typeof item !== "object") continue;
+        pushVal((item as any).img1);
+        pushVal((item as any).img2);
+        pushVal((item as any).selfie);
+        pushVal((item as any).location);
+        pushVal((item as any).photo);
+        pushVal((item as any).photo_url);
+        pushVal((item as any).evidence_url);
+        pushVal((item as any).image);
+        pushVal((item as any).image_url);
       }
     } catch {}
   }
 
+  const imgRe = /<img[^>]+src=["']([^"']+)["']/gi;
+  let im: RegExpExecArray | null;
+  while ((im = imgRe.exec(html))) {
+    if (im[1]) urls.add(im[1]);
+  }
+
   // R2_BUCKET.get() calls cost 0 fetch subrequests; HTTP fallbacks stop cleanly when fetchBudget reaches 0
-  for (const u of [...urls].slice(0, 36)) {
+  for (const u of [...urls].slice(0, 80)) {
     const asset = await loadImageAssetFromR2OrUrl(env, u, fetchBudget);
     if (asset) photosByUrl[u] = asset;
   }
