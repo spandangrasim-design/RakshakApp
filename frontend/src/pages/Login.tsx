@@ -174,8 +174,8 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
             )}
           </div>
 
-          <p className="mt-6 border-t border-slate-100 pt-4 text-center text-xs text-slate-500 lg:text-left">
-            <img src="/branding/spandan-it-optimized.webp" alt="Spandan IT" className="mx-auto mb-2 h-14 w-auto max-w-[180px] object-contain lg:mx-0" />
+          <p className="mt-6 border-t border-slate-100 pt-4 text-center text-xs text-slate-500 ">
+            <img src="/branding/spandan-it-optimized.webp" alt="Spandan IT" className="mx-auto mb-2 h-14 w-auto max-w-[180px] object-contain " />
             Developed &amp; maintained by <span className="font-bold text-slate-800">Spandan IT Professionals</span>
             <br /><a href="https://sitp.in/" target="_blank" rel="noopener noreferrer" className="font-bold text-brand-600 hover:underline">https://sitp.in/</a>
           </p>
