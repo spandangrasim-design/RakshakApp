@@ -35,7 +35,13 @@ type Variables = {
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
 // Only the admin console may call this API from a browser. Native apps send no Origin header, so they are unaffected.
-const DEFAULT_ORIGINS = ['https://rakshakapp.pages.dev', 'http://localhost:3000', 'http://localhost:5173']
+const DEFAULT_ORIGINS = [
+  'https://rakshak.sitp.in',
+  'https://rakshakapp.pages.dev',
+  'https://dev.rakshakapp.pages.dev',
+  'http://localhost:3000',
+  'http://localhost:5173'
+]
 app.use('/*', cors({
   origin: (origin: string, c: any) => {
     const allowed = (c.env?.ALLOWED_ORIGINS ? String(c.env.ALLOWED_ORIGINS).split(',').map((x: string) => x.trim()) : DEFAULT_ORIGINS)

@@ -1,6 +1,5 @@
 import { API_BASE_URL } from '../lib/api';
-const API_BASE =
-  ((import.meta as any).env?.VITE_API_URL ? `${(import.meta as any).env.VITE_API_URL.replace(/\/+$/, '')}/api/v1` : import.meta.env.VITE_API_BASE_URL) || 'https://rakshak-api.placeholder.invalid/api/v1';
+const API_BASE = API_BASE_URL;
 
 /**
  * Converts any R2 image URL, relative key, or legacy link into an authenticated Worker stream URL.
