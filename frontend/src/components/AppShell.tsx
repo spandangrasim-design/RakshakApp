@@ -4,7 +4,7 @@ import { Link, useLocation } from 'react-router-dom';
 import ChangePasswordModal from './ChangePasswordModal'; // PHASE15_CHANGE_PASSWORD
 import {
   LayoutDashboard, FileText, AlertTriangle, Users, QrCode, Sliders, Building2,
-  LogOut, Lock, ChevronsLeft, ChevronsRight, Shield, Mail, MapPin, MoreHorizontal, X,
+  LogOut, Lock, ChevronsLeft, ChevronsRight, Mail, MapPin, MoreHorizontal, X,
 } from 'lucide-react';
 
 /**
@@ -167,11 +167,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
   const logo = (size: string) => (
     <div className={`flex ${size} shrink-0 items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-white p-1`}>
-      {brandInfo.logoUrl ? (
-        <img src={brandInfo.logoUrl} alt={brandInfo.name} loading="lazy" className="h-full w-full object-contain" />
-      ) : (
-        <div className="flex h-full w-full items-center justify-center rounded-lg bg-gradient-to-br from-brand-500 to-brand-800 text-white"><Shield className="h-5 w-5" /></div>
-      )}
+      <img src="/branding/rakshakApp.webp" alt="Rakshak" className="h-full w-full object-contain" />
     </div>
   );
 
@@ -215,8 +211,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         <div className={`flex h-16 items-center gap-3 border-b border-slate-100 px-3.5 ${railCenter}`} title={`${brandInfo.name} — Powered by Spandan IT Professionals`}>
           {logo('h-10 w-10')}
           <div className={`min-w-0 flex-1 leading-tight ${collapsed ? 'hidden' : 'hidden lg:block'}`}>
-            <div className="truncate text-sm font-extrabold tracking-tight text-slate-900">{brandInfo.name}</div>
-            <div className="mt-0.5 truncate text-[10px] font-semibold text-brand-600">Powered by Spandan IT</div>
+            <div className="truncate text-sm font-extrabold tracking-tight text-slate-900">Rakshak</div>
+            <div className="mt-0.5 truncate text-[10px] font-semibold text-brand-600">Smart QR Patrol</div>
           </div>
         </div>
         {sidebarNav}
@@ -239,12 +235,19 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               <div className="font-semibold text-slate-700">{now.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}</div>
               <div>{now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</div>
             </div>
+            {!isSuper && (brandInfo.logoUrl || /grasim/i.test(brandInfo.name)) && (
+              <img src={brandInfo.logoUrl || '/branding/grasim.png'} alt={brandInfo.name} title={brandInfo.name} className="h-8 w-12 shrink-0 object-contain sm:h-10 sm:w-24" />
+            )}
             {userMenu}
           </div>
         </header>
 
         {/* pb clears the phone tab bar */}
-        <main key={path} className="animate-fade-in pb-24 md:pb-0">{children}</main>
+        <main key={path} className="animate-fade-in">{children}</main>
+        <footer className="flex flex-wrap items-center justify-center gap-2 border-t border-slate-200 bg-white px-4 pt-3 pb-24 text-xs text-slate-500 md:pb-3 print:hidden">
+          <span>Developed &amp; maintained by</span>
+          <img src="/branding/spandan-it-logo.png" alt="Spandan IT" className="h-8 w-28 object-contain" />
+        </footer>
       </div>
 
       {/* Phone bottom tab bar */}
