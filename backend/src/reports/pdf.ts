@@ -667,7 +667,7 @@ export function reportHtmlToPdfBase64(
   pages.forEach((p, i) => {
     p.push(`0.82 0.86 0.90 RG 0.6 w ${M} 36 m ${PW - M} 36 l S`);
     p.push(`BT /F2 7.5 Tf 0.20 0.25 0.33 rg ${M} 22 Td (${esc(toWin(footerText))}) Tj ET`);
-    p.push(`BT /F1 7.0 Tf 0.45 0.50 0.58 rg ${M} 12 Td (${esc(toWin('Page ' + (i + 1) + ' of ' + totalPages + '   •   https://spandanitperipherals.github.io/'))}) Tj ET`);
+    p.push(`BT /F1 7.0 Tf 0.45 0.50 0.58 rg ${M} 12 Td (${esc(toWin('Page ' + (i + 1) + ' of ' + totalPages + '   •   https://sitp.in/'))}) Tj ET`);
 
     // BOTTOM-RIGHT: Spandan IT Peripherals Logo
     if (spandanLogoId) {
