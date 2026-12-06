@@ -2703,7 +2703,7 @@ async function dispatchRouteCompletionReport(
 
           <div style="margin-top:20px;padding-top:12px;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">
             Instant Route Completion Report · <strong>Spandan IT Professionals</strong> &nbsp;|&nbsp;
-            <a href="https://spandanitperipherals.github.io/" style="color:#2563eb;text-decoration:none;font-weight:700;">https://spandanitperipherals.github.io/</a>
+            <a href="https://sitp.in/" style="color:#2563eb;text-decoration:none;font-weight:700;">https://sitp.in/</a>
           </div>
         </div>
       </div>

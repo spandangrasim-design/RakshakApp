@@ -19,6 +19,7 @@ const GeofenceAlertsPage = lazy(() => import('./pages/GeofenceAlertsPage'));
 
 const RouteFallback: React.FC = () => (
   <div className="flex items-center justify-center min-h-[240px] text-sm text-slate-500">
+    <img src="/branding/rakshakApp.webp" alt="" className="mr-3 h-10 w-10 object-contain" />
     Loading module...
   </div>
 );

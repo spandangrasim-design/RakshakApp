@@ -482,7 +482,7 @@ export const PatrolReportPDF: React.FC<PatrolReportPDFProps> = ({
           <Text
             style={styles.footerLeft}
             render={({ pageNumber, totalPages }) =>
-              `Rakshak Security Patrol  •  Page ${pageNumber} of ${totalPages}  •  https://spandanitperipherals.github.io/`
+              `Rakshak Security Patrol  •  Page ${pageNumber} of ${totalPages}  •  https://sitp.in/`
             }
           />
           {spandanLogoUri ? <Image src={spandanLogoUri} style={styles.spandanFooterLogo} /> : null}

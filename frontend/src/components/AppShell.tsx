@@ -4,7 +4,7 @@ import { Link, useLocation } from 'react-router-dom';
 import ChangePasswordModal from './ChangePasswordModal'; // PHASE15_CHANGE_PASSWORD
 import {
   LayoutDashboard, FileText, AlertTriangle, Users, QrCode, Sliders, Building2,
-  LogOut, Lock, ChevronsLeft, ChevronsRight, Shield, Mail, MapPin, MoreHorizontal, X,
+  LogOut, Lock, ChevronsLeft, ChevronsRight, Mail, MapPin, MoreHorizontal, X,
 } from 'lucide-react';
 
 /**
@@ -138,7 +138,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         if (items.length === 0) return null;
         return (
           <div key={g.title}>
-            <div className={`mb-1.5 px-3 text-[10px] font-bold uppercase tracking-widest text-slate-400 ${collapsed ? 'hidden' : 'hidden lg:block'}`}>{g.title}</div>
+            <div className={`mb-1.5 px-3 text-[10px] font-bold uppercase tracking-widest text-blue-200 ${collapsed ? 'hidden' : 'hidden lg:block'}`}>{g.title}</div>
             <div className="space-y-1">
               {items.map((i) => {
                 const active = i.match(path);
@@ -149,11 +149,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                     title={i.label}
                     aria-current={active ? 'page' : undefined}
                     className={`group relative flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold transition ${railCenter} ${
-                      active ? 'bg-brand-50 text-brand-700' : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      active ? 'bg-white/[0.15] text-white' : 'text-blue-100 hover:bg-white/10 hover:text-white'
                     }`}
                   >
-                    {active && <span className="absolute left-0 top-2 bottom-2 w-1 rounded-r-full bg-brand-600" />}
-                    <span className={`shrink-0 ${active ? 'text-brand-600' : 'text-slate-400 group-hover:text-slate-700'}`}>{i.icon}</span>
+                    {active && <span className="absolute left-0 top-2 bottom-2 w-1 rounded-r-full bg-white" />}
+                    <span className={`shrink-0 ${active ? 'text-white' : 'text-blue-200 group-hover:text-white'}`}>{i.icon}</span>
                     <span className={`truncate ${labelCls}`}>{i.label}</span>
                   </Link>
                 );
@@ -166,14 +166,14 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   );
 
   const logo = (size: string) => (
-    <div className={`flex ${size} shrink-0 items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-white p-1`}>
-      {brandInfo.logoUrl ? (
-        <img src={brandInfo.logoUrl} alt={brandInfo.name} loading="lazy" className="h-full w-full object-contain" />
-      ) : (
-        <div className="flex h-full w-full items-center justify-center rounded-lg bg-gradient-to-br from-brand-500 to-brand-800 text-white"><Shield className="h-5 w-5" /></div>
-      )}
+    <div className={`flex ${size} shrink-0 items-center justify-center overflow-hidden rounded-xl`}>
+      <img src="/branding/rakshak-icon-128.webp" alt="Rakshak" className="h-full w-full object-cover" />
     </div>
   );
+
+  // Prefer configured tenant branding; use the bundled logo for Grasim accounts.
+  const isGrasim = /grasim|cellulosic/i.test(`${brandInfo.name} ${user?.tenant_name || ''} ${user?.full_name || ''}`);
+  const tenantLogo = isGrasim ? '/branding/grasim-optimized.webp' : brandInfo.logoUrl;
 
   const userMenu = (
     <div className="relative">
@@ -211,17 +211,17 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800">
       {/* Tablet rail + desktop sidebar */}
-      <aside className={`fixed inset-y-0 left-0 z-40 hidden flex-col border-r border-slate-200 bg-white transition-[width] duration-300 md:flex ${collapsed ? 'w-[76px]' : 'w-[76px] lg:w-64'}`}>
-        <div className={`flex h-16 items-center gap-3 border-b border-slate-100 px-3.5 ${railCenter}`} title={`${brandInfo.name} — Powered by Spandan IT Professionals`}>
+      <aside className={`fixed inset-y-0 left-0 z-40 hidden flex-col border-r border-white/10 bg-gradient-to-br from-brand-700 via-brand-800 to-brand-900 text-white transition-[width] duration-300 md:flex ${collapsed ? 'w-[76px]' : 'w-[76px] lg:w-64'}`}>
+        <div className={`flex h-16 items-center gap-3 border-b border-white/10 px-3.5 ${railCenter}`} title={`${brandInfo.name} — Powered by Spandan IT Professionals`}>
           {logo('h-10 w-10')}
           <div className={`min-w-0 flex-1 leading-tight ${collapsed ? 'hidden' : 'hidden lg:block'}`}>
-            <div className="truncate text-sm font-extrabold tracking-tight text-slate-900">{brandInfo.name}</div>
-            <div className="mt-0.5 truncate text-[10px] font-semibold text-brand-600">Powered by Spandan IT</div>
+            <div className="truncate text-sm font-extrabold tracking-tight text-white">Rakshak</div>
+            <div className="mt-0.5 truncate text-[10px] font-semibold text-blue-200">Smart QR Patrol</div>
           </div>
         </div>
         {sidebarNav}
-        <div className="hidden border-t border-slate-100 p-3 lg:block">
-          <button onClick={() => setCollapsed((c) => !c)} className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold text-slate-500 transition hover:bg-slate-100 ${collapsed ? 'justify-center' : ''}`} title={collapsed ? 'Expand menu' : 'Collapse menu'}>
+        <div className="hidden border-t border-white/10 p-3 lg:block">
+          <button onClick={() => setCollapsed((c) => !c)} className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold text-blue-200 transition hover:bg-white/10 hover:text-white ${collapsed ? 'justify-center' : ''}`} title={collapsed ? 'Expand menu' : 'Collapse menu'}>
             {collapsed ? <ChevronsRight className="h-4 w-4" /> : <><ChevronsLeft className="h-4 w-4" /> Collapse</>}
           </button>
         </div>
@@ -239,23 +239,30 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               <div className="font-semibold text-slate-700">{now.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}</div>
               <div>{now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</div>
             </div>
+            {!isSuper && tenantLogo && (
+              <img src={tenantLogo} alt={isGrasim ? "Grasim" : brandInfo.name} title={isGrasim ? "Grasim" : brandInfo.name} className="h-10 w-auto max-w-[56px] shrink-0 object-contain sm:h-12 sm:max-w-[100px]" />
+            )}
             {userMenu}
           </div>
         </header>
 
         {/* pb clears the phone tab bar */}
-        <main key={path} className="animate-fade-in pb-24 md:pb-0">{children}</main>
+        <main key={path} className="animate-fade-in">{children}</main>
+        <footer className="flex flex-wrap items-center justify-center gap-2 border-t border-slate-200 bg-white px-4 pt-3 pb-24 text-xs text-slate-500 md:pb-3 print:hidden">
+          <span>Developed &amp; maintained by</span>
+          <img src="/branding/spandan-it-optimized.webp" alt="Spandan IT" className="h-10 w-auto max-w-[140px] object-contain" />
+        </footer>
       </div>
 
       {/* Phone bottom tab bar */}
-      <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 bg-white/95 shadow-nav backdrop-blur md:hidden print:hidden" aria-label="Main">
+      <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-gradient-to-br from-brand-700 via-brand-800 to-brand-900 shadow-nav backdrop-blur md:hidden print:hidden" aria-label="Main">
         <ul className="pb-safe mx-auto flex max-w-xl items-stretch justify-around px-1 pt-1">
           {tabs.map((i) => {
             const active = i.match(path);
             return (
               <li key={i.to} className="flex-1">
-                <Link to={i.to} aria-current={active ? 'page' : undefined} className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-semibold transition ${active ? 'text-brand-700' : 'text-slate-500'}`}>
-                  <span className={`flex h-7 w-12 items-center justify-center rounded-full transition ${active ? 'bg-brand-100' : ''}`}>{i.icon}</span>
+                <Link to={i.to} aria-current={active ? 'page' : undefined} className={`flex min-h-[56px] flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-semibold transition ${active ? 'text-white' : 'text-blue-200'}`}>
+                  <span className={`flex h-7 w-12 items-center justify-center rounded-full transition ${active ? 'bg-white/20' : ''}`}>{i.icon}</span>
                   <span className="max-w-full truncate px-1">{i.short}</span>
                 </Link>
               </li>
@@ -263,8 +270,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           })}
           {needMore && (
             <li className="flex-1">
-              <button onClick={() => setMore(true)} className={`flex min-h-[56px] w-full flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-semibold ${overflowActive ? 'text-brand-700' : 'text-slate-500'}`}>
-                <span className={`flex h-7 w-12 items-center justify-center rounded-full ${overflowActive ? 'bg-brand-100' : ''}`}><MoreHorizontal className={ic} /></span>
+              <button onClick={() => setMore(true)} className={`flex min-h-[56px] w-full flex-col items-center justify-center gap-0.5 rounded-xl text-[11px] font-semibold ${overflowActive ? 'text-white' : 'text-blue-200'}`}>
+                <span className={`flex h-7 w-12 items-center justify-center rounded-full ${overflowActive ? 'bg-white/20' : ''}`}><MoreHorizontal className={ic} /></span>
                 More
               </button>
             </li>
@@ -276,21 +283,21 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       {more && (
         <div className="fixed inset-0 z-50 md:hidden">
           <div className="absolute inset-0 animate-fade-in bg-slate-900/40 backdrop-blur-sm" onClick={() => setMore(false)} />
-          <div className="sheet !rounded-b-none">
+          <div className="sheet !rounded-b-none !bg-gradient-to-br !from-brand-700 !via-brand-800 !to-brand-900 text-white">
             <div className="mb-3 flex items-center justify-between">
-              <div className="text-base font-extrabold text-slate-900">More</div>
-              <button onClick={() => setMore(false)} className="rounded-lg p-2 text-slate-500 hover:bg-slate-100" aria-label="Close"><X className="h-5 w-5" /></button>
+              <div className="text-base font-extrabold text-white">More</div>
+              <button onClick={() => setMore(false)} className="rounded-lg p-2 text-blue-200 hover:bg-white/10" aria-label="Close"><X className="h-5 w-5" /></button>
             </div>
             <div className="space-y-1">
               {overflow.map((i) => (
-                <Link key={i.to} to={i.to} className={`flex min-h-[48px] items-center gap-3 rounded-xl px-3 text-sm font-semibold ${i.match(path) ? 'bg-brand-50 text-brand-700' : 'text-slate-700 hover:bg-slate-100'}`}>
+                <Link key={i.to} to={i.to} className={`flex min-h-[48px] items-center gap-3 rounded-xl px-3 text-sm font-semibold ${i.match(path) ? 'bg-white/[0.15] text-white' : 'text-blue-100 hover:bg-white/10'}`}>
                   {i.icon}{i.label}
                 </Link>
               ))}
-              <button onClick={() => { setMore(false); setPwOpen(true); }} className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 text-sm font-semibold text-slate-700 hover:bg-slate-100">
+              <button onClick={() => { setMore(false); setPwOpen(true); }} className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 text-sm font-semibold text-blue-100 hover:bg-white/10">
                 <Lock className={ic} /> Change password
               </button>
-              <button onClick={onLogout} className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 text-sm font-semibold text-rose-600 hover:bg-rose-50">
+              <button onClick={onLogout} className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 text-sm font-semibold text-rose-200 hover:bg-white/10">
                 <LogOut className={ic} /> Sign out
               </button>
             </div>
