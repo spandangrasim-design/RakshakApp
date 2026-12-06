@@ -4275,23 +4275,41 @@ async function runDailyReports(env: Bindings) {
         if (recips.length === 0) continue;
 
         const logKey = { tenant_id: t.id, guard_id: `AUTO_${rType.toUpperCase()}`, shift_name: `Scheduled ${rType.toUpperCase()} (${sendTime})`, report_date: todayStr };
-        const claim = await supabase.from('daily_report_log').insert([{ ...logKey, status: 'PENDING' }]);
-        if (claim.error) continue;
+        let claimedId: string | null = null;
+        const claim = await supabase.from('daily_report_log').insert([{ ...logKey, status: 'PENDING', recipients: mailLogText(mail) }]).select('id').maybeSingle();
+        if (claim.error || !claim.data?.id) {
+          const { data: existing } = await supabase.from('daily_report_log').select('id, status, created_at').match(logKey).maybeSingle();
+          const stalePending = existing?.status === 'PENDING' && existing?.created_at && (nowMs - new Date(existing.created_at).getTime() > 5 * MIN_MS);
+          if (!existing || (existing.status !== 'FAILED' && !stalePending)) continue;
+          claimedId = existing.id;
+          await supabase.from('daily_report_log').update({ status: 'PENDING', error: null, recipients: mailLogText(mail) }).eq('id', claimedId);
+        } else {
+          claimedId = claim.data.id;
+        }
         budget--;
 
-        const win = scheduledReportWindow(env, sendTime, rType, nowMs);
-        const built = await generateTypedReport(supabase, env, t.id, t.name, rType, win.startMs, win.endMs, undefined, undefined, win.label);
-        const res = await sendReportEmail(env, t.id, mail, built.subject, built.html, {
-          filename: built.filename,
-          contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          contentBase64: built.excelBase64,
-        });
-        await supabase.from('daily_report_log').update({
-          status: res.ok ? 'SENT' : 'FAILED',
-          error: res.error || null,
-          recipients: mailLogText(mail),
-          sent_at: res.ok ? new Date().toISOString() : null,
-        }).match(logKey);
+        try {
+          const win = scheduledReportWindow(env, sendTime, rType, nowMs);
+          const built = await generateTypedReport(supabase, env, t.id, t.name, rType, win.startMs, win.endMs, undefined, undefined, win.label);
+          const res = await sendReportEmail(env, t.id, mail, built.subject, built.html, {
+            filename: built.filename,
+            contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            contentBase64: built.excelBase64,
+          });
+          await supabase.from('daily_report_log').update({
+            status: res.ok ? 'SENT' : 'FAILED',
+            error: res.error || null,
+            recipients: mailLogText(mail),
+            sent_at: res.ok ? new Date().toISOString() : null,
+          }).eq('id', claimedId);
+        } catch (err: any) {
+          console.error(`Scheduled ${rType} report failed:`, err);
+          await supabase.from('daily_report_log').update({
+            status: 'FAILED',
+            error: String(err?.message || err || 'Unknown scheduler error').slice(0, 500),
+            recipients: mailLogText(mail),
+          }).eq('id', claimedId);
+        }
       }
     }
   }
@@ -6011,6 +6029,7 @@ app.post('/api/v1/incidents', async (c) => {
         plantCode: targetPlantCode || '',
         description: description || title || 'Security Incident',
         photoUrl: finalPhotoUrl,
+        photoUrls: storedPhotoUrls,
         assignedTo: targetAssignee || 'Unassigned (waiting for assignment)',
         status: 'OPEN',
         tenantId: authCtx.tenant_id,
@@ -6408,6 +6427,7 @@ app.patch('/api/v1/incidents/:id', async (c) => {
         plantCode: body.plant_code || current.plant_code || '',
         description: body.description || current.description || 'Security Incident',
         photoUrl: current.photo_url || null,
+        photoUrls: current.photo_urls,
         assignedTo: targetAssignee,
         status: body.status || current.status || 'OPEN',
         workNote: body.work_note,
@@ -6897,6 +6917,7 @@ async function sendPlantIncidentEmail(
     plantCode?: string;
     description: string;
     photoUrl: string | null;
+    photoUrls?: string[];
     assignedTo: string;
     status: string;
     workNote?: string;
@@ -7038,7 +7059,32 @@ async function sendPlantIncidentEmail(
   const subjectText = `[Rakshak Alert - ${plantLabel}] Case ${caseNumber}`;
   const encodedSubject = `=?utf-8?B?${utf8ToBase64(subjectText)}?=`;
 
-  const safePhoto = /^https:\/\//.test(String(params.photoUrl || '')) ? String(params.photoUrl) : '';
+  // Incident attachments only; never fetch arbitrary external URLs.
+  const photoUrls = [...new Set([...(Array.isArray(params.photoUrls) ? params.photoUrls : []), params.photoUrl]
+    .filter((u): u is string => typeof u === 'string' && /^https:\/\//.test(u)))].slice(0, 5);
+  const files: EmailAttachment[] = [];
+  let remaining = 1024 * 1024; // conservative aggregate raw-byte budget for Workers Free
+  for (const [i, u] of photoUrls.entries()) {
+    try {
+      const key = extractR2StorageKey(u);
+      if (!key || !/^incidents\/photo_[a-f0-9-]+\.(jpg|jpeg|png|webp|gif)$/i.test(key)) continue;
+      const meta = await env.R2_BUCKET.head(key);
+      if (!meta || meta.size > remaining) continue;
+      const obj = await env.R2_BUCKET.get(key);
+      if (!obj || obj.size > remaining) continue;
+      const type = obj.httpMetadata?.contentType || '';
+      const ext = ({ 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' } as Record<string, string>)[type];
+      if (!ext) continue;
+      const bytes = new Uint8Array(await obj.arrayBuffer());
+      // Native encoding avoids per-byte JS loops on Workers Free.
+      const native = bytes as Uint8Array & { toBase64?: () => string };
+      if (typeof native.toBase64 !== 'function') continue;
+      files.push({ filename: `${caseNumber}_Evidence_${String(i + 1).padStart(2, '0')}.${ext}`, contentType: type, contentBase64: native.toBase64() });
+      remaining -= bytes.length;
+    } catch { console.warn('incident evidence attachment unavailable', { caseNumber, index: i + 1 }); }
+  }
+  const attachment = files.length ? { ...files[0], also: files.slice(1) } : undefined;
+  console.info('incident attachment summary', { caseNumber, requested: photoUrls.length, attached: files.length });
   const htmlBody = `
     <div style="font-family: Arial, sans-serif; max-width: 620px; border: 1px solid #cbd5e1; border-radius: 12px; overflow: hidden;">
       <div style="background: #0f172a; color: #ffffff; padding: 16px 20px;">
@@ -7071,10 +7117,6 @@ async function sendPlantIncidentEmail(
             <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.status)}</td>
           </tr>
           <tr>
-            <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Assigned Responder</td>
-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.assignedTo || 'Unassigned (waiting for assignment)')}</td>
-          </tr>
-          <tr>
             <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Description</td>
             <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.description)}</td>
           </tr>
@@ -7084,7 +7126,8 @@ async function sendPlantIncidentEmail(
             <td style="padding: 6px 8px; background: #fffbeb; border: 1px solid #fde68a;">${esc(params.workNote)}</td>
           </tr>` : ''}
         </table>
-        ${safePhoto ? `<div style="margin-top: 14px;"><img src="${esc(safePhoto)}" alt="Incident Evidence" style="max-width: 100%; max-height: 260px; border-radius: 8px; border: 1px solid #cbd5e1;"/></div>` : ''}
+        ${photoUrls.map((u, i) => `<div style="margin-top:14px;"><img src="${esc(u)}" alt="Incident Evidence ${i + 1}" style="max-width:100%;max-height:260px;border-radius:8px;border:1px solid #cbd5e1;"/></div>`).join('')}
+        ${photoUrls.length ? `<p>Evidence attachments: ${files.length} of ${photoUrls.length}. ${files.length < photoUrls.length ? 'Some files could not be attached (size limit or unavailable); view the original evidence in Rakshak.' : ''}</p>` : ''}
       </div>
     </div>
   `;
@@ -7096,6 +7139,7 @@ async function sendPlantIncidentEmail(
       bcc: extra.bcc,
       subject: subjectText,
       html: htmlBody,
+      attachment,
       senderEmail: configMap['M365_SENDER_EMAIL'] || configMap['GMAIL_SENDER_EMAIL'] || configMap['MANAGER_EMAIL'],
     });
     return { ok: graphRes.ok, recipients, error: graphRes.error };
@@ -7106,6 +7150,7 @@ async function sendPlantIncidentEmail(
       to: recipients,
       subject: subjectText,
       html: htmlBody,
+      attachment,
       cc: extra.cc,
       bcc: extra.bcc,
       senderName: configMap['GMAIL_SENDER_NAME'],
@@ -7120,20 +7165,16 @@ async function sendPlantIncidentEmail(
   }
   const incidentFromHeaders = buildFromHeader(configMap['GMAIL_SENDER_NAME'], configMap['GMAIL_SENDER_EMAIL'] || configMap['MANAGER_EMAIL']);
 
-  const emailLines = [
-    ...incidentFromHeaders,
-      ...mailHeaderLines(recipients, extra?.cc, extra?.bcc, true),
-    `Subject: ${encodedSubject}`,
-    'MIME-Version: 1.0',
-    'Content-Type: text/html; charset=utf-8',
-    '',
-    htmlBody
-  ];
-
-  const base64EncodedEmail = utf8ToBase64(emailLines.join('\r\n'))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
+  const headers = [...incidentFromHeaders, ...mailHeaderLines(recipients, extra?.cc, extra?.bcc, true), `Subject: ${encodedSubject}`, 'MIME-Version: 1.0'];
+  const boundary = `rakshak_${crypto.randomUUID()}`;
+  const emailLines = attachment ? [
+    ...headers, `Content-Type: multipart/mixed; boundary="${boundary}"`, '',
+    `--${boundary}`, 'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: base64', '',
+    chunkBase64(utf8ToBase64(htmlBody)), '', ...attachmentParts(boundary, attachment), `--${boundary}--`, ''
+  ] : [...headers, 'Content-Type: text/html; charset=utf-8', '', htmlBody];
+  const rawBytes = new TextEncoder().encode(emailLines.join('\r\n')) as Uint8Array & { toBase64?: () => string };
+  const base64EncodedEmail = (typeof rawBytes.toBase64 === 'function' ? rawBytes.toBase64() : utf8ToBase64(emailLines.join('\r\n')))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
   try {
     const response = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
@@ -7196,12 +7237,13 @@ async function sendWhatsAppAlert(env: Bindings, tenantId: string, incidentId: st
   }
 }
 
-async function sendGoogleEmergencyEmail(env: Bindings, tenantId: string, incidentId: string, priority: string, description: string, photoUrl: string | null, caseNumber?: number | null) {
+async function sendGoogleEmergencyEmail(env: Bindings, tenantId: string, incidentId: string, priority: string, description: string, photoUrl: string | null, caseNumber?: number | null, photoUrls?: string[]) {
   const res = await sendPlantIncidentEmail(env, {
     incidentId,
     priority,
     description,
     photoUrl,
+    photoUrls,
     assignedTo: 'SLA Escalation',
     status: 'ESCALATED',
     includeManagerFallback: true,
@@ -7252,7 +7294,7 @@ export default {
 
       const jobs: Promise<any>[] = [];
       if (t.f.module_integrations.channels.gmail_oauth) {
-        jobs.push(sendGoogleEmergencyEmail(env, incident.tenant_id, incident.client_incident_id, incident.priority, incident.description, incident.photo_url, incident.case_number));
+        jobs.push(sendGoogleEmergencyEmail(env, incident.tenant_id, incident.client_incident_id, incident.priority, incident.description, incident.photo_url, incident.case_number, incident.photo_urls));
       }
       if (t.f.module_integrations.channels.whatsapp_api) {
         jobs.push(sendWhatsAppAlert(env, incident.tenant_id, incident.client_incident_id, incident.priority, incident.description));
