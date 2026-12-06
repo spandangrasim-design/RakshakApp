@@ -412,7 +412,11 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
     ? `RKS-${incident.client_incident_id.replace(/[^0-9]/g, '').padEnd(6, '0').slice(0, 6)}`
     : 'RKS-100210';
 
-  const initialPhotoUrl = getSecureMediaUrl(incident.photo_url);
+  const initialPhotoUrls = Array.from(new Set(
+    [...(Array.isArray(incident.photo_urls) ? incident.photo_urls : []), incident.photo_url]
+      .map(url => getSecureMediaUrl(url))
+      .filter((url): url is string => Boolean(url))
+  ));
 
   return (
     <div className="min-h-screen bg-[#f8fafc] font-sans text-xs text-slate-800 pb-12">
@@ -689,18 +693,23 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
             />
           </div>
 
-          {initialPhotoUrl && (
+          {initialPhotoUrls.length > 0 && (
             <div className="pt-2">
-              <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1.5">
-                Field Photo Evidence
+              <label className="block text-[11px] font-bold uppercase text-slate-500 mb-2">
+                Field Photo Evidence ({initialPhotoUrls.length})
               </label>
-              <a href={initialPhotoUrl} target="_blank" rel="noopener noreferrer" className="inline-block">
-                <img
-                  src={initialPhotoUrl}
-                  alt="Field Evidence"
-                  className="max-h-52 rounded-xl border border-slate-200 object-contain shadow-sm"
-                />
-              </a>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                {initialPhotoUrls.map((url, index) => (
+                  <a key={url} href={url} target="_blank" rel="noopener noreferrer"
+                    className="block min-w-0 rounded-xl border border-slate-200 overflow-hidden hover:border-blue-500 shadow-sm">
+                    <img src={url} alt={`Field Evidence ${index + 1}`} loading="lazy"
+                      className="w-full h-48 object-contain bg-slate-50" />
+                    <span className="block px-2 py-2 text-center font-semibold text-slate-600">
+                      Evidence {index + 1} · View full image
+                    </span>
+                  </a>
+                ))}
+              </div>
             </div>
           )}
         </div>
