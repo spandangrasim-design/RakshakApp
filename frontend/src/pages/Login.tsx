@@ -89,7 +89,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         <div className="pointer-events-none absolute -right-24 -top-24 h-96 w-96 rounded-full bg-white/10 blur-3xl" />
         <div className="pointer-events-none absolute -bottom-32 -left-16 h-96 w-96 rounded-full bg-brand-400/20 blur-3xl" />
         <div className="relative flex items-center gap-3">
-          <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-2xl bg-white p-2 shadow-lg"><img src="/branding/rakshakApp.webp" alt="Rakshak" className="h-full w-full object-contain" /></div>
+          <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-2xl shadow-lg"><img src="/branding/rakshak-logo-256.webp" alt="Rakshak" className="h-full w-full object-cover" /></div>
           <div><span className="block text-2xl font-extrabold tracking-tight">Rakshak</span><span className="text-sm text-brand-100">Smart QR Patrol</span></div>
         </div>
         <div className="relative max-w-md">
@@ -112,8 +112,8 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         <div className="w-full max-w-sm">
           <div className="mb-8 flex flex-col items-center text-center lg:items-start lg:text-left">
             <div className="mb-6 flex w-full flex-wrap items-center justify-center gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-              <img src="/branding/rakshakApp.webp" alt="Rakshak Smart QR Patrol" className="h-14 w-14 object-contain lg:hidden" />
-              <img src="/branding/grasim.png" alt="Grasim" className="h-16 w-40 max-w-full object-contain" />
+              <img src="/branding/rakshak-icon-128.webp" alt="Rakshak Smart QR Patrol" className="h-16 w-16 rounded-xl object-cover lg:hidden" />
+              <img src="/branding/grasim-optimized.webp" alt="Grasim" className="h-28 w-auto max-w-full object-contain" />
             </div>
             <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 sm:text-3xl">Welcome back</h1>
             <p className="mt-1 text-sm text-slate-500">Sign in to the Rakshak admin console</p>
@@ -175,7 +175,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
           </div>
 
           <p className="mt-6 border-t border-slate-100 pt-4 text-center text-xs text-slate-500 lg:text-left">
-            <img src="/branding/spandan-it-logo.png" alt="Spandan IT" className="mx-auto mb-2 h-10 w-36 object-contain lg:mx-0" />
+            <img src="/branding/spandan-it-optimized.webp" alt="Spandan IT" className="mx-auto mb-2 h-14 w-auto max-w-[180px] object-contain lg:mx-0" />
             Developed &amp; maintained by <span className="font-bold text-slate-800">Spandan IT Professionals</span>
             <br /><a href="https://sitp.in/" target="_blank" rel="noopener noreferrer" className="font-bold text-brand-600 hover:underline">https://sitp.in/</a>
           </p>

@@ -166,10 +166,14 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   );
 
   const logo = (size: string) => (
-    <div className={`flex ${size} shrink-0 items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-white p-1`}>
-      <img src="/branding/rakshakApp.webp" alt="Rakshak" className="h-full w-full object-contain" />
+    <div className={`flex ${size} shrink-0 items-center justify-center overflow-hidden rounded-xl`}>
+      <img src="/branding/rakshak-icon-128.webp" alt="Rakshak" className="h-full w-full object-cover" />
     </div>
   );
+
+  // Prefer configured tenant branding; use the bundled logo for Grasim accounts.
+  const isGrasim = /grasim|cellulosic/i.test(`${brandInfo.name} ${user?.tenant_name || ''} ${user?.full_name || ''}`);
+  const tenantLogo = isGrasim ? '/branding/grasim-optimized.webp' : brandInfo.logoUrl;
 
   const userMenu = (
     <div className="relative">
@@ -235,8 +239,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               <div className="font-semibold text-slate-700">{now.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}</div>
               <div>{now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</div>
             </div>
-            {!isSuper && (brandInfo.logoUrl || /grasim/i.test(brandInfo.name)) && (
-              <img src={brandInfo.logoUrl || '/branding/grasim.png'} alt={brandInfo.name} title={brandInfo.name} className="h-8 w-12 shrink-0 object-contain sm:h-10 sm:w-24" />
+            {!isSuper && tenantLogo && (
+              <img src={tenantLogo} alt={isGrasim ? "Grasim" : brandInfo.name} title={isGrasim ? "Grasim" : brandInfo.name} className="h-10 w-auto max-w-[56px] shrink-0 object-contain sm:h-12 sm:max-w-[100px]" />
             )}
             {userMenu}
           </div>
@@ -246,7 +250,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         <main key={path} className="animate-fade-in">{children}</main>
         <footer className="flex flex-wrap items-center justify-center gap-2 border-t border-slate-200 bg-white px-4 pt-3 pb-24 text-xs text-slate-500 md:pb-3 print:hidden">
           <span>Developed &amp; maintained by</span>
-          <img src="/branding/spandan-it-logo.png" alt="Spandan IT" className="h-8 w-28 object-contain" />
+          <img src="/branding/spandan-it-optimized.webp" alt="Spandan IT" className="h-10 w-auto max-w-[140px] object-contain" />
         </footer>
       </div>
 
