@@ -4281,16 +4281,12 @@ async function runDailyReports(env: Bindings) {
         if (recips.length === 0) continue;
 
         const logKey = { tenant_id: t.id, guard_id: `AUTO_${rType.toUpperCase()}`, shift_name: `Scheduled ${rType.toUpperCase()} (${sendTime})`, report_date: todayStr };
-        let claimedId: string | null = null;
-        const claim = await supabase.from('daily_report_log').insert([{ ...logKey, status: 'PENDING', recipients: mailLogText(mail) }]).select('id').maybeSingle();
-        if (claim.error || !claim.data?.id) {
-          const { data: existing } = await supabase.from('daily_report_log').select('id, status, created_at').match(logKey).maybeSingle();
+        const claim = await supabase.from('daily_report_log').insert([{ ...logKey, status: 'PENDING', recipients: mailLogText(mail) }]);
+        if (claim.error) {
+          const { data: existing } = await supabase.from('daily_report_log').select('status, created_at').match(logKey).maybeSingle();
           const stalePending = existing?.status === 'PENDING' && existing?.created_at && (nowMs - new Date(existing.created_at).getTime() > 5 * MIN_MS);
           if (!existing || (existing.status !== 'FAILED' && !stalePending)) continue;
-          claimedId = existing.id;
-          await supabase.from('daily_report_log').update({ status: 'PENDING', error: null, recipients: mailLogText(mail) }).eq('id', claimedId);
-        } else {
-          claimedId = claim.data.id;
+          await supabase.from('daily_report_log').update({ status: 'PENDING', error: null, recipients: mailLogText(mail) }).match(logKey);
         }
         budget--;
 
@@ -4307,14 +4303,14 @@ async function runDailyReports(env: Bindings) {
             error: res.error || null,
             recipients: mailLogText(mail),
             sent_at: res.ok ? new Date().toISOString() : null,
-          }).eq('id', claimedId);
+          }).match(logKey);
         } catch (err: any) {
           console.error(`Scheduled ${rType} report failed:`, err);
           await supabase.from('daily_report_log').update({
             status: 'FAILED',
             error: String(err?.message || err || 'Unknown scheduler error').slice(0, 500),
             recipients: mailLogText(mail),
-          }).eq('id', claimedId);
+          }).match(logKey);
         }
       }
     }
