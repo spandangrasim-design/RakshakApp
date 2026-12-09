@@ -1,0 +1,98 @@
+diff --git a/backend/src/index.ts b/backend/src/index.ts
+index 38b5d34..dd94c31 100644
+--- a/backend/src/index.ts
++++ b/backend/src/index.ts
+@@ -4082,7 +4082,7 @@ async function generateTypedReport(
+             </tr>`).join('')}
+         </tbody>
+       </table>
+-      ${reportType === 'daily' && incidents.some(hasIncidentGps) ? `<h3>Consolidated Incident Location Map</h3><p>Numbered pins match the incident table. Coordinate plot, no street basemap.</p><img src="https://internal.invalid/route-map.svg?incident=${encodeURIComponent(incidents.map((i, idx) => hasIncidentGps(i) ? `${i.gps_latitude},${i.gps_longitude},${idx + 1}` : '').filter(Boolean).join(';'))}" />` : ''}
++      ${reportType === 'daily' && incidents.some(hasIncidentGps) ? `<h3>Consolidated Incident Location Map</h3><p>Numbered pins match the incident table. Satellite basemap when available; GPS coordinate plot otherwise.</p><img src="https://internal.invalid/route-map.svg?incident=${encodeURIComponent(incidents.map((i, idx) => hasIncidentGps(i) ? `${i.gps_latitude},${i.gps_longitude},${idx + 1}` : '').filter(Boolean).join(';'))}" />` : ''}
+       ${incidentPhotosHtml}
+     `;
+   }
+diff --git a/backend/src/reports/pdf.ts b/backend/src/reports/pdf.ts
+index 5425e42..d653bc5 100644
+--- a/backend/src/reports/pdf.ts
++++ b/backend/src/reports/pdf.ts
+@@ -291,6 +291,8 @@ export function parseReportHtml(html: string): Block[] {
+ 
+ export interface PdfMap {
+   w: number; h: number;
++  incidentMap?: boolean;
++  mapNote?: string;
+   tiles: { x: number; y: number; jpeg: Uint8Array }[];
+   rings: { x: number; y: number; r: number }[];
+   qrLine: { x: number; y: number }[];
+@@ -306,12 +308,38 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
+     if (u.searchParams.has('incident')) {
+       const pts = (u.searchParams.get('incident') || '').split(';').map(v => v.split(',').map(Number)).filter(v => v.length === 3 && v.every(Number.isFinite) && Math.abs(v[0]) <= 90 && Math.abs(v[1]) <= 180);
+       if (!pts.length) return null;
+-      const w = 660, h = 250;
+-      const minLat = Math.min(...pts.map(p => p[0])), maxLat = Math.max(...pts.map(p => p[0]));
+-      const minLng = Math.min(...pts.map(p => p[1])), maxLng = Math.max(...pts.map(p => p[1]));
+-      const cos = Math.max(0.001, Math.cos((minLat + maxLat) / 2 * Math.PI / 180));
+-      const scale = Math.min(580 / Math.max(0.0001, (maxLng-minLng)*cos), 170 / Math.max(0.0001, maxLat-minLat));
+-      return { w, h, tiles: [], rings: [], qrLine: [], capLine: [], drifts: [], qrMarkers: [], capMarkers: pts.map(p => ({ x: w/2 + (p[1]-(minLng+maxLng)/2)*cos*scale, y: h/2 - (p[0]-(minLat+maxLat)/2)*scale, label: 'Pin '+p[2], far: true })) };
++      const w = 660, h = 320;
++      const merc = (lat: number) => {
++        const r = Math.max(-85.05112878, Math.min(85.05112878, lat)) * Math.PI / 180;
++        return (1 - Math.asinh(Math.tan(r)) / Math.PI) / 2;
++      };
++      const anchor = pts[0][1];
++      const coords = pts.map(p => ({ x: (anchor + ((((p[1] - anchor + 180) % 360) + 360) % 360) - 180 + 180) / 360, y: merc(p[0]), pin: p[2] }));
++      const minX = Math.min(...coords.map(p => p.x)), maxX = Math.max(...coords.map(p => p.x));
++      const minY = Math.min(...coords.map(p => p.y)), maxY = Math.max(...coords.map(p => p.y));
++      let zoom = 18;
++      while (zoom > 0 && ((maxX-minX)*256*2**zoom > w-100 || (maxY-minY)*256*2**zoom > h-100)) zoom--;
++      const n = 2**zoom, size = n*256;
++      const left = (minX+maxX)/2*size-w/2, top = (minY+maxY)/2*size-h/2;
++      const tiles: PdfMap['tiles'] = [];
++      const jobs: Promise<void>[] = [];
++      for (let tx=Math.floor(left/256); tx<Math.ceil((left+w)/256); tx++) {
++        for (let ty=Math.floor(top/256); ty<Math.ceil((top+h)/256); ty++) {
++          if (ty<0 || ty>=n) continue;
++          const wrapped = ((tx%n)+n)%n;
++          jobs.push((async () => {
++            try {
++              const r = await fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${ty}/${wrapped}`, { signal: AbortSignal.timeout(5000) });
++              if (!r.ok) return;
++              const bytes = new Uint8Array(await r.arrayBuffer());
++              if (bytes.length <= 512*1024 && bytes[0]===255 && bytes[1]===216) tiles.push({x: Math.round(tx*256-left), y: Math.round(ty*256-top), jpeg: bytes});
++            } catch { /* coordinate fallback */ }
++          })());
++        }
++      }
++      await Promise.all(jobs);
++      const complete = jobs.length > 0 && tiles.length === jobs.length;
++      return { w, h, incidentMap: true, mapNote: complete ? 'Imagery: Esri and imagery contributors' : 'Basemap unavailable or incomplete - GPS coordinate plot', tiles: complete ? tiles : [], rings: [], qrLine: [], capLine: [], drifts: [], qrMarkers: [], capMarkers: coords.map(p => ({x:p.x*size-left,y:p.y*size-top,label:'Pin '+p.pin,far:true})) };
+     }
+ 
+     const parse = (raw: string | null) => String(raw || '').split(';').map((i) => i.trim()).filter(Boolean).map((i) => {
+@@ -551,11 +579,25 @@ export function reportHtmlToPdfBase64(
+       };
+       for (const d of mp.drifts) label((d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2 + 13, Math.max(32, d.label.length * 6.2 + 8), 13, d.label, '0.57 0.25 0.05', 8);
+       for (const m of mp.qrMarkers) label(m.x, m.y, 42, 16, m.label, '0.02 0.59 0.41', 8);
++      const occupied: {x:number;y:number}[] = [];
+       for (const m of mp.capMarkers) {
+         const col = m.far ? '0.86 0.15 0.15' : '0.15 0.39 0.92';
+-        label(m.x, m.y - 22, 44, 15, m.label, col, 8);
++        if (mp.incidentMap) {
++          let lx=m.x, ly=m.y-22;
++          outer: for (let ring=0;ring<8;ring++) {
++            for (let k=0;k<8;k++) {
++              const x=Math.max(25,Math.min(mp.w-25,m.x+ring*48*Math.cos(k*Math.PI/4)));
++              const yy=Math.max(12,Math.min(mp.h-30,m.y-22+ring*22*Math.sin(k*Math.PI/4)));
++              if (!occupied.some(p=>Math.abs(p.x-x)<46 && Math.abs(p.y-yy)<17)) {lx=x;ly=yy;break outer;}
++            }
++          }
++          occupied.push({x:lx,y:ly});
++          poly([{x:m.x,y:m.y},{x:lx,y:ly}], '0.86 0.15 0.15', false, 0.8);
++          label(lx,ly,44,15,m.label,col,8);
++        } else label(m.x, m.y - 22, 44, 15, m.label, col, 8);
+         o.push(`${col} rg 1 G 0.8 w ${circle(x0 + m.x * sc, yb + (mp.h - m.y) * sc, 4 * sc)} B`);
+       }
++      if (mp.mapNote) label(mp.w/2, mp.h-10, mp.w-4, 16, mp.mapNote, '0.15 0.20 0.27', 9);
+       o.push('Q');
+       o.push(`0.75 0.80 0.86 RG 0.8 w ${x0} ${yb.toFixed(2)} ${(mp.w * sc).toFixed(2)} ${hh.toFixed(2)} re S`);
+       y = yb - 8;

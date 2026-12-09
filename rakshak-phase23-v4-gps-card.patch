@@ -1,0 +1,353 @@
+diff --git a/rakshak_field/lib/screens/incident_screen.dart b/rakshak_field/lib/screens/incident_screen.dart
+index c40a354..376a414 100644
+--- a/rakshak_field/lib/screens/incident_screen.dart
++++ b/rakshak_field/lib/screens/incident_screen.dart
+@@ -1,4 +1,4 @@
+-import 'package:geolocator/geolocator.dart';
++import '../widgets/incident_gps_card.dart';
+ import 'dart:convert';
+ import 'dart:typed_data';
+ 
+@@ -27,6 +27,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
+   String _category = 'Security / Patrol';
+   final List<Uint8List> _photos = [];
+   bool _sending = false;
++  final _gps = IncidentGpsController();
+ 
+   late final List<String> _fields =
+       Session.formFields.where((f) => f != 'group' && f != 'severity').toList();
+@@ -34,6 +35,9 @@ class _IncidentScreenState extends State<IncidentScreen> {
+   @override
+   void initState() {
+     super.initState();
++    WidgetsBinding.instance.addPostFrameCallback((_) {
++      if (mounted) _gps.refresh();
++    });
+     Api.loadIncidentCategories().then((_) {
+       if (mounted) {
+         setState(() {
+@@ -47,6 +51,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
+ 
+   @override
+   void dispose() {
++    _gps.dispose();
+     _title.dispose();
+     _desc.dispose();
+     _location.dispose();
+@@ -74,6 +79,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
+   }
+ 
+   Future<void> _submit() async {
++    if (_sending) return;
+     final hasText = _fields.contains('title') || _fields.contains('description');
+     if (hasText && _title.text.trim().isEmpty && _desc.text.trim().isEmpty) {
+       _toast('Please describe what you saw.');
+@@ -102,7 +108,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
+ 
+     setState(() => _sending = true);
+     try {
+-      payload.addAll(await captureIncidentGps());
++      payload.addAll(await _gps.forSubmission());
+       if (!mounted) return;
+       await Api.createIncident(payload);
+       if (!mounted) return;
+@@ -269,6 +275,8 @@ class _IncidentScreenState extends State<IncidentScreen> {
+               ),
+             const SizedBox(height: 18),
+           ],
++          IncidentGpsCard(controller: _gps, locked: _sending),
++          const SizedBox(height: 16),
+           ElevatedButton(
+             onPressed: _sending ? null : _submit,
+             style: ElevatedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+@@ -279,15 +287,3 @@ class _IncidentScreenState extends State<IncidentScreen> {
+     );
+   }
+ }
+-
+-Future<Map<String, dynamic>> captureIncidentGps() async {
+-  try {
+-    if (!await Geolocator.isLocationServiceEnabled()) return {'gps_status': 'LOCATION_DISABLED'};
+-    var permission = await Geolocator.checkPermission();
+-    if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
+-    if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return {'gps_status': 'PERMISSION_DENIED'};
+-    final p = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high, timeLimit: const Duration(seconds: 15));
+-    return {'gps_latitude': p.latitude, 'gps_longitude': p.longitude, 'gps_accuracy_m': p.accuracy,
+-      'gps_captured_at': p.timestamp.toUtc().toIso8601String(), 'gps_status': p.accuracy > 50 ? 'LOW_ACCURACY' : 'CAPTURED'};
+-  } catch (_) { return {'gps_status': 'UNAVAILABLE'}; }
+-}
+diff --git a/rakshak_field/lib/widgets/incident_gps_card.dart b/rakshak_field/lib/widgets/incident_gps_card.dart
+new file mode 100644
+index 0000000..2d1d76a
+--- /dev/null
++++ b/rakshak_field/lib/widgets/incident_gps_card.dart
+@@ -0,0 +1,93 @@
++import 'package:flutter/material.dart';
++import 'package:geolocator/geolocator.dart';
++
++class IncidentGpsController extends ChangeNotifier {
++  Map<String, dynamic> data = {'gps_status': 'UNAVAILABLE'};
++  Future<Map<String, dynamic>>? _pending;
++  bool _disposed = false;
++  bool get busy => _pending != null;
++
++  Future<Map<String, dynamic>> refresh() {
++    if (_pending != null) return _pending!;
++    final future = _capture();
++    _pending = future;
++    if (!_disposed) notifyListeners();
++    return future;
++  }
++
++  Future<Map<String, dynamic>> _capture() async {
++    try {
++      data = await _read();
++      return Map<String, dynamic>.of(data);
++    } finally {
++      _pending = null;
++      if (!_disposed) notifyListeners();
++    }
++  }
++
++  Future<Map<String, dynamic>> forSubmission() async {
++    if (_pending != null) await _pending;
++    final captured = DateTime.tryParse(data['gps_captured_at']?.toString() ?? '');
++    final age = captured == null ? null : DateTime.now().difference(captured);
++    if (age != null && !age.isNegative && age <= const Duration(seconds: 30) && data['gps_status'] == 'CAPTURED') {
++      return Map<String, dynamic>.of(data);
++    }
++    return refresh();
++  }
++
++  Future<Map<String, dynamic>> _read() async {
++    try {
++      if (!await Geolocator.isLocationServiceEnabled()) return {'gps_status': 'LOCATION_DISABLED'};
++      var permission = await Geolocator.checkPermission();
++      if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
++      if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return {'gps_status': 'PERMISSION_DENIED'};
++      final p = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high, timeLimit: const Duration(seconds: 15));
++      return {'gps_latitude': p.latitude, 'gps_longitude': p.longitude, 'gps_accuracy_m': p.accuracy,
++        'gps_captured_at': p.timestamp.toUtc().toIso8601String(), 'gps_status': p.accuracy > 50 ? 'LOW_ACCURACY' : 'CAPTURED'};
++    } catch (_) { return {'gps_status': 'UNAVAILABLE'}; }
++  }
++
++  @override
++  void dispose() { _disposed = true; super.dispose(); }
++}
++
++class IncidentGpsCard extends StatelessWidget {
++  const IncidentGpsCard({super.key, required this.controller, required this.locked});
++  final IncidentGpsController controller;
++  final bool locked;
++  @override
++  Widget build(BuildContext context) => AnimatedBuilder(
++    animation: controller,
++    builder: (context, _) {
++      final d = controller.data;
++      final status = d['gps_status'];
++      final accuracy = d['gps_accuracy_m'] as num?;
++      final captured = DateTime.tryParse(d['gps_captured_at']?.toString() ?? '');
++      final busy = controller.busy;
++      final quality = accuracy == null ? '' : accuracy <= 10 ? 'Excellent' : accuracy <= 25 ? 'Good' : accuracy <= 50 ? 'Moderate' : 'Low accuracy';
++      final color = busy ? Colors.blue : accuracy == null || accuracy > 50 ? Colors.red : accuracy > 25 ? Colors.orange.shade800 : Colors.green.shade700;
++      final label = busy ? 'Capturing GPS...' : status == 'LOCATION_DISABLED' ? 'Location services disabled' : status == 'PERMISSION_DENIED' ? 'Location permission required' : accuracy == null ? 'GPS unavailable' : quality;
++      return Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          const Row(children: [Icon(Icons.location_on_outlined), SizedBox(width: 8), Expanded(child: Text('Incident GPS Location', style: TextStyle(fontWeight: FontWeight.bold)))]),
++          const SizedBox(height: 8),
++          Text(label, style: TextStyle(color: color, fontWeight: FontWeight.bold)),
++          if (busy) const LinearProgressIndicator(),
++          if (!busy && accuracy != null) ...[
++            Text('Estimated accuracy: ± ${accuracy.toStringAsFixed(1)} m'),
++            Text('Latitude: ${d['gps_latitude']}'),
++            Text('Longitude: ${d['gps_longitude']}'),
++            if (captured != null) Text('Captured: ${captured.toLocal().toString().split('.').first} (device time)'),
++          ],
++          const Text('Location is refreshed when needed at submission. You can report even if GPS is unavailable.'),
++          Wrap(spacing: 8, children: [
++            TextButton.icon(onPressed: locked || busy ? null : () { controller.refresh(); }, icon: const Icon(Icons.refresh), label: const Text('Refresh GPS')),
++            if (status == 'LOCATION_DISABLED') TextButton(onPressed: locked || busy ? null : () { Geolocator.openLocationSettings(); }, child: const Text('Location settings')),
++            if (status == 'PERMISSION_DENIED') TextButton(onPressed: locked || busy ? null : () { Geolocator.openAppSettings(); }, child: const Text('App settings')),
++          ]),
++        ],
++      )));
++    },
++  );
++}
+diff --git a/rakshak_mobile/lib/screens/incident_report_screen.dart b/rakshak_mobile/lib/screens/incident_report_screen.dart
+index b11d02d..d96f1d8 100644
+--- a/rakshak_mobile/lib/screens/incident_report_screen.dart
++++ b/rakshak_mobile/lib/screens/incident_report_screen.dart
+@@ -1,4 +1,4 @@
+-import 'package:geolocator/geolocator.dart';
++import '../widgets/incident_gps_card.dart';
+ import 'dart:convert';
+ import 'dart:typed_data';
+ 
+@@ -31,6 +31,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
+   String _selectedPriority = 'P3';
+   List<String> _categories = ['Security / Patrol', 'Asset Breach', 'Fire / Hazard', 'Access Control'];
+   bool _isSubmitting = false;
++  final _gps = IncidentGpsController();
+ 
+   // Ordered list of form fields this user is entitled to (server-resolved: plant licence AND admin allocation).
+   // A field not in this list is not built at all, and the numbers below are 1..n with no gaps.
+@@ -102,6 +103,9 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
+   @override
+   void initState() {
+     super.initState();
++    WidgetsBinding.instance.addPostFrameCallback((_) {
++      if (mounted) _gps.refresh();
++    });
+     _loadFields();
+     _loadCategories();
+   }
+@@ -152,6 +156,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
+   }
+ 
+   Future<void> _submitIncident() async {
++    if (_isSubmitting) return;
+     final titleText = _titleController.text.trim();
+     final descText = _descriptionController.text.trim();
+ 
+@@ -195,7 +200,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
+       'reported_at': DateTime.now().toIso8601String(),
+     };
+ 
+-    payload.addAll(await captureIncidentGps());
++    payload.addAll(await _gps.forSubmission());
+     if (!mounted) return;
+     final connectivity = await Connectivity().checkConnectivity();
+     final deviceOffline =
+@@ -328,6 +333,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
+ 
+   @override
+   void dispose() {
++    _gps.dispose();
+     _titleController.dispose();
+     _descriptionController.dispose();
+     super.dispose();
+@@ -690,6 +696,8 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
+             ],
+             const SizedBox(height: 28),
+ 
++          IncidentGpsCard(controller: _gps, locked: _isSubmitting),
++          const SizedBox(height: 16),
+             ElevatedButton.icon(
+               onPressed: _isSubmitting ? null : _submitIncident,
+               style: ElevatedButton.styleFrom(
+@@ -721,14 +729,3 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
+     );
+   }
+ }
+-Future<Map<String, dynamic>> captureIncidentGps() async {
+-  try {
+-    if (!await Geolocator.isLocationServiceEnabled()) return {'gps_status': 'LOCATION_DISABLED'};
+-    var permission = await Geolocator.checkPermission();
+-    if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
+-    if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return {'gps_status': 'PERMISSION_DENIED'};
+-    final p = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high, timeLimit: const Duration(seconds: 15));
+-    return {'gps_latitude': p.latitude, 'gps_longitude': p.longitude, 'gps_accuracy_m': p.accuracy,
+-      'gps_captured_at': p.timestamp.toUtc().toIso8601String(), 'gps_status': p.accuracy > 50 ? 'LOW_ACCURACY' : 'CAPTURED'};
+-  } catch (_) { return {'gps_status': 'UNAVAILABLE'}; }
+-}
+diff --git a/rakshak_mobile/lib/widgets/incident_gps_card.dart b/rakshak_mobile/lib/widgets/incident_gps_card.dart
+new file mode 100644
+index 0000000..2d1d76a
+--- /dev/null
++++ b/rakshak_mobile/lib/widgets/incident_gps_card.dart
+@@ -0,0 +1,93 @@
++import 'package:flutter/material.dart';
++import 'package:geolocator/geolocator.dart';
++
++class IncidentGpsController extends ChangeNotifier {
++  Map<String, dynamic> data = {'gps_status': 'UNAVAILABLE'};
++  Future<Map<String, dynamic>>? _pending;
++  bool _disposed = false;
++  bool get busy => _pending != null;
++
++  Future<Map<String, dynamic>> refresh() {
++    if (_pending != null) return _pending!;
++    final future = _capture();
++    _pending = future;
++    if (!_disposed) notifyListeners();
++    return future;
++  }
++
++  Future<Map<String, dynamic>> _capture() async {
++    try {
++      data = await _read();
++      return Map<String, dynamic>.of(data);
++    } finally {
++      _pending = null;
++      if (!_disposed) notifyListeners();
++    }
++  }
++
++  Future<Map<String, dynamic>> forSubmission() async {
++    if (_pending != null) await _pending;
++    final captured = DateTime.tryParse(data['gps_captured_at']?.toString() ?? '');
++    final age = captured == null ? null : DateTime.now().difference(captured);
++    if (age != null && !age.isNegative && age <= const Duration(seconds: 30) && data['gps_status'] == 'CAPTURED') {
++      return Map<String, dynamic>.of(data);
++    }
++    return refresh();
++  }
++
++  Future<Map<String, dynamic>> _read() async {
++    try {
++      if (!await Geolocator.isLocationServiceEnabled()) return {'gps_status': 'LOCATION_DISABLED'};
++      var permission = await Geolocator.checkPermission();
++      if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
++      if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return {'gps_status': 'PERMISSION_DENIED'};
++      final p = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high, timeLimit: const Duration(seconds: 15));
++      return {'gps_latitude': p.latitude, 'gps_longitude': p.longitude, 'gps_accuracy_m': p.accuracy,
++        'gps_captured_at': p.timestamp.toUtc().toIso8601String(), 'gps_status': p.accuracy > 50 ? 'LOW_ACCURACY' : 'CAPTURED'};
++    } catch (_) { return {'gps_status': 'UNAVAILABLE'}; }
++  }
++
++  @override
++  void dispose() { _disposed = true; super.dispose(); }
++}
++
++class IncidentGpsCard extends StatelessWidget {
++  const IncidentGpsCard({super.key, required this.controller, required this.locked});
++  final IncidentGpsController controller;
++  final bool locked;
++  @override
++  Widget build(BuildContext context) => AnimatedBuilder(
++    animation: controller,
++    builder: (context, _) {
++      final d = controller.data;
++      final status = d['gps_status'];
++      final accuracy = d['gps_accuracy_m'] as num?;
++      final captured = DateTime.tryParse(d['gps_captured_at']?.toString() ?? '');
++      final busy = controller.busy;
++      final quality = accuracy == null ? '' : accuracy <= 10 ? 'Excellent' : accuracy <= 25 ? 'Good' : accuracy <= 50 ? 'Moderate' : 'Low accuracy';
++      final color = busy ? Colors.blue : accuracy == null || accuracy > 50 ? Colors.red : accuracy > 25 ? Colors.orange.shade800 : Colors.green.shade700;
++      final label = busy ? 'Capturing GPS...' : status == 'LOCATION_DISABLED' ? 'Location services disabled' : status == 'PERMISSION_DENIED' ? 'Location permission required' : accuracy == null ? 'GPS unavailable' : quality;
++      return Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          const Row(children: [Icon(Icons.location_on_outlined), SizedBox(width: 8), Expanded(child: Text('Incident GPS Location', style: TextStyle(fontWeight: FontWeight.bold)))]),
++          const SizedBox(height: 8),
++          Text(label, style: TextStyle(color: color, fontWeight: FontWeight.bold)),
++          if (busy) const LinearProgressIndicator(),
++          if (!busy && accuracy != null) ...[
++            Text('Estimated accuracy: ± ${accuracy.toStringAsFixed(1)} m'),
++            Text('Latitude: ${d['gps_latitude']}'),
++            Text('Longitude: ${d['gps_longitude']}'),
++            if (captured != null) Text('Captured: ${captured.toLocal().toString().split('.').first} (device time)'),
++          ],
++          const Text('Location is refreshed when needed at submission. You can report even if GPS is unavailable.'),
++          Wrap(spacing: 8, children: [
++            TextButton.icon(onPressed: locked || busy ? null : () { controller.refresh(); }, icon: const Icon(Icons.refresh), label: const Text('Refresh GPS')),
++            if (status == 'LOCATION_DISABLED') TextButton(onPressed: locked || busy ? null : () { Geolocator.openLocationSettings(); }, child: const Text('Location settings')),
++            if (status == 'PERMISSION_DENIED') TextButton(onPressed: locked || busy ? null : () { Geolocator.openAppSettings(); }, child: const Text('App settings')),
++          ]),
++        ],
++      )));
++    },
++  );
++}
