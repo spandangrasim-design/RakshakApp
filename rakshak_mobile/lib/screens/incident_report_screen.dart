@@ -1,4 +1,4 @@
-import 'package:geolocator/geolocator.dart';
+import '../widgets/incident_gps_card.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -29,8 +29,14 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
 
   String _selectedCategory = 'Security / Patrol';
   String _selectedPriority = 'P3';
-  List<String> _categories = ['Security / Patrol', 'Asset Breach', 'Fire / Hazard', 'Access Control'];
+  List<String> _categories = [
+    'Security / Patrol',
+    'Asset Breach',
+    'Fire / Hazard',
+    'Access Control'
+  ];
   bool _isSubmitting = false;
+  final _gps = IncidentGpsController();
 
   // Ordered list of form fields this user is entitled to (server-resolved: plant licence AND admin allocation).
   // A field not in this list is not built at all, and the numbers below are 1..n with no gaps.
@@ -54,7 +60,6 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
   String? _photoBase64;
   Uint8List? _photoBytes;
   final ImagePicker _picker = ImagePicker();
-
 
   final List<String> _quickTemplates = [
     'Unauthorized Perimeter Entry',
@@ -102,6 +107,9 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _gps.refresh();
+    });
     _loadFields();
     _loadCategories();
   }
@@ -152,6 +160,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
   }
 
   Future<void> _submitIncident() async {
+    if (_isSubmitting) return;
     final titleText = _titleController.text.trim();
     final descText = _descriptionController.text.trim();
 
@@ -166,8 +175,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
 
     final clientIncidentId = const Uuid().v4();
     final prefs = await SharedPreferences.getInstance();
-    final token =
-        await TokenStore.read();
+    final token = await TokenStore.read();
     final guardId = prefs.getString('guard_id') ?? '';
 
     final selectedMeta = _priorityOptions.firstWhere(
@@ -195,7 +203,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       'reported_at': DateTime.now().toIso8601String(),
     };
 
-    payload.addAll(await captureIncidentGps());
+    payload.addAll(await _gps.forSubmission());
     if (!mounted) return;
     final connectivity = await Connectivity().checkConnectivity();
     final deviceOffline =
@@ -221,7 +229,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
 
     if (outcome.ok) {
       _showSnack(
-        'Incident reported.',   // PHASE12_INCIDENT_APPS
+        'Incident reported.', // PHASE12_INCIDENT_APPS
         AppColors.ok,
       );
       if (mounted) Navigator.pop(context, true);
@@ -328,6 +336,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
 
   @override
   void dispose() {
+    _gps.dispose();
     _titleController.dispose();
     _descriptionController.dispose();
     super.dispose();
@@ -351,345 +360,337 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (_has('severity')) ...[
-            // 1. Severity Level Grid
-            Text(
-              '${_n('severity')}. Select Severity Level',
-              style: TextStyle(
-                fontWeight: FontWeight.w800,
-                fontSize: 14,
-                color: AppColors.ink,
+              // 1. Severity Level Grid
+              Text(
+                '${_n('severity')}. Select Severity Level',
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 14,
+                  color: AppColors.ink,
+                ),
               ),
-            ),
-            const SizedBox(height: 10),
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: _priorityOptions.length,
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 2,
-                crossAxisSpacing: 10,
-                mainAxisSpacing: 10,
-                childAspectRatio: 2.25,
-              ),
-              itemBuilder: (context, index) {
-                final item = _priorityOptions[index];
-                final isSelected = _selectedPriority == item['code'];
-                final color = item['color'] as Color;
+              const SizedBox(height: 10),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: _priorityOptions.length,
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  crossAxisSpacing: 10,
+                  mainAxisSpacing: 10,
+                  childAspectRatio: 2.25,
+                ),
+                itemBuilder: (context, index) {
+                  final item = _priorityOptions[index];
+                  final isSelected = _selectedPriority == item['code'];
+                  final color = item['color'] as Color;
 
-                return InkWell(
-                  onTap: () =>
-                      setState(() => _selectedPriority = item['code'] as String),
-                  borderRadius: BorderRadius.circular(12),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: isSelected
-                          ? color.withValues(alpha: 0.1)
-                          : Colors.white,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: isSelected ? color : AppColors.line,
-                        width: isSelected ? 2 : 1,
+                  return InkWell(
+                    onTap: () => setState(
+                        () => _selectedPriority = item['code'] as String),
+                    borderRadius: BorderRadius.circular(12),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: isSelected
+                            ? color.withValues(alpha: 0.1)
+                            : Colors.white,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: isSelected ? color : AppColors.line,
+                          width: isSelected ? 2 : 1,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Row(
+                            children: [
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: BoxDecoration(
+                                  color: color,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                item['title'] as String,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 13,
+                                  color: isSelected ? color : AppColors.ink,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            item['sub'] as String,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppColors.inkMid,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
+                  );
+                },
+              ),
+              const SizedBox(height: 20),
+            ],
+            if (_has('category')) ...[
+              // 2. Incident Category
+              Row(
+                children: [
+                  Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Row(
-                          children: [
-                            Container(
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                color: color,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              item['title'] as String,
-                              style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                fontSize: 13,
-                                color: isSelected
-                                    ? color
-                                    : AppColors.ink,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 2),
                         Text(
-                          item['sub'] as String,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: AppColors.inkMid,
+                          '${_n('category')}. Category',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 13,
+                            color: AppColors.ink,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            border: Border.all(color: AppColors.lineStrong),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<String>(
+                              value: _selectedCategory,
+                              isExpanded: true,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: AppColors.ink,
+                              ),
+                              items: _categories
+                                  .map((c) => DropdownMenuItem(
+                                        value: c,
+                                        child: Text(c,
+                                            overflow: TextOverflow.ellipsis),
+                                      ))
+                                  .toList(),
+                              onChanged: (v) {
+                                if (v != null) {
+                                  setState(() => _selectedCategory = v);
+                                }
+                              },
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ),
-                );
-              },
-            ),
-            const SizedBox(height: 20),
-
-            ],
-            if (_has('category')) ...[
-            // 2. Incident Category
-            Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-              '${_n('category')}. Category',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w800,
-                          fontSize: 13,
-                          color: AppColors.ink,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          border: Border.all(color: AppColors.lineStrong),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: DropdownButtonHideUnderline(
-                          child: DropdownButton<String>(
-                            value: _selectedCategory,
-                            isExpanded: true,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: AppColors.ink,
-                            ),
-                            items: _categories
-                                .map((c) => DropdownMenuItem(
-                                      value: c,
-                                      child: Text(c,
-                                          overflow: TextOverflow.ellipsis),
-                                    ))
-                                .toList(),
-                            onChanged: (v) {
-                              if (v != null) {
-                                setState(() => _selectedCategory = v);
-                              }
-                            },
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-
+                ],
+              ),
+              const SizedBox(height: 14),
             ],
             if (_has('title')) ...[
-            // 4. Quick Incident Title + Templates
-            Text(
-              '${_n('title')}. Incident Title / Summary',
-              style: TextStyle(
-                fontWeight: FontWeight.w800,
-                fontSize: 14,
-                color: AppColors.ink,
+              // 4. Quick Incident Title + Templates
+              Text(
+                '${_n('title')}. Incident Title / Summary',
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 14,
+                  color: AppColors.ink,
+                ),
               ),
-            ),
-            const SizedBox(height: 8),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: _quickTemplates.map((tpl) {
-                  final active = _titleController.text == tpl;
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8.0),
-                    child: ActionChip(
-                      backgroundColor: active
-                          ? AppColors.brandDark
-                          : Colors.white,
-                      side: BorderSide(
-                        color: active
-                            ? AppColors.brandDark
-                            : AppColors.lineStrong,
-                      ),
-                      label: Text(
-                        tpl,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: _quickTemplates.map((tpl) {
+                    final active = _titleController.text == tpl;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 8.0),
+                      child: ActionChip(
+                        backgroundColor:
+                            active ? AppColors.brandDark : Colors.white,
+                        side: BorderSide(
                           color: active
-                              ? Colors.white
-                              : AppColors.inkSoft,
+                              ? AppColors.brandDark
+                              : AppColors.lineStrong,
                         ),
+                        label: Text(
+                          tpl,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: active ? Colors.white : AppColors.inkSoft,
+                          ),
+                        ),
+                        onPressed: () {
+                          setState(() {
+                            _titleController.text = tpl;
+                          });
+                        },
                       ),
-                      onPressed: () {
-                        setState(() {
-                          _titleController.text = tpl;
-                        });
-                      },
-                    ),
-                  );
-                }).toList(),
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _titleController,
-              decoration: InputDecoration(
-                hintText: 'Short summary (e.g. Gate 2 Lock Broken)',
-                filled: true,
-                fillColor: Colors.white,
-                contentPadding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: AppColors.lineStrong),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: AppColors.lineStrong),
+                    );
+                  }).toList(),
                 ),
               ),
-            ),
-            const SizedBox(height: 16),
-
+              const SizedBox(height: 8),
+              TextField(
+                controller: _titleController,
+                decoration: InputDecoration(
+                  hintText: 'Short summary (e.g. Gate 2 Lock Broken)',
+                  filled: true,
+                  fillColor: Colors.white,
+                  contentPadding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(color: AppColors.lineStrong),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(color: AppColors.lineStrong),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
             ],
             if (_has('description')) ...[
-            Text(
-              '${_n('description')}. Detailed Observations & Location',
-              style: TextStyle(
-                fontWeight: FontWeight.w800,
-                fontSize: 14,
-                color: AppColors.ink,
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _descriptionController,
-              maxLines: 4,
-              decoration: InputDecoration(
-                hintText:
-                    'Provide exact gate/plant zone, observations, and immediate action taken...',
-                filled: true,
-                fillColor: Colors.white,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: AppColors.lineStrong),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: AppColors.lineStrong),
+              Text(
+                '${_n('description')}. Detailed Observations & Location',
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 14,
+                  color: AppColors.ink,
                 ),
               ),
-            ),
-            const SizedBox(height: 20),
-
+              const SizedBox(height: 8),
+              TextField(
+                controller: _descriptionController,
+                maxLines: 4,
+                decoration: InputDecoration(
+                  hintText:
+                      'Provide exact gate/plant zone, observations, and immediate action taken...',
+                  filled: true,
+                  fillColor: Colors.white,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(color: AppColors.lineStrong),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: const BorderSide(color: AppColors.lineStrong),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
             ],
             if (_has('photo')) ...[
-            // 6. Camera Evidence Preview
-            Text(
-              '${_n('photo')}. Field Photo Evidence',
-              style: TextStyle(
-                fontWeight: FontWeight.w800,
-                fontSize: 14,
-                color: AppColors.ink,
+              // 6. Camera Evidence Preview
+              Text(
+                '${_n('photo')}. Field Photo Evidence',
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 14,
+                  color: AppColors.ink,
+                ),
               ),
-            ),
-            const SizedBox(height: 8),
-            if (_photoBytes != null)
-              Container(
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: AppColors.ok, width: 1.5),
-                ),
-                child: Column(
-                  children: [
-                    ClipRRect(
-                      borderRadius: const BorderRadius.vertical(
-                          top: Radius.circular(12)),
-                      child: Image.memory(
-                        _photoBytes!,
-                        height: 170,
-                        width: double.infinity,
-                        fit: BoxFit.cover,
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 8),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Row(
-                            children: [
-                              Icon(Icons.check_circle,
-                                  color: AppColors.ok, size: 18),
-                              SizedBox(width: 6),
-                              Text(
-                                'Evidence Photo Attached',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 12,
-                                  color: AppColors.ok,
-                                ),
-                              ),
-                            ],
-                          ),
-                          TextButton.icon(
-                            onPressed: _capturePhoto,
-                            icon: const Icon(Icons.camera_alt_outlined,
-                                size: 16),
-                            label: const Text('Retake'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              )
-            else
-              InkWell(
-                onTap: _capturePhoto,
-                borderRadius: BorderRadius.circular(14),
-                child: Container(
-                  height: 110,
+              const SizedBox(height: 8),
+              if (_photoBytes != null)
+                Container(
                   decoration: BoxDecoration(
                     color: Colors.white,
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: AppColors.lineStrong),
+                    border: Border.all(color: AppColors.ok, width: 1.5),
                   ),
-                  child: const Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
+                  child: Column(
                     children: [
-                      Icon(Icons.add_a_photo_outlined,
-                          size: 32, color: AppColors.brand),
-                      SizedBox(height: 8),
-                      Text(
-                        'Tap to Capture Evidence Photo',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 13,
-                          color: AppColors.ink,
+                      ClipRRect(
+                        borderRadius: const BorderRadius.vertical(
+                            top: Radius.circular(12)),
+                        child: Image.memory(
+                          _photoBytes!,
+                          height: 170,
+                          width: double.infinity,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Row(
+                              children: [
+                                Icon(Icons.check_circle,
+                                    color: AppColors.ok, size: 18),
+                                SizedBox(width: 6),
+                                Text(
+                                  'Evidence Photo Attached',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 12,
+                                    color: AppColors.ok,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            TextButton.icon(
+                              onPressed: _capturePhoto,
+                              icon: const Icon(Icons.camera_alt_outlined,
+                                  size: 16),
+                              label: const Text('Retake'),
+                            ),
+                          ],
                         ),
                       ),
                     ],
                   ),
+                )
+              else
+                InkWell(
+                  onTap: _capturePhoto,
+                  borderRadius: BorderRadius.circular(14),
+                  child: Container(
+                    height: 110,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: AppColors.lineStrong),
+                    ),
+                    child: const Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.add_a_photo_outlined,
+                            size: 32, color: AppColors.brand),
+                        SizedBox(height: 8),
+                        Text(
+                          'Tap to Capture Evidence Photo',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 13,
+                            color: AppColors.ink,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-              ),
             ],
             const SizedBox(height: 28),
-
+            IncidentGpsCard(controller: _gps, locked: _isSubmitting),
+            const SizedBox(height: 16),
             ElevatedButton.icon(
               onPressed: _isSubmitting ? null : _submitIncident,
               style: ElevatedButton.styleFrom(
@@ -720,15 +721,4 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       ),
     );
   }
-}
-Future<Map<String, dynamic>> captureIncidentGps() async {
-  try {
-    if (!await Geolocator.isLocationServiceEnabled()) return {'gps_status': 'LOCATION_DISABLED'};
-    var permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
-    if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return {'gps_status': 'PERMISSION_DENIED'};
-    final p = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high, timeLimit: const Duration(seconds: 15));
-    return {'gps_latitude': p.latitude, 'gps_longitude': p.longitude, 'gps_accuracy_m': p.accuracy,
-      'gps_captured_at': p.timestamp.toUtc().toIso8601String(), 'gps_status': p.accuracy > 50 ? 'LOW_ACCURACY' : 'CAPTURED'};
-  } catch (_) { return {'gps_status': 'UNAVAILABLE'}; }
 }
