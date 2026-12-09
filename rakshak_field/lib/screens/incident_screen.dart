@@ -1,3 +1,4 @@
+import '../widgets/incident_gps_card.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -26,6 +27,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
   String _category = 'Security / Patrol';
   final List<Uint8List> _photos = [];
   bool _sending = false;
+  final _gps = IncidentGpsController();
 
   late final List<String> _fields =
       Session.formFields.where((f) => f != 'group' && f != 'severity').toList();
@@ -33,10 +35,14 @@ class _IncidentScreenState extends State<IncidentScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _gps.refresh();
+    });
     Api.loadIncidentCategories().then((_) {
       if (mounted) {
         setState(() {
-          if (!Api.incidentCategories.contains(_category) && Api.incidentCategories.isNotEmpty) {
+          if (!Api.incidentCategories.contains(_category) &&
+              Api.incidentCategories.isNotEmpty) {
             _category = Api.incidentCategories.first;
           }
         });
@@ -46,13 +52,15 @@ class _IncidentScreenState extends State<IncidentScreen> {
 
   @override
   void dispose() {
+    _gps.dispose();
     _title.dispose();
     _desc.dispose();
     _location.dispose();
     super.dispose();
   }
 
-  void _toast(String t) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+  void _toast(String t) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
 
   Future<void> _takePhoto() async {
     if (_photos.length >= 5) {
@@ -73,7 +81,9 @@ class _IncidentScreenState extends State<IncidentScreen> {
   }
 
   Future<void> _submit() async {
-    final hasText = _fields.contains('title') || _fields.contains('description');
+    if (_sending) return;
+    final hasText =
+        _fields.contains('title') || _fields.contains('description');
     if (hasText && _title.text.trim().isEmpty && _desc.text.trim().isEmpty) {
       _toast('Please describe what you saw.');
       return;
@@ -90,17 +100,22 @@ class _IncidentScreenState extends State<IncidentScreen> {
     }
     final loc = _location.text.trim();
     final desc = _desc.text.trim();
-    if (_fields.contains('description') && (desc.isNotEmpty || loc.isNotEmpty)) {
+    if (_fields.contains('description') &&
+        (desc.isNotEmpty || loc.isNotEmpty)) {
       payload['description'] = loc.isNotEmpty ? '[$loc] $desc' : desc;
     }
     if (_fields.contains('photo') && _photos.isNotEmpty) {
-      final encodedList = _photos.map((b) => 'data:image/jpeg;base64,${base64Encode(b)}').toList();
+      final encodedList = _photos
+          .map((b) => 'data:image/jpeg;base64,${base64Encode(b)}')
+          .toList();
       payload['photo_url'] = encodedList.first;
       payload['photo_urls'] = encodedList;
     }
 
     setState(() => _sending = true);
     try {
+      payload.addAll(await _gps.forSubmission());
+      if (!mounted) return;
       await Api.createIncident(payload);
       if (!mounted) return;
       _toast('Incident reported.');
@@ -121,24 +136,36 @@ class _IncidentScreenState extends State<IncidentScreen> {
         padding: const EdgeInsets.all(16),
         children: [
           if (Api.plants.isNotEmpty) ...[
-            const Text('Plant / Unit', style: TextStyle(fontWeight: FontWeight.w700)),
+            const Text('Plant / Unit',
+                style: TextStyle(fontWeight: FontWeight.w700)),
             const SizedBox(height: 6),
             DropdownButtonFormField<String>(
-              initialValue: Api.plants.contains(_plantName) ? _plantName : Api.plants.first,
-              items: Api.plants.map((p) => DropdownMenuItem(value: p, child: Text(p))).toList(),
+              initialValue: Api.plants.contains(_plantName)
+                  ? _plantName
+                  : Api.plants.first,
+              items: Api.plants
+                  .map((p) => DropdownMenuItem(value: p, child: Text(p)))
+                  .toList(),
               onChanged: (v) => setState(() => _plantName = v ?? ''),
               decoration: const InputDecoration(border: OutlineInputBorder()),
             ),
             const SizedBox(height: 14),
           ],
           if (_fields.contains('category')) ...[
-            const Text('Category', style: TextStyle(fontWeight: FontWeight.w700)),
+            const Text('Category',
+                style: TextStyle(fontWeight: FontWeight.w700)),
             const SizedBox(height: 6),
             DropdownButtonFormField<String>(
-              initialValue: Api.incidentCategories.contains(_category) ? _category : null,
+              initialValue:
+                  Api.incidentCategories.contains(_category) ? _category : null,
               items: (Api.incidentCategories.isNotEmpty
                       ? Api.incidentCategories
-                      : ['Security / Patrol', 'Asset Breach', 'Fire / Hazard', 'Access Control'])
+                      : [
+                          'Security / Patrol',
+                          'Asset Breach',
+                          'Fire / Hazard',
+                          'Access Control'
+                        ])
                   .map((c) => DropdownMenuItem(value: c, child: Text(c)))
                   .toList(),
               onChanged: (v) => setState(() => _category = v ?? _category),
@@ -159,7 +186,8 @@ class _IncidentScreenState extends State<IncidentScreen> {
             const SizedBox(height: 14),
           ],
           if (_fields.contains('description')) ...[
-            const Text('Location & Details', style: TextStyle(fontWeight: FontWeight.w700)),
+            const Text('Location & Details',
+                style: TextStyle(fontWeight: FontWeight.w700)),
             const SizedBox(height: 6),
             TextField(
               controller: _location,
@@ -203,7 +231,8 @@ class _IncidentScreenState extends State<IncidentScreen> {
                 onPressed: _sending ? null : _takePhoto,
                 icon: const Icon(Icons.camera_alt_outlined),
                 label: const Text('Capture Incident Photo (Up to 5)'),
-                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+                style: OutlinedButton.styleFrom(
+                    minimumSize: const Size.fromHeight(48)),
               )
             else
               SizedBox(
@@ -255,7 +284,8 @@ class _IncidentScreenState extends State<IncidentScreen> {
                                 color: Colors.black87,
                                 shape: BoxShape.circle,
                               ),
-                              child: const Icon(Icons.close, size: 14, color: Colors.white),
+                              child: const Icon(Icons.close,
+                                  size: 14, color: Colors.white),
                             ),
                           ),
                         ),
@@ -266,9 +296,12 @@ class _IncidentScreenState extends State<IncidentScreen> {
               ),
             const SizedBox(height: 18),
           ],
+          IncidentGpsCard(controller: _gps, locked: _sending),
+          const SizedBox(height: 16),
           ElevatedButton(
             onPressed: _sending ? null : _submit,
-            style: ElevatedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+            style: ElevatedButton.styleFrom(
+                minimumSize: const Size.fromHeight(48)),
             child: Text(_sending ? 'Submitting...' : 'Submit Incident Report'),
           ),
         ],

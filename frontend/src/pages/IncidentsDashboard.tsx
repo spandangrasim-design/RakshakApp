@@ -1,3 +1,4 @@
+import IncidentGIS from './IncidentGIS';
 import { PlantRecord } from '../components/PlantManagementPanel';
 import AssignmentGroupsPanel, { AssignmentGroup } from '../components/AssignmentGroupsPanel'; // PHASE12_INCIDENT_GROUPS_WEB
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
@@ -67,6 +68,7 @@ const SEVERITY_OPTIONS = [
 
 export const IncidentsDashboard: React.FC = () => {
   const navigate = useNavigate();
+  const [showGIS, setShowGIS] = useState(false);
   const [incidents, setIncidents] = useState<IncidentRecord[]>([]);
   const [guards, setGuards] = useState<GuardUser[]>([]);
   const [guardsMap, setGuardsMap] = useState<Record<string, string>>({});
@@ -452,6 +454,8 @@ export const IncidentsDashboard: React.FC = () => {
   const startItem = totalRecords === 0 ? 0 : (page - 1) * pageSize + 1;
   const endItem = Math.min(totalRecords, page * pageSize);
 
+  if (showGIS) return <IncidentGIS onBack={() => setShowGIS(false)} />;
+
   return (
     <div className="min-h-screen bg-[#f8fafc] p-4 md:p-6 font-sans text-xs text-slate-800">
       <div className="mx-auto max-w-[1600px] space-y-5">
@@ -467,6 +471,7 @@ export const IncidentsDashboard: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <button type="button" onClick={() => setShowGIS(true)} className="rounded-xl bg-blue-700 px-4 py-2 font-bold text-white">Security GIS Map</button>
             {userTier === 'SUPER_ADMIN' && (
               <button
                 type="button"
