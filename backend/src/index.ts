@@ -6194,6 +6194,18 @@ app.get('/api/v1/incidents', async (c) => {
     );
     if (scopeOr) incQuery = incQuery.or(scopeOr);
 
+    // GIS date window: ISO timestamps, inclusive start and exclusive end.
+    const fromDate = c.req.query('reported_from');
+    const toDate = c.req.query('reported_to');
+    if (fromDate || toDate) {
+      const start = Date.parse(fromDate || '');
+      const end = Date.parse(toDate || '');
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end - start > 32 * 86400000) {
+        return c.json({ success: false, message: 'Invalid reporting window (maximum 32 days)' }, 400);
+      }
+      incQuery = incQuery.gte('reported_at', new Date(start).toISOString()).lt('reported_at', new Date(end).toISOString());
+    }
+
     if (statusFilter === 'OPEN') {
       incQuery = incQuery.neq('status', 'RESOLVED');
     } else if (statusFilter === 'RESOLVED') {
