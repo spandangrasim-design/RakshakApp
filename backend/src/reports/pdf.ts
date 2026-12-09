@@ -303,6 +303,17 @@ export interface PdfMap {
 export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
   try {
     const u = new URL(src);
+    if (u.searchParams.has('incident')) {
+      const pts = (u.searchParams.get('incident') || '').split(';').map(v => v.split(',').map(Number)).filter(v => v.length === 3 && v.every(Number.isFinite) && Math.abs(v[0]) <= 90 && Math.abs(v[1]) <= 180);
+      if (!pts.length) return null;
+      const w = 660, h = 250;
+      const minLat = Math.min(...pts.map(p => p[0])), maxLat = Math.max(...pts.map(p => p[0]));
+      const minLng = Math.min(...pts.map(p => p[1])), maxLng = Math.max(...pts.map(p => p[1]));
+      const cos = Math.max(0.001, Math.cos((minLat + maxLat) / 2 * Math.PI / 180));
+      const scale = Math.min(580 / Math.max(0.0001, (maxLng-minLng)*cos), 170 / Math.max(0.0001, maxLat-minLat));
+      return { w, h, tiles: [], rings: [], qrLine: [], capLine: [], drifts: [], qrMarkers: [], capMarkers: pts.map(p => ({ x: w/2 + (p[1]-(minLng+maxLng)/2)*cos*scale, y: h/2 - (p[0]-(minLat+maxLat)/2)*scale, label: 'Pin '+p[2], far: true })) };
+    }
+
     const parse = (raw: string | null) => String(raw || '').split(';').map((i) => i.trim()).filter(Boolean).map((i) => {
       const [la, ln, dr, qi] = i.split(',');
       return { lat: Number(la), lng: Number(ln), drift: dr != null ? Number(dr) : 0, qrIdx: qi != null ? Number(qi) : -1 };
@@ -373,11 +384,11 @@ export async function collectReportMaps(html: string): Promise<Record<string, Pd
   const out: Record<string, PdfMap> = {};
   const re = /<img\b[^>]*\bsrc\s*=\s*"([^"]*route-map\.svg[^"]*)"/gi;
   let m: RegExpExecArray | null, n = 0;
-  while ((m = re.exec(html)) && n < 3) {
+  while ((m = re.exec(html))) {
     const src = decode(m[1]);
-    if (out[src]) continue;
+    if (out[src] || (n >= 3 && !src.includes("?incident="))) continue;
     const spec = await loadRouteMapSpec(src);
-    if (spec) { out[src] = spec; n++; }
+    if (spec) { out[src] = spec; if (!src.includes("?incident=")) n++; }
   }
   return out;
 }

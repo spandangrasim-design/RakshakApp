@@ -1,3 +1,4 @@
+import 'package:geolocator/geolocator.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -101,6 +102,8 @@ class _IncidentScreenState extends State<IncidentScreen> {
 
     setState(() => _sending = true);
     try {
+      payload.addAll(await captureIncidentGps());
+      if (!mounted) return;
       await Api.createIncident(payload);
       if (!mounted) return;
       _toast('Incident reported.');
@@ -275,4 +278,16 @@ class _IncidentScreenState extends State<IncidentScreen> {
       ),
     );
   }
+}
+
+Future<Map<String, dynamic>> captureIncidentGps() async {
+  try {
+    if (!await Geolocator.isLocationServiceEnabled()) return {'gps_status': 'LOCATION_DISABLED'};
+    var permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
+    if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return {'gps_status': 'PERMISSION_DENIED'};
+    final p = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high, timeLimit: const Duration(seconds: 15));
+    return {'gps_latitude': p.latitude, 'gps_longitude': p.longitude, 'gps_accuracy_m': p.accuracy,
+      'gps_captured_at': p.timestamp.toUtc().toIso8601String(), 'gps_status': p.accuracy > 50 ? 'LOW_ACCURACY' : 'CAPTURED'};
+  } catch (_) { return {'gps_status': 'UNAVAILABLE'}; }
 }

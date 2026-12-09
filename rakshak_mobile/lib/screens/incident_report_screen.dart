@@ -1,3 +1,4 @@
+import 'package:geolocator/geolocator.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -107,7 +108,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
 
   Future<void> _loadCategories() async {
     final token = await TokenStore.read();
-    if (token == null || token.isEmpty) return;
+    if (token.isEmpty) return;
     final categories = await IncidentService.fetchCategories(token);
     if (!mounted) return;
     setState(() {
@@ -194,6 +195,8 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       'reported_at': DateTime.now().toIso8601String(),
     };
 
+    payload.addAll(await captureIncidentGps());
+    if (!mounted) return;
     final connectivity = await Connectivity().checkConnectivity();
     final deviceOffline =
         connectivity.every((r) => r == ConnectivityResult.none);
@@ -717,4 +720,15 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       ),
     );
   }
+}
+Future<Map<String, dynamic>> captureIncidentGps() async {
+  try {
+    if (!await Geolocator.isLocationServiceEnabled()) return {'gps_status': 'LOCATION_DISABLED'};
+    var permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
+    if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return {'gps_status': 'PERMISSION_DENIED'};
+    final p = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high, timeLimit: const Duration(seconds: 15));
+    return {'gps_latitude': p.latitude, 'gps_longitude': p.longitude, 'gps_accuracy_m': p.accuracy,
+      'gps_captured_at': p.timestamp.toUtc().toIso8601String(), 'gps_status': p.accuracy > 50 ? 'LOW_ACCURACY' : 'CAPTURED'};
+  } catch (_) { return {'gps_status': 'UNAVAILABLE'}; }
 }
