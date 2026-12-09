@@ -4082,7 +4082,7 @@ async function generateTypedReport(
             </tr>`).join('')}
         </tbody>
       </table>
-      ${reportType === 'daily' && incidents.some(hasIncidentGps) ? `<h3>Consolidated Incident Location Map</h3><p>Numbered pins match the incident table. Coordinate plot, no street basemap.</p><img src="https://internal.invalid/route-map.svg?incident=${encodeURIComponent(incidents.map((i, idx) => hasIncidentGps(i) ? `${i.gps_latitude},${i.gps_longitude},${idx + 1}` : '').filter(Boolean).join(';'))}" />` : ''}
+      ${reportType === 'daily' && incidents.some(hasIncidentGps) ? `<h3>Consolidated Incident Location Map</h3><p>Numbered pins match the incident table. Satellite basemap when available; GPS coordinate plot otherwise.</p><img src="https://internal.invalid/route-map.svg?incident=${encodeURIComponent(incidents.map((i, idx) => hasIncidentGps(i) ? `${i.gps_latitude},${i.gps_longitude},${idx + 1}` : '').filter(Boolean).join(';'))}" />` : ''}
       ${incidentPhotosHtml}
     `;
   }
