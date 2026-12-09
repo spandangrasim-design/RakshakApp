@@ -609,18 +609,20 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
   const minTileY = Math.floor(topLeftWorldY / 256);
   const maxTileY = Math.floor((topLeftWorldY + H) / 256);
 
+  const fetchTiles = async (service: string) => {
   const tilePromises: Promise<string>[] = [];
   for (let tx = minTileX; tx <= maxTileX; tx++) {
     for (let ty = minTileY; ty <= maxTileY; ty++) {
       const drawX = Math.round(tx * 256 - topLeftWorldX);
       const drawY = Math.round(ty * 256 - topLeftWorldY);
-      const tileUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${tx}`;
+      const tileUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/${zoom}/${ty}/${tx}`;
       tilePromises.push(
-        fetch(tileUrl)
+        fetch(tileUrl, { signal: AbortSignal.timeout(5000) })
           .then(async (res) => {
             if (!res.ok) return '';
             const buf = await res.arrayBuffer();
             const bytes = new Uint8Array(buf);
+            if (bytes.length > 524288 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return '';
             let bin = '';
             for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
             const b64 = btoa(bin);
@@ -630,7 +632,13 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
       );
     }
   }
-  const tileImages = (await Promise.all(tilePromises)).join('');
+  const results = await Promise.all(tilePromises);
+  return results.every(Boolean) ? results.join('') : '';
+  };
+  let service = c.req.query('style') === 'street' ? 'World_Street_Map' : 'World_Imagery';
+  let tileImages = await fetchTiles(service);
+  if (!tileImages && service === 'World_Imagery') { service = 'World_Street_Map'; tileImages = await fetchTiles(service); }
+  const mapNote = tileImages ? (service === 'World_Imagery' ? 'Satellite: Esri World Imagery' : 'Street: Esri World Street Map') : 'Basemap unavailable';
 
   const radC = (centerLat * Math.PI) / 180;
   const metersPerTile = (40075016.686 * Math.cos(radC)) / n;
@@ -694,8 +702,8 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
     ${qrMarkers}
     ${capMarkers}
     ${driftBadges.join('')}
-    <rect x="8" y="${H - 22}" width="235" height="16" rx="4" fill="rgba(15,23,42,0.82)"/>
-    <text x="14" y="${H - 11}" fill="#ffffff" font-family="Arial,sans-serif" font-size="9.5" font-weight="bold">Center: ${centerLat.toFixed(5)}, ${centerLng.toFixed(5)} · Esri Map</text>
+    <rect x="8" y="${H - 22}" width="430" height="16" rx="4" fill="rgba(15,23,42,0.82)"/>
+    <text x="14" y="${H - 11}" fill="#ffffff" font-family="Arial,sans-serif" font-size="9.5" font-weight="bold">Center: ${centerLat.toFixed(5)}, ${centerLng.toFixed(5)} · ${mapNote}</text>
   </svg>`;
 
   return new Response(svg, {

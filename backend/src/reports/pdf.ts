@@ -363,23 +363,30 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
     const tlx = wx(cLng) - W / 2, tly = wy(cLat) - H / 2;
     const X = (lng: number) => Math.round(wx(lng) - tlx), Y = (lat: number) => Math.round(wy(lat) - tly);
 
+    const fetchTiles = async (service: string) => {
     const tiles: PdfMap['tiles'] = [];
     const jobs: Promise<void>[] = [];
     for (let tx = Math.floor(tlx / 256); tx <= Math.floor((tlx + W) / 256); tx++) {
       for (let ty = Math.floor(tly / 256); ty <= Math.floor((tly + H) / 256); ty++) {
         const dx = Math.round(tx * 256 - tlx), dy = Math.round(ty * 256 - tly);
         jobs.push(
-          fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${tx}`, { signal: AbortSignal.timeout(8000) })
+          fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/${zoom}/${ty}/${tx}`, { signal: AbortSignal.timeout(5000) })
             .then(async (r) => {
               if (!r.ok) return;
               const b = new Uint8Array(await r.arrayBuffer());
-              if (b[0] === 0xff && b[1] === 0xd8) tiles.push({ x: dx, y: dy, jpeg: b });
+              if (b.length <= 524288 && b[0] === 0xff && b[1] === 0xd8) tiles.push({ x: dx, y: dy, jpeg: b });
             })
             .catch(() => {})
         );
       }
     }
     await Promise.all(jobs);
+    return tiles.length === jobs.length ? tiles : [];
+    };
+    let service = u.searchParams.get('style') === 'street' ? 'World_Street_Map' : 'World_Imagery';
+    let tiles = await fetchTiles(service);
+    if (!tiles.length && service === 'World_Imagery') { service = 'World_Street_Map'; tiles = await fetchTiles(service); }
+
 
     const ringR = Math.max(16, Math.round(50 * (256 / ((40075016.686 * Math.cos((cLat * Math.PI) / 180)) / n))));
     const drifts: PdfMap['drifts'] = [];
@@ -396,6 +403,7 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
 
     return {
       w: W, h: H, tiles,
+      mapNote: tiles.length ? (service === 'World_Imagery' ? 'Satellite imagery: Esri World Imagery' : 'Street map: Esri World Street Map') : 'Basemap unavailable - coordinate overlay only',
       rings: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat), r: ringR })),
       qrLine: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
       capLine: cap.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
