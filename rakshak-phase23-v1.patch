@@ -1,0 +1,234 @@
+diff --git a/backend/src/index.ts b/backend/src/index.ts
+index 6bf05be..ccf1cd0 100644
+--- a/backend/src/index.ts
++++ b/backend/src/index.ts
+@@ -2604,6 +2604,11 @@ async function dispatchRouteCompletionReport(
+     const cellHead = 'padding:8px 10px;background:#f8fafc;font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;border-bottom:1px solid #e2e8f0;text-align:left;';
+     const cellRow = 'padding:8px 10px;font-size:12px;color:#1e293b;border-bottom:1px solid #f1f5f9;vertical-align:middle;';
+ 
++    const scanForCheckpoint = (id: any) => {
++      const matches = scans.filter(sc => String(sc.checkpoint_id) === String(id) && (!sc.session_id || String(sc.session_id) === String(session.id)));
++      return matches.find(sc => sc.is_verified === true) || matches[0];
++    };
++    const verifiedCheckpointCount = checkpoints.filter(cp => scanForCheckpoint(cp.checkpoint_id)?.is_verified === true).length;
+     const subject = `[${plantName}] Route Completed: ${roundName} · ${guardDisplay} · ${dateStr}`;
+     const html = `
+       <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;max-width:760px;margin:0 auto;padding:20px;background:#f1f5f9;color:#0f172a;">
+@@ -2627,7 +2632,7 @@ async function dispatchRouteCompletionReport(
+               </td>
+               <td style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;text-align:center;width:25%;">
+                 <div style="font-size:10px;color:#64748b;font-weight:700;text-transform:uppercase;">Checkpoints</div>
+-                <div style="font-size:16px;font-weight:800;color:#2563eb;margin-top:2px;">${scans.length} / ${checkpoints.length}</div>
++                <div style="font-size:16px;font-weight:800;color:#2563eb;margin-top:2px;">${verifiedCheckpointCount} / ${checkpoints.length}</div>
+               </td>
+               <td style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;text-align:center;width:25%;">
+                 <div style="font-size:10px;color:#64748b;font-weight:700;text-transform:uppercase;">Avg GPS Drift</div>
+@@ -2645,6 +2650,8 @@ async function dispatchRouteCompletionReport(
+             <thead><tr>
+               <th style="${cellHead}">Time</th>
+               <th style="${cellHead}">Checkpoint</th>
++              <th style="${cellHead}">Verified</th>
++              <th style="${cellHead}">Not Verified</th>
+               <th style="${cellHead}">Expected QR GPS</th>
+               <th style="${cellHead}">Guard Capture GPS</th>
+               <th style="${cellHead}">Drift</th>
+@@ -2652,26 +2659,28 @@ async function dispatchRouteCompletionReport(
+             </tr></thead>
+             <tbody>
+               ${checkpoints.map((cp) => {
+-                const sc = scans.find((s) => String(s.checkpoint_id) === String(cp.checkpoint_id));
++                const sc = scanForCheckpoint(cp.checkpoint_id);
+                 const gLat = sc ? (sc.guard_lat ?? sc.guard_latitude ?? sc.latitude ?? sc.lat) : null;
+                 const gLng = sc ? (sc.guard_lng ?? sc.guard_longitude ?? sc.longitude ?? sc.lng) : null;
+                 const driftVal = sc?.distance_meters != null ? Number(sc.distance_meters) : null;
+-                const inZone = driftVal == null || driftVal <= 50;
++                const inZone = driftVal != null && driftVal <= 50;
+                 const qrLink = cp.lat ? `https://www.google.com/maps?q=${cp.lat},${cp.lng}` : '#';
+                 const capLink = gLat != null ? `https://www.google.com/maps?q=${gLat},${gLng}` : qrLink;
+                 return `<tr>
+-                  <td style="${cellRow}font-size:11px;">${sc?.scan_time ? esc(localHM(env, new Date(sc.scan_time).getTime())) : esc(endHM)}</td>
++                  <td style="${cellRow}font-size:11px;">${sc?.scan_time ? esc(localHM(env, new Date(sc.scan_time).getTime())) : '—'}</td>
+                   <td style="${cellRow}font-weight:700;">${esc(cp.name || cp.checkpoint_id)}</td>
++                  <td style="${cellRow}color:#15803d;">${sc?.is_verified === true ? '✓ Yes' : '—'}</td>
++                  <td style="${cellRow}color:#b91c1c;">${sc?.is_verified === true ? '—' : '✗ Yes'}</td>
+                   <td style="${cellRow}font-family:monospace;font-size:11px;">
+                     ${cp.lat ? `<a href="${qrLink}" target="_blank" style="color:#059669;text-decoration:none;">${Number(cp.lat).toFixed(5)}, ${Number(cp.lng).toFixed(5)} ↗</a>` : '—'}
+                   </td>
+                   <td style="${cellRow}font-family:monospace;font-size:11px;">
+-                    ${gLat != null ? `<a href="${capLink}" target="_blank" style="color:#2563eb;text-decoration:none;">${Number(gLat).toFixed(5)}, ${Number(gLng).toFixed(5)} ↗</a>` : '<span style="color:#16a34a;font-weight:600;">Verified</span>'}
++                    ${gLat != null ? `<a href="${capLink}" target="_blank" style="color:#2563eb;text-decoration:none;">${Number(gLat).toFixed(5)}, ${Number(gLng).toFixed(5)} ↗</a>` : '—'}
+                   </td>
+                   <td style="${cellRow}font-weight:700;">${driftVal != null ? driftVal.toFixed(1) + 'm' : '—'}</td>
+                   <td style="${cellRow}">
+                     <span style="display:inline-block;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700;background:${inZone ? '#dcfce7' : '#fee2e2'};color:${inZone ? '#166534' : '#991b1b'};">
+-                      ${inZone ? '✔ ON-SITE (≤50m)' : '⚠ DRIFT (>50m)'}
++                      ${driftVal == null ? 'No GPS data' : inZone ? '✔ ON-SITE (≤50m)' : '⚠ DRIFT (>50m)'}
+                     </span>
+                   </td>
+                 </tr>`;
+@@ -2727,18 +2736,20 @@ async function dispatchRouteCompletionReport(
+       'End Time': endHM,
+       'Duration (Min)': durationMin,
+       'Status': 'COMPLETED',
+-      'Checkpoints Scanned': `${scans.length} / ${checkpoints.length}`,
++      'Checkpoints Scanned': `${verifiedCheckpointCount} / ${checkpoints.length}`,
+       'Incidents Reported': incidents.length,
+     }]), 'Route Summary');
+ 
+     const checkpointSheetRows = checkpoints.map((cp, idx) => {
+-      const sc = scans.find((s) => String(s.checkpoint_id) === String(cp.checkpoint_id));
++      const sc = scanForCheckpoint(cp.checkpoint_id);
+       const gLat = sc ? (sc.guard_lat ?? sc.guard_latitude ?? sc.latitude ?? sc.lat) : null;
+       const gLng = sc ? (sc.guard_lng ?? sc.guard_longitude ?? sc.longitude ?? sc.lng) : null;
+       return {
+         '#': idx + 1,
+         'Checkpoint': cp.name || cp.checkpoint_id,
+-        'Scan Time': sc?.scan_time ? new Date(sc.scan_time).toLocaleString() : 'Verified on Completion',
++        'Verified': sc?.is_verified === true ? 'Yes' : '',
++        'Not Verified': sc?.is_verified === true ? '' : 'Yes',
++        'Scan Time': sc?.scan_time ? new Date(sc.scan_time).toLocaleString() : 'Not scanned',
+         'Expected Lat': cp.lat ?? '—',
+         'Expected Lng': cp.lng ?? '—',
+         'Guard Capture Lat': gLat ?? '—',
+@@ -3961,6 +3972,39 @@ async function generateTypedReport(
+     return String(s.status || 'ACTIVE').toUpperCase();
+   };
+ 
++  // Phase 23: count each expected checkpoint once per recorded patrol run.
++  const summaryTables: { title: string; headers: string[]; rows: (string | number)[][] }[] = [];
++  if (reportType === 'individual') {
++    for (const result of [guardsRes, roundsRes, cpsRes, sessionsRes, scansRes, incRes]) {
++      if (result.error) throw new Error('Unable to load patrol summary data');
++    }
++    const runs = sessions.map(run => ({ run, expected: new Set(checkpoints.filter(cp => String(cp.round_id) === String(run.round_id)).map(cp => String(cp.checkpoint_id))), verified: new Set<string>() }));
++    for (const scan of scans) {
++      if (scan.is_verified !== true) continue;
++      const time = Date.parse(scan.scan_time);
++      const candidates = runs.filter(r => String(r.run.guard_id) === String(scan.guard_id) && r.expected.has(String(scan.checkpoint_id)) && (scan.session_id ? String(scan.session_id) === String(r.run.id) : time >= Date.parse(r.run.start_time) - 120000 && time <= (r.run.end_time ? Date.parse(r.run.end_time) : nowMs)));
++      if (candidates.length === 1) candidates[0].verified.add(String(scan.checkpoint_id));
++    }
++    const expected = runs.reduce((n,r) => n+r.expected.size,0);
++    const verified = runs.reduce((n,r) => n+r.verified.size,0);
++    const pct = (v:number,e:number) => e ? `${(100*v/e).toFixed(1)}%` : 'N/A';
++    const complete = runs.filter(r => formatSessionStatus(r.run) === 'COMPLETED').length;
++    const early = runs.filter(r => formatSessionStatus(r.run) === 'ENDED_EARLY').length;
++    summaryTables.push({title:'Executive Summary Dashboard',headers:['Parameter','Result'],rows:[['Total Recorded Patrol Runs',runs.length],['Routes Completed',complete],['Routes Ended Early',early],['Other Run Statuses',runs.length-complete-early],['Total Expected Checkpoints',expected],['Verified Checkpoints',verified],['Missed Checkpoints',expected-verified],['Verification %',pct(verified,expected)],['Total Incidents Reported',incidents.length]]});
++    const grouped = new Map<string,{name:string; status:string; expected:number; verified:number}>();
++    for (const r of runs) {
++      const status = formatSessionStatus(r.run); const key = JSON.stringify([r.run.round_id,status]);
++      const g = grouped.get(key) || {name:roundById.get(String(r.run.round_id))?.name || 'Patrol Route',status,expected:0,verified:0};
++      g.expected += r.expected.size; g.verified += r.verified.size; grouped.set(key,g);
++    }
++    summaryTables.push({title:'Route Compliance Summary',headers:['Route','Status','Expected CP','Verified CP','Missed CP','Compliance %'],rows:[...grouped.values()].map(g=>[g.name,g.status,g.expected,g.verified,g.expected-g.verified,pct(g.verified,g.expected)])});
++    summaryTables.push({title:'Route Completion Status',headers:['Guard','Route','Status'],rows:runs.map(r=>[guardById.get(String(r.run.guard_id))?.full_name || 'Guard',roundById.get(String(r.run.round_id))?.name || 'Patrol Route',formatSessionStatus(r.run)])});
++    const last = new Map<string,any>(); const counts = new Map<string,number>();
++    for (const scan of scans) if (scan.is_verified === true) { const id=String(scan.checkpoint_id); counts.set(id,(counts.get(id)||0)+1); if (!last.has(id) || Date.parse(scan.scan_time)>Date.parse(last.get(id).scan_time)) last.set(id,scan); }
++    summaryTables.push({title:'Last Checkpoint Scan Status (Report Window)',headers:['Checkpoint','Verified Scan Count','Last Scan Date & Time','Scanned By'],rows:checkpoints.map(cp=>{const id=String(cp.checkpoint_id);const sc=last.get(id);return [cp.name || id,counts.get(id)||0,sc ? `${localDate(env,Date.parse(sc.scan_time))} ${localHM(env,Date.parse(sc.scan_time))}` : 'No verified scan in window',sc ? guardById.get(String(sc.guard_id))?.full_name || 'Guard' : '—'];})});
++  }
++  const summaryHtml = summaryTables.map((table,i)=>`<h3 style="font-size:14px;color:#23399d;">${i+1}. ${esc(table.title)}</h3><table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><thead><tr>${table.headers.map(h=>`<th style="${cellHead}">${esc(h)}</th>`).join('')}</tr></thead><tbody>${table.rows.map(row=>`<tr>${row.map(v=>`<td style="${cellRow}${v==='COMPLETED'?'color:#15803d;':v==='ENDED_EARLY'?'color:#b91c1c;':''}">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`).join('');
++
+   let sectionHtml = '';
+   if (reportType === 'incident') {
+     sectionHtml = `
+@@ -4069,6 +4113,7 @@ async function generateTypedReport(
+             </td>
+           </tr>
+         </table>
++        ${summaryHtml}
+         ${sectionHtml}
+       </div>
+     </div>
+@@ -4091,6 +4136,9 @@ async function generateTypedReport(
+     'Individual Guard Summary'
+   );
+ 
++  for (const table of summaryTables) {
++    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([table.headers, ...table.rows]), table.title.slice(0,31));
++  }
+   const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
+   const filename = `${tenantName.replace(/[^a-zA-Z0-9]/g, '_')}_${reportType.toUpperCase()}_Report_${localDate(env, nowMs)}.xlsx`;
+ 
+@@ -7058,7 +7106,14 @@ async function sendPlantIncidentEmail(
+   const plantLabel = params.plantName
+     ? `${params.plantName}${finalPlantCode ? ` (${finalPlantCode})` : ''}`
+     : routeName;
+-  const subjectText = `[Rakshak Alert - ${plantLabel}] Case ${caseNumber}`;
++  const incidentResult = await supabase.from('incidents').select('*')
++    .eq('tenant_id', params.tenantId).eq('client_incident_id', params.incidentId).maybeSingle();
++  const incident = incidentResult.data;
++  const observation = String(incident?.title || params.description || 'Security Incident').replace(/[\r\n]+/g, ' ').slice(0, 180);
++  const reporter = (guardsRes.data || []).find((g: any) => String(g.guard_id) === String(incident?.guard_id));
++  const reportedMs = Date.parse(incident?.reported_at || '');
++  const reportedOn = Number.isFinite(reportedMs) ? `${localDate(env, reportedMs)} ${localHM(env, reportedMs)}` : 'Not recorded';
++  const subjectText = `[Security Observation] Case No. ${caseNumber} – ${observation}`;
+   const encodedSubject = `=?utf-8?B?${utf8ToBase64(subjectText)}?=`;
+ 
+   // Incident attachments only; never fetch arbitrary external URLs.
+@@ -7087,52 +7142,21 @@ async function sendPlantIncidentEmail(
+   }
+   const attachment = files.length ? { ...files[0], also: files.slice(1) } : undefined;
+   console.info('incident attachment summary', { caseNumber, requested: photoUrls.length, attached: files.length });
+-  const htmlBody = `
+-    <div style="font-family: Arial, sans-serif; max-width: 620px; border: 1px solid #cbd5e1; border-radius: 12px; overflow: hidden;">
+-      <div style="background: #0f172a; color: #ffffff; padding: 16px 20px;">
+-        <h2 style="margin: 0; font-size: 17px;">Rakshak Security Dispatch Alert</h2>
+-        <p style="margin: 4px 0 0; font-size: 12px; color: #94a3b8;">
+-          ${params.plantName ? 'Plant Name' : groupLabel ? 'Assignment Group' : 'Routing'}: <strong style="color:#38bdf8;">${esc(routeName)}</strong>${finalPlantCode ? ` • Plant ID: <strong style="color:#38bdf8;">${esc(finalPlantCode)}</strong>` : ''} • Case: ${caseNumber}
+-        </p>
+-      </div>
+-      <div style="padding: 20px; color: #1e293b; font-size: 13px; line-height: 1.6; background: #ffffff;">
+-        <p style="margin-top:0;">This security incident has been routed to <strong>${esc(routeName)}${params.plantName && finalPlantCode ? ` (${esc(finalPlantCode)})` : ''}</strong>${params.plantName && groupLabel ? ` and assignment group <strong>${esc(groupLabel)}</strong>` : ''}.</p>
+-        <table style="width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 13px;">
+-          <tr>
+-            <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold; width: 35%;">Case ID</td>
+-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0; font-family: monospace;">${caseNumber}</td>
+-          </tr>
+-          <tr>
+-            <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Plant Name</td>
+-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;"><strong>${esc(params.plantName || '—')}</strong></td>
+-          </tr>
+-          <tr>
+-            <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Plant ID</td>
+-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0; font-family: monospace;"><strong>${esc(finalPlantCode || '—')}</strong></td>
+-          </tr>
+-          ${groupLabel ? `<tr>
+-            <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Assignment Group</td>
+-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;"><strong>${esc(groupLabel)}</strong></td>
+-          </tr>` : ''}
+-          <tr>
+-            <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Status</td>
+-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.status)}</td>
+-          </tr>
+-          <tr>
+-            <td style="padding: 6px 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-weight: bold;">Description</td>
+-            <td style="padding: 6px 8px; border: 1px solid #e2e8f0;">${esc(params.description)}</td>
+-          </tr>
+-          ${params.workNote ? `
+-          <tr>
+-            <td style="padding: 6px 8px; background: #fffbeb; border: 1px solid #fde68a; font-weight: bold;">Instructions</td>
+-            <td style="padding: 6px 8px; background: #fffbeb; border: 1px solid #fde68a;">${esc(params.workNote)}</td>
+-          </tr>` : ''}
+-        </table>
+-        ${photoUrls.map((u, i) => `<div style="margin-top:14px;"><img src="${esc(u)}" alt="Incident Evidence ${i + 1}" style="max-width:100%;max-height:260px;border-radius:8px;border:1px solid #cbd5e1;"/></div>`).join('')}
+-        ${photoUrls.length ? `<p>Evidence attachments: ${files.length} of ${photoUrls.length}. ${files.length < photoUrls.length ? 'Some files could not be attached (size limit or unavailable); view the original evidence in Rakshak.' : ''}</p>` : ''}
+-      </div>
+-    </div>
+-  `;
++  const observationRows = [
++    ['Plant Name', params.plantName || 'Not assigned'],
++    ['Location', incident?.location_name || incident?.checkpoint_name || (typeof incident?.location === 'string' ? incident.location : '') || 'Not recorded'],
++    ['Observation', observation], ['Description', params.description],
++    ['Reported On', reportedOn], ['Reported By', reporter?.full_name || 'Not recorded'],
++    ['Evidence', files.length ? `${files.length} photo(s) attached${files.length < photoUrls.length ? ` of ${photoUrls.length}` : ''}` : photoUrls.length ? 'Photo recorded; attachment unavailable' : 'No photo attached'],
++    ...(groupLabel ? [['Assignment Group', groupLabel]] : []),
++    ...(params.status !== 'OPEN' ? [['Status', params.status]] : []),
++    ...(params.workNote ? [['Instructions', params.workNote]] : []),
++  ];
++  const htmlBody = `<div style="font-family:Arial,sans-serif;max-width:650px;">
++    <h2 style="background:#e32620;color:#fff;text-align:center;padding:14px;margin:0;">Security Observation</h2>
++    <p>Case No. ${esc(caseNumber)}</p>
++    <table style="width:100%;border-collapse:collapse;">${observationRows.map(([label,value]) => `<tr><td style="width:30%;padding:12px;border:1px solid #64748b;background:#d9e2f3;font-weight:bold;">${esc(label)}</td><td style="padding:12px;border:1px solid #64748b;background:#d9e2f3;">${esc(value)}</td></tr>`).join('')}</table>
++    <p style="font-size:11px;color:#64748b;">Rakshak Smart QR Patrol</p></div>`;
+ 
+   if (selectedProvider === 'M365_GRAPH') {
+     const graphRes = await sendViaMicrosoftGraph(configMap, {
