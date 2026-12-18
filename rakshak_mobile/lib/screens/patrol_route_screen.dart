@@ -438,6 +438,58 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
     }
   }
 
+  // PHASE18_MANUAL_APP: why is the QR not usable? (reason + optional note)
+  Future<Map<String, String>?> _askManualReason(String stopName) async {
+    String reason = 'DAMAGED';
+    final noteCtl = TextEditingController();
+    final result = await showDialog<Map<String, String>>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('QR code problem'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Stop: $stopName\nNext you will take a selfie and a photo of the damaged QR. This needs an internet connection.',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+                DropdownButton<String>(
+                  isExpanded: true,
+                  value: reason,
+                  items: const [
+                    DropdownMenuItem(value: 'DAMAGED', child: Text('QR is damaged')),
+                    DropdownMenuItem(value: 'UNREADABLE', child: Text('QR will not scan')),
+                    DropdownMenuItem(value: 'MISSING', child: Text('QR is missing')),
+                    DropdownMenuItem(value: 'OTHER', child: Text('Other')),
+                  ],
+                  onChanged: (v) => setLocal(() => reason = v ?? 'DAMAGED'),
+                ),
+                TextField(
+                  controller: noteCtl,
+                  maxLength: 200,
+                  decoration: const InputDecoration(labelText: 'Note (optional)'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, <String, String>{'reason': reason, 'note': noteCtl.text.trim()}),
+              child: const Text('Continue'),
+            ),
+          ],
+        ),
+      ),
+    );
+    return result;
+  }
+
   Future<void> _handleScanCheckpoint({
     required dynamic checkpoint,
     required int stopIndex,
@@ -451,9 +503,9 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
     final String storedQrPayload = checkpoint['qr_payload']?.toString() ?? '';
 
     // STEP 1: Open Physical QR Code Scanner FIRST
-    final bool? qrMatched = await Navigator.push<bool>(
+    final dynamic qrMatched = await Navigator.push<dynamic>(
       context,
-      MaterialPageRoute(
+      MaterialPageRoute<dynamic>(
         builder: (context) => _RouteCheckpointQrScanner(
           checkpointName: checkpointName,
           stopNumber: stopIndex + 1,
@@ -464,7 +516,9 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
       ),
     );
 
-    if (qrMatched != true) {
+    // PHASE18_MANUAL_APP: the guard pressed "QR damaged" on the scanner screen
+    final bool manualStop = qrMatched == 'manual';
+    if (qrMatched != true && !manualStop) {
       return;
     }
 
@@ -482,6 +536,12 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
     final String signature = parts.length >= 4 ? parts[3].trim() : '';
 
     if (!mounted) return;
+
+    Map<String, String>? manualInfo;
+    if (manualStop) {
+      manualInfo = await _askManualReason(checkpointName);
+      if (manualInfo == null || !mounted) return;
+    }
 
     // STEP 2: Check GPS Distance & Warn Guard if Far Away (> 50m) Before Selfie
     final bool canProceed = await _verifyProximityOrWarn(
@@ -505,7 +565,9 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
           checkpointName: checkpointName,
           expectedLat: expectedLat,
           expectedLng: expectedLng,
-          signature: signature,
+          signature: manualStop ? '' : signature,
+          manualReason: manualInfo?['reason'],
+          manualNote: manualInfo?['note'],
         ),
       ),
     );
@@ -1086,6 +1148,16 @@ class _RouteCheckpointQrScannerState extends State<_RouteCheckpointQrScanner> {
   final MobileScannerController _controller = MobileScannerController();
   bool _hasPopped = false;
   String? _errorText;
+  bool _showManual = false; // PHASE18_MANUAL_APP
+
+  @override
+  void initState() {
+    super.initState();
+    // A damaged QR never gives a "failed scan", so the button also appears after 15 seconds.
+    Future.delayed(const Duration(seconds: 15), () {
+      if (mounted && !_hasPopped) setState(() => _showManual = true);
+    });
+  }
 
   @override
   void dispose() {
@@ -1130,6 +1202,7 @@ class _RouteCheckpointQrScannerState extends State<_RouteCheckpointQrScanner> {
 
       if (otherMatchedStop != null) {
         setState(() {
+          _showManual = true;
           _errorText =
               'Wrong Checkpoint! You scanned $otherMatchedStop.\nPlease scan Stop #${widget.stopNumber} (${widget.checkpointName}).';
         });
@@ -1155,6 +1228,7 @@ class _RouteCheckpointQrScannerState extends State<_RouteCheckpointQrScanner> {
       } catch (_) {}
 
       setState(() {
+        _showManual = true;
         _errorText =
             'QR mismatch! Please scan the QR code for Stop #${widget.stopNumber} (${widget.checkpointName}).';
       });
@@ -1211,6 +1285,19 @@ class _RouteCheckpointQrScannerState extends State<_RouteCheckpointQrScanner> {
                         fontWeight: FontWeight.bold,
                         fontSize: 12,
                       ),
+                    ),
+                  ),
+                if (_showManual)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: ElevatedButton.icon(
+                      onPressed: () {
+                        if (_hasPopped) return;
+                        _hasPopped = true;
+                        Navigator.pop(context, 'manual');
+                      },
+                      icon: const Icon(Icons.report_problem_outlined),
+                      label: const Text('QR damaged or missing? Scan manually'),
                     ),
                   ),
                 Container(
