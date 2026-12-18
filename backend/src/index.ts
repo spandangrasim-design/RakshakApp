@@ -2704,7 +2704,7 @@ async function dispatchRouteCompletionReport(
       const geo = !sc ? 'Missed: no scan' : cls.drift == null ? 'No GPS data' : cls.far ? `⚠ OVER ${REPORT_GEOFENCE_M} m` : `ON-SITE (${REPORT_GEOFENCE_M} m or less)`;
       return `<tr${bg ? ` data-bg="${bg}"` : ''}>
         <td style="${cellRow}font-size:11px;">${sc?.scan_time ? esc(localHM(env, new Date(sc.scan_time).getTime())) : '—'}</td>
-        <td style="${cellRow}font-weight:700;">${esc(cp.name || cp.checkpoint_id)}</td>
+        <td style="${cellRow}font-weight:700;">${esc((cp.name || cp.checkpoint_id) + reportManualTag(sc))}</td>
         ${rcMark(m, bg)}
         <td style="${cellRow}font-family:monospace;font-size:11px;">${cp.lat ? `<a href="${qrLink}" target="_blank" style="color:#059669;text-decoration:none;">${Number(cp.lat).toFixed(5)}, ${Number(cp.lng).toFixed(5)} ↗</a>` : '—'}</td>
         <td style="${cellRow}font-family:monospace;font-size:11px;">${cls.gLat != null ? `<a href="${capLink}" target="_blank" style="color:#2563eb;text-decoration:none;">${Number(cls.gLat).toFixed(5)}, ${Number(cls.gLng).toFixed(5)} ↗</a>` : '—'}</td>
@@ -3036,6 +3036,8 @@ function reportEndReasonText(s: any): string {
   return note ? `${label}: ${note}` : label;
 }
 const isReportScanVerified = (s: any): boolean => s?.is_verified === true || classifyReportScan(s, null).verified;
+// PHASE18_MANUAL_REPORT: label for a stop that was scanned by hand because its QR was damaged
+const reportManualTag = (sc: any): string => (sc && sc.is_manual === true ? ' · MANUAL (QR ' + (String(sc.manual_reason || 'damaged').toLowerCase() === 'missing' ? 'missing' : String(sc.manual_reason || 'damaged').toLowerCase()) + ')' : '');
 const reportMarkText = (m: 'ok' | 'warn' | 'no') => (m === 'ok' ? '✅' : m === 'warn' ? '✅ ⚠' : '❌');
 
 // Runs that were left open for far too long are closed by the scheduler so the board never shows ghosts.
@@ -4260,8 +4262,8 @@ async function generateTypedReport(
         const bg = m === 'warn' ? '#fef9c3' : m === 'no' ? '#fee2e2' : undefined;
         const t = Date.parse(sc.scan_time); const col = reportGuardColor(guardOrder, sc.guard_id);
         const driftTxt = cls.drift != null ? `${cls.drift.toFixed(1)} m${cls.far ? ' (over ' + REPORT_GEOFENCE_M + ' m)' : ''}` : 'No GPS';
-        rows.push(`<tr${bg ? ` data-bg="${bg}"` : ''}>${td(i + 1)}${td(cp?.name || sc.checkpoint_id, 'font-weight:700;')}${markCell(m, bg)}${td(dayHM(t, Date.parse(startISO)))}<td data-dot="${col}" style="${cellRow}">${esc(gName(sc.guard_id))}</td>${td(driftTxt)}</tr>`);
-        flat.push([rName, cp?.name || String(sc.checkpoint_id), cls.verified ? (cls.far ? 'Yes (over 50 m)' : 'Yes') : 'No', new Date(t).toISOString(), gName(sc.guard_id), cls.drift != null ? Number(cls.drift.toFixed(1)) : '']);
+        rows.push(`<tr${bg ? ` data-bg="${bg}"` : ''}>${td(i + 1)}${td((cp?.name || sc.checkpoint_id) + reportManualTag(sc), 'font-weight:700;')}${markCell(m, bg)}${td(dayHM(t, Date.parse(startISO)))}<td data-dot="${col}" style="${cellRow}">${esc(gName(sc.guard_id))}</td>${td(driftTxt)}</tr>`);
+        flat.push([rName, (cp?.name || String(sc.checkpoint_id)) + reportManualTag(sc), cls.verified ? (cls.far ? 'Yes (over 50 m)' : 'Yes') : 'No', new Date(t).toISOString(), gName(sc.guard_id), cls.drift != null ? Number(cls.drift.toFixed(1)) : '']);
       });
       for (const cp of rCps) {
         if (seenOk.has(String(cp.checkpoint_id))) continue;
