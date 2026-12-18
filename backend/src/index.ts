@@ -1039,6 +1039,25 @@ app.post('/api/v1/scans', async (c) => {
       }
     }
 
+    // PHASE18_ORDER: a route set to "scan in order" accepts only its next unscanned stop.
+    // Fails open: any problem in this check never blocks a normal scan. Offline-queued scans are never refused.
+    if (cp.round_id && !(queued_for_seconds && queued_for_seconds > 30)) {
+      try {
+        const { data: ordRound, error: ordErr } = await supabase.from('rounds').select('require_order').eq('id', cp.round_id).maybeSingle();
+        if (!ordErr && (ordRound as any)?.require_order === true) {
+          const ordBoard = await computeRouteBoard(supabase, c.env, cp.tenant_id || auth.tenant_id, guard_id, cp.round_id);
+          const ordStops: any[] = (ordBoard[0] as any)?.checkpoints || [];
+          const nextStop = ordStops.find((x: any) => !x.scanned);
+          const thisStop = ordStops.find((x: any) => x.id === cp.checkpoint_id);
+          if (nextStop && thisStop && !thisStop.scanned && nextStop.id !== thisStop.id) {
+            return c.json({ success: false, message: `Please scan in order. Next stop: ${nextStop.name} (stop ${nextStop.sequence_order}).`, next_checkpoint_id: nextStop.id }, 409);
+          }
+        }
+      } catch (ordCheckErr: any) {
+        console.error('scan-order check skipped:', String(ordCheckErr?.message || ordCheckErr).slice(0, 200));
+      }
+    }
+
     const origin = new URL(c.req.url).origin;
     const finalSelfieUrl = await storeImage(c.env.R2_BUCKET, origin, 'scans', 'selfie', selfie_url || photo_url);
     const finalLocationUrl = (await storeImage(c.env.R2_BUCKET, origin, 'scans', 'location', location_photo_url)) || finalSelfieUrl;
@@ -2849,6 +2868,24 @@ app.post('/api/v1/field/runs/:id/complete', async (c) => {
     return c.json({ success: true, done_at: doneAt });
   } catch (error) {
     return c.json({ success: false, message: errMsg(error, 'Could not complete route') }, 500);
+  }
+});
+
+// PHASE18_ORDER: switch "scan in order" on or off for one route.
+app.patch('/api/v1/rounds/:id/order', async (c) => {
+  try {
+    const { require_order } = z.object({ require_order: z.boolean() }).parse(await c.req.json());
+    const { error } = await getSupabase(c.env).from('rounds').update({ require_order }).eq('id', c.req.param('id'));
+    if (error) {
+      if (/require_order/i.test(String((error as any).message || ''))) {
+        return c.json({ success: false, message: 'Run SQL/022_route_order.sql in Supabase first, then try again.' }, 500);
+      }
+      throw error;
+    }
+    return c.json({ success: true, require_order });
+  } catch (error) {
+    if (error instanceof z.ZodError) return c.json({ success: false, message: 'Invalid value.' }, 400);
+    return c.json({ success: false, message: errMsg(error) }, 500);
   }
 });
 

@@ -50,6 +50,7 @@ interface PatrolRound {
   checkpoints?: Checkpoint[];
   renew_every_minutes?: number | null;
   renewed_at?: string | null;
+  require_order?: boolean; // PHASE18_ORDER
 }
 
 const REPEAT_OPTIONS: { value: string; label: string }[] = [
@@ -598,6 +599,22 @@ const QRGenerator: React.FC = () => {
       alert('Repeat saved.');
     } catch (e: any) {
       alert(e.message || 'Could not save the repeat setting.');
+      fetchRounds();
+    }
+  };
+
+  // PHASE18_ORDER: "scan in order" checkbox
+  const changeOrder = async (roundId: string, value: boolean) => {
+    setSavedRounds((prev) => prev.map((r) => (r.id === roundId ? { ...r, require_order: value } : r)));
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/rounds/${roundId}/order`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ require_order: value }),
+      });
+      const data = await res.json();
+      if (!data.success) throw new Error(data.message);
+    } catch (e: any) {
+      alert(e.message || 'Could not save the scan-order setting.');
       fetchRounds();
     }
   };
@@ -1380,6 +1397,15 @@ const QRGenerator: React.FC = () => {
                                 Renewed {new Date(round.renewed_at).toLocaleString()}
                               </div>
                             )}
+                            <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-slate-600" title="When ticked, guards must scan the stops in the order shown. Off = any order.">
+                              <input
+                                type="checkbox"
+                                checked={!!round.require_order}
+                                onChange={(e) => changeOrder(round.id, e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-slate-300"
+                              />
+                              Scan in order
+                            </label>
                           </td>
                           <td className="whitespace-nowrap px-3 py-3.5 font-mono text-[11px] text-slate-500">
                             {new Date(round.created_at).toLocaleDateString()}
