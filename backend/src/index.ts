@@ -2530,17 +2530,18 @@ async function dispatchRouteCompletionReport(
   tenantId: string,
   guardId: string,
   session: any,
-  doneAt: string
-) {
+  doneAt: string,
+  previewOnly = false // PHASE17_RC_PREVIEW: true = build the report and return it, send nothing, skip the send checks
+): Promise<any> {
   try {
     const supabase = getSupabase(env);
     const { data: tenant } = await supabase.from('tenants').select('id, name, features, status').eq('id', tenantId).maybeSingle();
-    if (!tenant || (tenant.status || 'ACTIVE') !== 'ACTIVE') return;
+    if (!tenant || (!previewOnly && (tenant.status || 'ACTIVE') !== 'ACTIVE')) return;
     const f = normalizeTenantFeatures(tenant.features);
-    if (!f.module_patrol.allow_daily_reports || !f.module_integrations.channels.gmail_oauth) return;
+    if (!previewOnly && (!f.module_patrol.allow_daily_reports || !f.module_integrations.channels.gmail_oauth)) return;
 
     const cfg = await loadTenantConfig(supabase, tenantId);
-    if (cfg['DAILY_REPORT_ENABLED'] === 'false') return;
+    if (!previewOnly && cfg['DAILY_REPORT_ENABLED'] === 'false') return;
 
     const [guardRes, roundRes, cpsRes] = await Promise.all([
       supabase.from('guards').select('*').eq('guard_id', guardId).maybeSingle(),
@@ -2585,7 +2586,7 @@ async function dispatchRouteCompletionReport(
     try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
     try { routeEmailsMap = JSON.parse(cfg['ROUTE_COMPLETION_EMAILS_JSON'] || '{}'); } catch {}
 
-    if (schedules.route_completion && schedules.route_completion.enabled === false) return;
+    if (!previewOnly && schedules.route_completion && schedules.route_completion.enabled === false) return;
 
     const recipSet = new Set<string>(await reportRecipients(supabase, cfg, guard));
     const dedicatedEmails = schedules.route_completion?.emails || '';
@@ -2599,7 +2600,7 @@ async function dispatchRouteCompletionReport(
     }
     const mail = await resolveMailGroups(supabase, tenantId, schedules.route_completion as MailRule, [...recipSet]);
     const recipients = mail.to;
-    if (recipients.length === 0) return;
+    if (!previewOnly && recipients.length === 0) return;
 
     // Reverse-geocode the route center coordinate via OpenStreetMap Nominatim so the report displays the real street/area name
     let areaAddress = '';
@@ -2800,6 +2801,8 @@ async function dispatchRouteCompletionReport(
 
     const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
     const filename = `Route_Completed_${roundName.replace(/[^a-zA-Z0-9]/g, '_')}_${(guard.full_name || 'Guard').replace(/[^a-zA-Z0-9]/g, '_')}_${dateStr}.xlsx`;
+
+    if (previewOnly) return { subject, html, filename, excelBase64 };
 
     const res = await sendReportEmail(env, tenantId, mail, subject, html, {
       filename,
@@ -4591,7 +4594,25 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
 
       const filterGuardId = body?.guard_id ? String(body.guard_id) : undefined;
       const shiftLabel = body?.shift_name ? String(body.shift_name) : undefined;
-      const built = await generateTypedReport(supabase, c.env, tenantId, plantName, rType, customStartMs, customEndMs, shiftLabel, filterGuardId);
+      let built: any;
+      if (rType === 'route_completion') {
+        // PHASE17_RC_PREVIEW: this card now builds the same "Route Completed" report that is emailed when a guard finishes a route
+        const toMs = customEndMs ?? Date.now();
+        const fromMs = customStartMs ?? (toMs - 24 * 3600000);
+        let sq = supabase.from('patrol_sessions').select('id, round_id, guard_id, start_time, end_time, completed_route, status, paused_seconds')
+          .eq('tenant_id', tenantId).eq('status', 'COMPLETED')
+          .gte('end_time', new Date(fromMs).toISOString()).lte('end_time', new Date(toMs).toISOString());
+        if (filterGuardId) sq = sq.eq('guard_id', filterGuardId);
+        if (body?.round_id) sq = sq.eq('round_id', String(body.round_id));
+        const { data: doneRuns } = await sq.order('end_time', { ascending: false }).limit(1);
+        const run: any = doneRuns && doneRuns[0];
+        if (!run) return c.json({ success: false, message: 'No completed route found in the selected dates. Choose dates (and a guard) that have a completed route.' }, 404);
+        const rc: any = await dispatchRouteCompletionReport(c.env, tenantId, String(run.guard_id), run, String(run.end_time), true);
+        if (!rc) return c.json({ success: false, message: 'Could not build the Route Completed report for that run.' }, 500);
+        built = { subject: rc.subject, html: rc.html, filename: rc.filename, excelBase64: rc.excelBase64, reportData: undefined };
+      } else {
+        built = await generateTypedReport(supabase, c.env, tenantId, plantName, rType, customStartMs, customEndMs, shiftLabel, filterGuardId);
+      }
       if (body?.pdf === true) {
         const pdfBase64 = await buildServerReportPdf(c.env, tenantId, built.html);
         return c.json({ success: true, filename: built.filename, pdfBase64 });

@@ -34,7 +34,7 @@ const REPORT_TYPES: {
   {
     key: 'route_completion',
     title: 'Route Completion Report (Auto on Finish)',
-    subtitle: 'Sent immediately when a guard completes a route—includes route map, GPS logs, and only incidents logged by that guard during that route.',
+    subtitle: 'Sent immediately when a guard completes a route—includes route map, GPS logs, and only incidents logged by that guard during that route. Preview, PDF and Download show the most recent completed route in the selected dates (choose a guard to narrow it).',
     frequency: 'Instant upon route completion',
     badge: 'Guard-Isolated + Map',
     icon: CheckCircle2,
