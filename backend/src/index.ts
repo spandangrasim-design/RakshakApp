@@ -4323,11 +4323,12 @@ async function runDailyReports(env: Bindings) {
     const isSunday = localNow.getUTCDay() === 0;
     const isFirstOfMonth = localNow.getUTCDate() === 1;
 
-    if (curMinutes >= targetMinutes && curMinutes < targetMinutes + 30) {
+    // PHASE16_SCHEDULER_SAFE: 60-minute window = six 10-minute runs, one report per run (the covered period is anchored to the send time).
+    if (curMinutes >= targetMinutes && curMinutes < targetMinutes + 60) {
       let schedules: Record<string, { enabled: boolean; emails: string }> = {};
       try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
 
-      const typesToCheck: ReportCategory[] = ['individual', 'shift', 'daily', 'incident'];
+      const typesToCheck: ReportCategory[] = ['individual', 'incident', 'daily', 'shift']; // heaviest last
       if (isSunday) typesToCheck.push('weekly');
       if (isFirstOfMonth) typesToCheck.push('monthly');
 
@@ -4337,15 +4338,26 @@ async function runDailyReports(env: Bindings) {
         if (!rule || !rule.enabled) continue;
         const mail = await resolveMailGroups(supabase, t.id, rule);
         const recips = mail.to;
-        if (recips.length === 0) continue;
-
         const logKey = { tenant_id: t.id, guard_id: `AUTO_${rType.toUpperCase()}`, shift_name: `Scheduled ${rType.toUpperCase()} (${sendTime})`, report_date: todayStr };
-        const claim = await supabase.from('daily_report_log').insert([{ ...logKey, status: 'PENDING', recipients: mailLogText(mail) }]);
+        if (recips.length === 0) {
+          // Switched on but nobody to send to: say so in the log (the insert is ignored if today's row already exists).
+          try { await supabase.from('daily_report_log').insert([{ ...logKey, status: 'SKIPPED', error: 'No recipient saved for this report. Add an email or plant and press Save.' }]); } catch (_) {}
+          continue;
+        }
+        const claim = await supabase.from('daily_report_log').insert([{ ...logKey, status: 'PENDING', error: 'attempt 1', recipients: mailLogText(mail) }]);
         if (claim.error) {
-          const { data: existing } = await supabase.from('daily_report_log').select('status, created_at').match(logKey).maybeSingle();
+          const { data: existing } = await supabase.from('daily_report_log').select('status, created_at, error').match(logKey).maybeSingle();
           const stalePending = existing?.status === 'PENDING' && existing?.created_at && (nowMs - new Date(existing.created_at).getTime() > 5 * MIN_MS);
-          if (!existing || (existing.status !== 'FAILED' && !stalePending)) continue;
-          await supabase.from('daily_report_log').update({ status: 'PENDING', error: null, recipients: mailLogText(mail) }).match(logKey);
+          if (!existing) continue;
+          if (existing.status === 'FAILED' && /^Timed out/.test(String(existing.error || ''))) continue; // already given up on today
+          if (existing.status !== 'FAILED' && !stalePending) continue;
+          const attempts = existing.status === 'PENDING' ? (parseInt((String(existing.error || '').match(/^attempt (\d+)/) || [])[1], 10) || 1) : 0;
+          if (attempts >= 2) {
+            // Stopped twice while building/sending: give up for today so it cannot block the other reports.
+            await supabase.from('daily_report_log').update({ status: 'FAILED', error: 'Timed out twice: the worker was stopped while building this report. Use Send Now, or ask support to lighten the report.' }).match(logKey);
+            continue;
+          }
+          await supabase.from('daily_report_log').update({ status: 'PENDING', error: `attempt ${attempts + 1}`, recipients: mailLogText(mail) }).match(logKey);
         }
         budget--;
 
@@ -4371,6 +4383,7 @@ async function runDailyReports(env: Bindings) {
             recipients: mailLogText(mail),
           }).match(logKey);
         }
+        break; // one report per run: the next report is picked up by the next 10-minute run
       }
     }
   }
