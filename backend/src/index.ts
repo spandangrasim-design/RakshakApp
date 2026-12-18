@@ -2888,12 +2888,37 @@ app.post('/api/v1/rounds/renew-all', async (c) => {
 });
 
 // Runs that were left open for far too long are closed by the scheduler so the board never shows ghosts.
+// PHASE16_IDLE_AUTOCLOSE: closed 8 hours after the LAST ACTIVITY (latest scan or app ping), never earlier than 8 hours after the start.
+// Hard stop: 24 hours after the start, whatever the phone is doing.
+const IDLE_AUTOCLOSE_MS = 8 * 3600000;
+const HARD_AUTOCLOSE_MS = 24 * 3600000;
 async function closeStaleRuns(env: Bindings) {
   const supabase = getSupabase(env);
-  const cutoff = new Date(Date.now() - 8 * 3600000).toISOString();
-  await supabase.from('patrol_sessions')
-    .update({ status: 'ENDED_EARLY', end_time: new Date().toISOString(), ended_reason: 'AUTO_CLOSED', paused_at: null })
-    .in('status', ['ACTIVE', 'PAUSED']).lt('start_time', cutoff);
+  const nowMs = Date.now();
+  const startedBefore = new Date(nowMs - IDLE_AUTOCLOSE_MS).toISOString();
+  const { data: cands } = await supabase.from('patrol_sessions')
+    .select('id, round_id, guard_id, start_time, last_ping_at')
+    .in('status', ['ACTIVE', 'PAUSED']).lt('start_time', startedBefore).limit(25);
+  const t = (v: any) => (v ? new Date(v).getTime() : 0);
+  const toClose: string[] = [];
+  for (const s of cands || []) {
+    const startMs = t(s.start_time);
+    if (nowMs - startMs >= HARD_AUTOCLOSE_MS) { toClose.push(s.id); continue; }
+    let last = Math.max(startMs, t(s.last_ping_at));
+    const { data: cps } = await supabase.from('checkpoints').select('checkpoint_id').eq('round_id', s.round_id);
+    const ids = (cps || []).map((x: any) => x.checkpoint_id).filter(Boolean);
+    if (ids.length > 0) {
+      const { data: sc } = await supabase.from('scans').select('scan_time').eq('guard_id', s.guard_id)
+        .in('checkpoint_id', ids).gte('scan_time', s.start_time).order('scan_time', { ascending: false }).limit(1);
+      if (sc && sc[0]) last = Math.max(last, t(sc[0].scan_time));
+    }
+    if (nowMs - last >= IDLE_AUTOCLOSE_MS) toClose.push(s.id);
+  }
+  if (toClose.length > 0) {
+    await supabase.from('patrol_sessions')
+      .update({ status: 'ENDED_EARLY', end_time: new Date().toISOString(), ended_reason: 'AUTO_CLOSED', paused_at: null })
+      .in('id', toClose).in('status', ['ACTIVE', 'PAUSED']);
+  }
 }
 
 // =====================================================================
