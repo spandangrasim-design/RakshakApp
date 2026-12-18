@@ -98,3 +98,6 @@ rakshak_mobile/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegis
 **/ios/Flutter/flutter_export_environment.sh
 **/ios/Runner/GeneratedPluginRegistrant.*
 _phase0_backup/
+
+# Gradle build caches
+**/android/.gradle/
