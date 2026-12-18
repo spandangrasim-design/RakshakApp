@@ -564,12 +564,13 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
       .map((item) => item.trim())
       .filter(Boolean)
       .map((item) => {
-        const [latS, lngS, driftS, qrIdxS] = item.split(',');
+        const [latS, lngS, driftS, qrIdxS, colS] = item.split(',');
         return {
           lat: Number(latS),
           lng: Number(lngS),
           drift: driftS != null ? Number(driftS) : 0,
           qrIdx: qrIdxS != null ? Number(qrIdxS) : -1,
+          color: /^[0-9a-f]{6}$/i.test(colS || '') ? '#' + colS : '',
         };
       })
       .filter((p) => !Number.isNaN(p.lat) && !Number.isNaN(p.lng) && p.lat !== 0 && p.lng !== 0);
@@ -684,10 +685,13 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
   const capMarkers = capPts.map((p, idx) => {
     const x = toX(p.lng), y = toY(p.lat);
     const far = p.drift > 50;
-    const fill = far ? '#dc2626' : '#2563eb';
+    const fill = p.color || (far ? '#dc2626' : '#2563eb');
+    const tag = capPts.length > 1 && idx === 0 ? ' START' : capPts.length > 1 && idx === capPts.length - 1 ? ' END' : '';
+    const labelTxt = `Cap #${idx + 1}${tag}${p.color && far ? ' !' : ''}`;
+    const lw = Math.max(46, labelTxt.length * 5.4 + 10);
     return `<g transform="translate(${x},${y})">
-      <rect x="-23" y="-33" width="46" height="18" rx="5" fill="${fill}" stroke="#ffffff" stroke-width="2"/>
-      <text y="-21" text-anchor="middle" fill="#ffffff" font-family="Arial,sans-serif" font-size="9" font-weight="bold">Cap #${idx + 1}</text>
+      <rect x="${-lw / 2}" y="-33" width="${lw}" height="18" rx="5" fill="${fill}" stroke="${p.color && far ? '#f59e0b' : '#ffffff'}" stroke-width="2"/>
+      <text y="-21" text-anchor="middle" fill="#ffffff" font-family="Arial,sans-serif" font-size="9" font-weight="bold">${labelTxt}</text>
       <circle r="5" fill="${fill}" stroke="#ffffff" stroke-width="2"/>
     </g>`;
   }).join('');
@@ -697,7 +701,7 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
     ${tileImages}
     ${geofenceRings}
     ${qrPts.length > 1 ? `<polyline fill="none" stroke="#059669" stroke-width="2.5" stroke-dasharray="6,4" points="${qrPolyline}" />` : ''}
-    ${capPts.length > 1 ? `<polyline fill="none" stroke="#2563eb" stroke-width="2.5" points="${capPolyline}" />` : ''}
+    ${(() => { const g = new Map<string, string[]>(); capPts.forEach((p) => { const k = p.color || '#2563eb'; g.set(k, [...(g.get(k) || []), `${toX(p.lng)},${toY(p.lat)}`]); }); return [...g.entries()].filter(([, pts]) => pts.length > 1).map(([k, pts]) => `<polyline fill="none" stroke="${k}" stroke-width="2.5" points="${pts.join(' ')}" />`).join(''); })()}
     ${driftLines.join('')}
     ${qrMarkers}
     ${capMarkers}
@@ -2631,11 +2635,48 @@ async function dispatchRouteCompletionReport(
     const cellHead = 'padding:8px 10px;background:#f8fafc;font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;border-bottom:1px solid #e2e8f0;text-align:left;';
     const cellRow = 'padding:8px 10px;font-size:12px;color:#1e293b;border-bottom:1px solid #f1f5f9;vertical-align:middle;';
 
-    const scanForCheckpoint = (id: any) => {
-      const matches = scans.filter(sc => String(sc.checkpoint_id) === String(id) && (!sc.session_id || String(sc.session_id) === String(session.id)));
-      return matches.find(sc => sc.is_verified === true) || matches[0];
+    // PHASE17_REPORTS: Route Completed report
+    const rcRows = checkpoints.map((cp: any) => {
+      const matches = scans.filter((sc: any) => String(sc.checkpoint_id) === String(cp.checkpoint_id) && (!sc.session_id || String(sc.session_id) === String(session.id)));
+      const classed = matches.map((sc: any) => ({ sc, cls: classifyReportScan(sc, cp) }));
+      const pick = classed.find((x: any) => x.cls.verified) || classed[0] || null;
+      return { cp, sc: pick ? pick.sc : null, cls: pick ? pick.cls : classifyReportScan(null, cp) };
+    });
+    const rcScanned = rcRows.filter((x: any) => x.sc).sort((a: any, b: any) => Date.parse(a.sc.scan_time) - Date.parse(b.sc.scan_time));
+    const rcMissed = rcRows.filter((x: any) => !x.sc);
+    const verifiedCheckpointCount = rcRows.filter((x: any) => x.cls.verified).length;
+    const farCount = rcRows.filter((x: any) => x.cls.verified && x.cls.far).length;
+    const rcStatus = reportStatusInfo('COMPLETED', checkpoints.length, verifiedCheckpointCount, farCount);
+    const rcPct = checkpoints.length ? `${(100 * verifiedCheckpointCount / checkpoints.length).toFixed(1)}%` : 'N/A';
+    const rcStartCp = rcScanned[0]?.cp, rcEndCp = rcScanned[rcScanned.length - 1]?.cp;
+    const rcLoc = (cp: any) => cp ? `${cp.name || ''}${cp.lat ? ` (${Number(cp.lat).toFixed(5)}, ${Number(cp.lng).toFixed(5)})` : ''}` : '—';
+    const rcTd = (t: any, extra = '', attrs = '') => `<td ${attrs} style="${cellRow}${extra}">${esc(t)}</td>`;
+    const rcTh = (t: string) => `<th style="${cellHead}">${esc(t)}</th>`;
+    const rcMark = (m: 'ok' | 'warn' | 'no', bg?: string) => `<td data-mark="${m}"${bg ? ` data-bg="${bg}"` : ''} style="${cellRow}${bg ? 'background:' + bg + ';' : ''}font-weight:700;">${reportMarkText(m)}</td>`;
+    const rcDetailHtml = `<table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;margin-bottom:16px;"><thead><tr>${['Guard name', 'Patrol route', 'Patrol start – end', 'Start location', 'End location', 'Expected CP', 'Verified CP', 'Comp. %'].map(rcTh).join('')}</tr></thead><tbody><tr>${rcTd(guardDisplay)}${rcTd(roundName)}${rcTd(`${startHM} – ${endHM}`)}${rcTd(rcLoc(rcStartCp))}${rcTd(rcLoc(rcEndCp))}${rcTd(checkpoints.length)}${rcTd(verifiedCheckpointCount)}${rcTd(rcPct)}</tr></tbody></table>`;
+    const rcLogRow = (x: any) => {
+      const { cp, sc, cls } = x;
+      const m: 'ok' | 'warn' | 'no' = !sc || !cls.verified ? 'no' : cls.far ? 'warn' : 'ok';
+      const bg = !sc ? '#fee2e2' : m === 'warn' ? '#fef9c3' : m === 'no' ? '#fee2e2' : undefined;
+      const qrLink = cp.lat ? `https://www.google.com/maps?q=${cp.lat},${cp.lng}` : '#';
+      const capLink = cls.gLat != null ? `https://www.google.com/maps?q=${cls.gLat},${cls.gLng}` : qrLink;
+      const geo = !sc ? 'Missed: no scan' : cls.drift == null ? 'No GPS data' : cls.far ? `⚠ OVER ${REPORT_GEOFENCE_M} m` : `ON-SITE (${REPORT_GEOFENCE_M} m or less)`;
+      return `<tr${bg ? ` data-bg="${bg}"` : ''}>
+        <td style="${cellRow}font-size:11px;">${sc?.scan_time ? esc(localHM(env, new Date(sc.scan_time).getTime())) : '—'}</td>
+        <td style="${cellRow}font-weight:700;">${esc(cp.name || cp.checkpoint_id)}</td>
+        ${rcMark(m, bg)}
+        <td style="${cellRow}font-family:monospace;font-size:11px;">${cp.lat ? `<a href="${qrLink}" target="_blank" style="color:#059669;text-decoration:none;">${Number(cp.lat).toFixed(5)}, ${Number(cp.lng).toFixed(5)} ↗</a>` : '—'}</td>
+        <td style="${cellRow}font-family:monospace;font-size:11px;">${cls.gLat != null ? `<a href="${capLink}" target="_blank" style="color:#2563eb;text-decoration:none;">${Number(cls.gLat).toFixed(5)}, ${Number(cls.gLng).toFixed(5)} ↗</a>` : '—'}</td>
+        <td style="${cellRow}font-weight:700;">${cls.drift != null ? cls.drift.toFixed(1) + ' m' : '—'}</td>
+        <td style="${cellRow}font-weight:700;color:${!sc ? '#991b1b' : cls.far ? '#92400e' : '#166534'};">${esc(geo)}</td>
+      </tr>`;
     };
-    const verifiedCheckpointCount = checkpoints.filter(cp => scanForCheckpoint(cp.checkpoint_id)?.is_verified === true).length;
+    const rcLogHtml = `<h3 style="margin:0 0 8px;font-size:14px;color:#0f172a;">Checkpoint GPS Verification &amp; Geofence Log</h3>
+          <table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;margin-bottom:16px;">
+            <thead><tr>${['Time', 'Checkpoint', 'Verified', 'Expected QR GPS', 'Guard capture GPS', 'Drift', 'Geofence'].map(rcTh).join('')}</tr></thead>
+            <tbody>${[...rcScanned, ...rcMissed].map(rcLogRow).join('')}</tbody>
+          </table>
+          <p style="font-size:11px;color:#475569;margin:0 0 14px;">Verified = valid QR scan with the guard's GPS captured. Stops scanned more than ${REPORT_GEOFENCE_M} m from the QR point stay verified but are highlighted yellow. Stops with no scan are highlighted red.</p>`;
     const subject = `[${plantName}] Route Completed: ${roundName} · ${guardDisplay} · ${dateStr}`;
     const html = `
       <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;max-width:760px;margin:0 auto;padding:20px;background:#f1f5f9;color:#0f172a;">
@@ -2653,9 +2694,9 @@ async function dispatchRouteCompletionReport(
         <div style="background:#ffffff;padding:22px 24px;border:1px solid #e2e8f0;border-top:none;border-radius:0 0 12px 12px;">
           <table style="width:100%;border-collapse:collapse;margin-bottom:18px;">
             <tr>
-              <td style="padding:12px;background:#f0fdf4;border:1px solid #bbf7d0;text-align:center;width:25%;">
-                <div style="font-size:10px;color:#166534;font-weight:700;text-transform:uppercase;">Route Status</div>
-                <div style="font-size:16px;font-weight:800;color:#15803d;margin-top:2px;">COMPLETED</div>
+              <td data-bg="${rcStatus.bg}" data-fg="${rcStatus.fg}" style="padding:12px;background:${rcStatus.bg};border:1px solid #e2e8f0;text-align:center;width:25%;">
+                <div style="font-size:10px;color:${rcStatus.fg};font-weight:700;text-transform:uppercase;">Route Status</div>
+                <div style="font-size:16px;font-weight:800;color:${rcStatus.fg};margin-top:2px;">${esc(rcStatus.label)}</div>
               </td>
               <td style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;text-align:center;width:25%;">
                 <div style="font-size:10px;color:#64748b;font-weight:700;text-transform:uppercase;">Checkpoints</div>
@@ -2672,49 +2713,8 @@ async function dispatchRouteCompletionReport(
             </tr>
           </table>
 
-          <h3 style="margin:0 0 8px;font-size:14px;color:#0f172a;">Checkpoint GPS Verification &amp; Geofence Log</h3>
-          <table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;margin-bottom:16px;">
-            <thead><tr>
-              <th style="${cellHead}">Time</th>
-              <th style="${cellHead}">Checkpoint</th>
-              <th style="${cellHead}">Verified</th>
-              <th style="${cellHead}">Not Verified</th>
-              <th style="${cellHead}">Expected QR GPS</th>
-              <th style="${cellHead}">Guard Capture GPS</th>
-              <th style="${cellHead}">Drift</th>
-              <th style="${cellHead}">Geofence</th>
-            </tr></thead>
-            <tbody>
-              ${checkpoints.map((cp) => {
-                const sc = scanForCheckpoint(cp.checkpoint_id);
-                const gLat = sc ? (sc.guard_lat ?? sc.guard_latitude ?? sc.latitude ?? sc.lat) : null;
-                const gLng = sc ? (sc.guard_lng ?? sc.guard_longitude ?? sc.longitude ?? sc.lng) : null;
-                const driftVal = sc?.distance_meters != null ? Number(sc.distance_meters) : null;
-                const inZone = driftVal != null && driftVal <= 50;
-                const qrLink = cp.lat ? `https://www.google.com/maps?q=${cp.lat},${cp.lng}` : '#';
-                const capLink = gLat != null ? `https://www.google.com/maps?q=${gLat},${gLng}` : qrLink;
-                return `<tr>
-                  <td style="${cellRow}font-size:11px;">${sc?.scan_time ? esc(localHM(env, new Date(sc.scan_time).getTime())) : '—'}</td>
-                  <td style="${cellRow}font-weight:700;">${esc(cp.name || cp.checkpoint_id)}</td>
-                  <td style="${cellRow}color:#15803d;">${sc?.is_verified === true ? '✓ Yes' : '—'}</td>
-                  <td style="${cellRow}color:#b91c1c;">${sc?.is_verified === true ? '—' : '✗ Yes'}</td>
-                  <td style="${cellRow}font-family:monospace;font-size:11px;">
-                    ${cp.lat ? `<a href="${qrLink}" target="_blank" style="color:#059669;text-decoration:none;">${Number(cp.lat).toFixed(5)}, ${Number(cp.lng).toFixed(5)} ↗</a>` : '—'}
-                  </td>
-                  <td style="${cellRow}font-family:monospace;font-size:11px;">
-                    ${gLat != null ? `<a href="${capLink}" target="_blank" style="color:#2563eb;text-decoration:none;">${Number(gLat).toFixed(5)}, ${Number(gLng).toFixed(5)} ↗</a>` : '—'}
-                  </td>
-                  <td style="${cellRow}font-weight:700;">${driftVal != null ? driftVal.toFixed(1) + 'm' : '—'}</td>
-                  <td style="${cellRow}">
-                    <span style="display:inline-block;padding:2px 7px;border-radius:999px;font-size:10px;font-weight:700;background:${inZone ? '#dcfce7' : '#fee2e2'};color:${inZone ? '#166534' : '#991b1b'};">
-                      ${driftVal == null ? 'No GPS data' : inZone ? '✔ ON-SITE (≤50m)' : '⚠ DRIFT (>50m)'}
-                    </span>
-                  </td>
-                </tr>`;
-              }).join('')}
-            </tbody>
-          </table>
-
+          ${rcDetailHtml}
+          ${rcLogHtml}
           ${mapHtml}
 
           <h3 style="margin:18px 0 8px;font-size:14px;color:#0f172a;">Incidents Reported During This Route (${esc(guard.full_name)})</h3>
@@ -2768,14 +2768,15 @@ async function dispatchRouteCompletionReport(
     }]), 'Route Summary');
 
     const checkpointSheetRows = checkpoints.map((cp, idx) => {
-      const sc = scanForCheckpoint(cp.checkpoint_id);
+      const rcRow = rcRows.find((x: any) => String(x.cp.checkpoint_id) === String(cp.checkpoint_id));
+      const sc = rcRow ? rcRow.sc : null;
       const gLat = sc ? (sc.guard_lat ?? sc.guard_latitude ?? sc.latitude ?? sc.lat) : null;
       const gLng = sc ? (sc.guard_lng ?? sc.guard_longitude ?? sc.longitude ?? sc.lng) : null;
       return {
         '#': idx + 1,
         'Checkpoint': cp.name || cp.checkpoint_id,
-        'Verified': sc?.is_verified === true ? 'Yes' : '',
-        'Not Verified': sc?.is_verified === true ? '' : 'Yes',
+        'Verified': rcRow?.cls.verified ? (rcRow.cls.far ? 'Yes (over 50 m)' : 'Yes') : '',
+        'Not Verified': rcRow?.cls.verified ? '' : 'Yes',
         'Scan Time': sc?.scan_time ? new Date(sc.scan_time).toLocaleString() : 'Not scanned',
         'Expected Lat': cp.lat ?? '—',
         'Expected Lng': cp.lng ?? '—',
@@ -2886,6 +2887,49 @@ app.post('/api/v1/rounds/renew-all', async (c) => {
     return c.json({ success: false, message: errMsg(error) }, 500);
   }
 });
+
+// PHASE17_REPORTS: shared helpers for the Daily Consolidated Report and the Route Completed report.
+// A scan that is stored (the server already refused forged QR codes and far-away guards) with guard GPS captured counts as VERIFIED.
+// Scans more than REPORT_GEOFENCE_M from the QR point stay verified but are highlighted.
+const REPORT_GEOFENCE_M = 50;
+const REPORT_GUARD_COLORS = ['#2563eb', '#ea580c', '#9333ea', '#0d9488', '#db2777', '#ca8a04', '#475569', '#16a34a', '#dc2626', '#0891b2'];
+const reportGuardOrder = (sessions: any[], scans: any[]): string[] => [...new Set([...(sessions || []).map((x: any) => String(x.guard_id)), ...(scans || []).map((x: any) => String(x.guard_id))])].sort();
+const REPORT_BAR_COLORS: Record<string, string> = { done: '#16a34a', review: '#d97706', early: '#dc2626', open: '#2563eb' };
+const reportBarHtml = (pct: number, color: string) => `<div style="height:5px;background:#e2e8f0;border-radius:3px;margin-top:4px;"><div style="width:${Math.max(0, Math.min(100, Math.round(pct)))}%;height:5px;background:${color};border-radius:3px;"></div></div>`;
+const reportGuardColor = (order: string[], guardId: any): string => REPORT_GUARD_COLORS[Math.max(0, order.indexOf(String(guardId))) % REPORT_GUARD_COLORS.length];
+function classifyReportScan(sc: any, cp: any): { verified: boolean; far: boolean; drift: number | null; gLat: number | null; gLng: number | null } {
+  if (!sc) return { verified: false, far: false, drift: null, gLat: null, gLng: null };
+  const latRaw = sc.guard_lat ?? sc.guard_latitude ?? sc.latitude ?? sc.lat;
+  const lngRaw = sc.guard_lng ?? sc.guard_longitude ?? sc.longitude ?? sc.lng;
+  const gLat = Number(latRaw), gLng = Number(lngRaw);
+  const hasGps = latRaw != null && lngRaw != null && Number.isFinite(gLat) && Number.isFinite(gLng) && !(gLat === 0 && gLng === 0);
+  let drift: number | null = sc.distance_meters != null && Number.isFinite(Number(sc.distance_meters)) ? Number(sc.distance_meters) : null;
+  const cLat = cp ? parseFloat(String(cp.lat)) : NaN, cLng = cp ? parseFloat(String(cp.lng)) : NaN;
+  if (drift == null && hasGps && Number.isFinite(cLat) && Number.isFinite(cLng)) drift = distanceMeters(gLat, gLng, cLat, cLng);
+  return { verified: hasGps || drift != null, far: (drift ?? 0) > REPORT_GEOFENCE_M, drift, gLat: hasGps ? gLat : null, gLng: hasGps ? gLng : null };
+}
+// colours: green = completed, yellow = completed but needs a look (some stops over 50 m, or some missed), red = ended early, blue = still running
+function reportStatusInfo(raw: string, expected: number, verified: number, far: number): { label: string; bg: string; fg: string; kind: 'done' | 'review' | 'early' | 'open' } {
+  const st = String(raw || '').toUpperCase();
+  if (st === 'COMPLETED') {
+    if (verified >= expected && far === 0) return { label: 'COMPLETED', bg: '#dcfce7', fg: '#166534', kind: 'done' };
+    if (verified >= expected) return { label: 'COMPLETED · GPS REVIEW', bg: '#fef3c7', fg: '#92400e', kind: 'review' };
+    return { label: 'COMPLETED · CHECK', bg: '#fef3c7', fg: '#92400e', kind: 'review' };
+  }
+  if (st === 'ACTIVE') return { label: 'IN PROGRESS', bg: '#dbeafe', fg: '#1e40af', kind: 'open' };
+  if (st === 'PAUSED') return { label: 'PAUSED', bg: '#dbeafe', fg: '#1e40af', kind: 'open' };
+  return { label: 'ENDED EARLY', bg: '#fee2e2', fg: '#991b1b', kind: 'early' };
+}
+function reportEndReasonText(s: any): string {
+  const reason = String(s?.ended_reason || ''), note = String(s?.ended_note || '').trim();
+  if (reason === 'AUTO_CLOSED') return 'Not ended by the guard: closed automatically';
+  if (/^Handed over to /i.test(note)) return note;
+  if (!reason) return 'Not ended in the app';
+  const label = (REASON_LABEL as Record<string, string>)[reason] || reason;
+  return note ? `${label}: ${note}` : label;
+}
+const isReportScanVerified = (s: any): boolean => s?.is_verified === true || classifyReportScan(s, null).verified;
+const reportMarkText = (m: 'ok' | 'warn' | 'no') => (m === 'ok' ? '✅' : m === 'warn' ? '✅ ⚠' : '❌');
 
 // Runs that were left open for far too long are closed by the scheduler so the board never shows ghosts.
 // PHASE16_IDLE_AUTOCLOSE: closed 8 hours after the LAST ACTIVITY (latest scan or app ping), never earlier than 8 hours after the start.
@@ -3729,10 +3773,11 @@ function buildSingleRouteSectionHtml(
   scans: any[],
   cpById: Map<string, any>,
   guardById: Map<string, any>,
-  apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev'
+  apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev',
+  guardOrder: string[] = []
 ): string {
   const qrPts: { lat: number; lng: number; id: string; name: string }[] = [];
-  const scanPts: { lat: number; lng: number; drift?: number; qrIdx: number }[] = [];
+  const scanPts: { lat: number; lng: number; drift?: number; qrIdx: number; color: string }[] = [];
 
   checkpoints.forEach((cp, idx) => {
     const lat = Number(cp.lat ?? cp.latitude);
@@ -3757,6 +3802,7 @@ function buildSingleRouteSectionHtml(
         lng,
         drift: sc.distance_meters != null ? Number(sc.distance_meters) : undefined,
         qrIdx: matchedIdx,
+        color: reportGuardColor(guardOrder, sc.guard_id),
       });
     }
   });
@@ -3782,7 +3828,7 @@ function buildSingleRouteSectionHtml(
     else if (spanDeg > 0.004) zoom = 16;
 
     const qrParam = qrPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`).join(';');
-    const capParam = scanPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)},${Math.round(p.drift ?? 0)},${p.qrIdx}`).join(';');
+    const capParam = scanPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)},${Math.round(p.drift ?? 0)},${p.qrIdx},${p.color.replace('#', '')}`).join(';');
     const compositeMapUrl = `${apiOrigin}/api/v1/public/route-map.svg?qr=${encodeURIComponent(qrParam)}&cap=${encodeURIComponent(capParam)}&z=${zoom}`;
     gmapsRouteUrl = `https://www.google.com/maps/search/?api=1&query=${centerLat.toFixed(6)},${centerLng.toFixed(6)}`;
     mapImgHtml = `<img src="${compositeMapUrl}" width="660" height="250" alt="Route Map - ${esc(routeName)}" style="width:100%;max-width:660px;height:auto;border-radius:8px;border:1px solid #cbd5e1;display:block;margin:0 auto;" />`;
@@ -3876,7 +3922,7 @@ function buildStaticRouteMapSvg(
     );
 
     if (rCps.length > 0 || rScans.length > 0) {
-      sections.push(buildSingleRouteSectionHtml(idx + 1, rName, rCps, rScans, cpById, guardById, apiOrigin));
+      sections.push(buildSingleRouteSectionHtml(idx + 1, rName, rCps, rScans, cpById, guardById, apiOrigin, reportGuardOrder(sessions, scans)));
     }
   });
 
@@ -3929,7 +3975,7 @@ async function generateTypedReport(
     supabase.from('guards').select('*').eq('tenant_id', tenantId),
     supabase.from('rounds').select('id, name').eq('tenant_id', tenantId),
     supabase.from('checkpoints').select('checkpoint_id, round_id, name, lat, lng, sequence_order').eq('tenant_id', tenantId).order('sequence_order', { ascending: true }),
-    supabase.from('patrol_sessions').select('id, guard_id, round_id, status, completed_route, start_time, end_time, paused_seconds')
+    supabase.from('patrol_sessions').select('id, guard_id, round_id, status, completed_route, start_time, end_time, paused_seconds, ended_reason, ended_note')
       .eq('tenant_id', tenantId)
       .in('status', ['ACTIVE', 'PAUSED', 'COMPLETED', 'ENDED', 'ENDED_EARLY'])
       .gte('start_time', startISO).lte('start_time', endISO)
@@ -3959,9 +4005,9 @@ async function generateTypedReport(
 
   const TITLES: Record<ReportCategory, string> = {
     route_completion: 'Route Completion & Guard-Isolated Incident Report',
-    individual: 'Individual Guard Patrol Performance Report',
+    individual: 'Daily Consolidated Report',
     shift: `Shift-Wise Patrol & Route Map Report${shiftLabel ? ' (' + shiftLabel + ')' : ''}`,
-    daily: 'Daily Consolidated Security & Patrol Digest',
+    daily: 'Daily Consolidated Report',
     weekly: 'Weekly Executive Security & Compliance Summary',
     monthly: 'Monthly Security Operations & Audit Report',
     incident: 'Security & Safety Incident Exception Report',
@@ -3976,7 +4022,7 @@ async function generateTypedReport(
     const gScans = scans.filter((s) => String(s.guard_id) === gId);
     const gInc = incidents.filter((i) => String(i.guard_id) === gId);
     const completed = gSessions.filter((s) => s.completed_route || s.status === 'COMPLETED').length;
-    const verified = gScans.filter((s) => s.is_verified).length;
+    const verified = gScans.filter((s) => isReportScanVerified(s)).length;
     const avgDrift = gScans.length > 0
       ? (gScans.reduce((acc, x) => acc + (Number(x.distance_meters) || 0), 0) / gScans.length).toFixed(1)
       : '0.0';
@@ -4024,38 +4070,101 @@ async function generateTypedReport(
     return String(s.status || 'ACTIVE').toUpperCase();
   };
 
-  // Phase 23: count each expected checkpoint once per recorded patrol run.
+  // PHASE17_REPORTS: Daily Consolidated Report
   const summaryTables: { title: string; headers: string[]; rows: (string | number)[][] }[] = [];
-  if (reportType === 'individual') {
+  let summaryHtml = '';
+  if (reportType === 'individual' || reportType === 'daily') {
     for (const result of [guardsRes, roundsRes, cpsRes, sessionsRes, scansRes, incRes]) {
       if (result.error) throw new Error('Unable to load patrol summary data');
     }
-    const runs = sessions.map(run => ({ run, expected: new Set(checkpoints.filter(cp => String(cp.round_id) === String(run.round_id)).map(cp => String(cp.checkpoint_id))), verified: new Set<string>() }));
+    const guardOrder = reportGuardOrder(sessions, scans);
+    const gName = (id: any) => guardById.get(String(id))?.full_name || 'Guard';
+    const dayHM = (ms: number, refMs: number) => (localDate(env, ms) === localDate(env, refMs) ? '' : localDate(env, ms).slice(5) + ' ') + localHM(env, ms);
+    const runs = sessions.slice().sort((a: any, b: any) => Date.parse(a.start_time) - Date.parse(b.start_time)).map((run: any) => {
+      const cps = checkpoints.filter((cp: any) => String(cp.round_id) === String(run.round_id));
+      return { run, cps, expected: new Set(cps.map((cp: any) => String(cp.checkpoint_id))), scans: [] as any[] };
+    });
     for (const scan of scans) {
-      if (scan.is_verified !== true) continue;
       const time = Date.parse(scan.scan_time);
-      const candidates = runs.filter(r => String(r.run.guard_id) === String(scan.guard_id) && r.expected.has(String(scan.checkpoint_id)) && (scan.session_id ? String(scan.session_id) === String(r.run.id) : time >= Date.parse(r.run.start_time) - 120000 && time <= (r.run.end_time ? Date.parse(r.run.end_time) : nowMs)));
-      if (candidates.length === 1) candidates[0].verified.add(String(scan.checkpoint_id));
+      const candidates = runs.filter((r: any) => String(r.run.guard_id) === String(scan.guard_id) && r.expected.has(String(scan.checkpoint_id)) && (scan.session_id ? String(scan.session_id) === String(r.run.id) : time >= Date.parse(r.run.start_time) - 120000 && time <= (r.run.end_time ? Date.parse(r.run.end_time) : nowMs)));
+      if (candidates.length >= 1) candidates[candidates.length - 1].scans.push(scan);
     }
-    const expected = runs.reduce((n,r) => n+r.expected.size,0);
-    const verified = runs.reduce((n,r) => n+r.verified.size,0);
-    const pct = (v:number,e:number) => e ? `${(100*v/e).toFixed(1)}%` : 'N/A';
-    const complete = runs.filter(r => formatSessionStatus(r.run) === 'COMPLETED').length;
-    const early = runs.filter(r => formatSessionStatus(r.run) === 'ENDED_EARLY').length;
-    summaryTables.push({title:'Executive Summary Dashboard',headers:['Parameter','Result'],rows:[['Total Recorded Patrol Runs',runs.length],['Routes Completed',complete],['Routes Ended Early',early],['Other Run Statuses',runs.length-complete-early],['Total Expected Checkpoints',expected],['Verified Checkpoints',verified],['Missed Checkpoints',expected-verified],['Verification %',pct(verified,expected)],['Total Incidents Reported',incidents.length]]});
-    const grouped = new Map<string,{name:string; status:string; expected:number; verified:number}>();
-    for (const r of runs) {
-      const status = formatSessionStatus(r.run); const key = JSON.stringify([r.run.round_id,status]);
-      const g = grouped.get(key) || {name:roundById.get(String(r.run.round_id))?.name || 'Patrol Route',status,expected:0,verified:0};
-      g.expected += r.expected.size; g.verified += r.verified.size; grouped.set(key,g);
-    }
-    summaryTables.push({title:'Route Compliance Summary',headers:['Route','Status','Expected CP','Verified CP','Missed CP','Compliance %'],rows:[...grouped.values()].map(g=>[g.name,g.status,g.expected,g.verified,g.expected-g.verified,pct(g.verified,g.expected)])});
-    summaryTables.push({title:'Route Completion Status',headers:['Guard','Route','Status'],rows:runs.map(r=>[guardById.get(String(r.run.guard_id))?.full_name || 'Guard',roundById.get(String(r.run.round_id))?.name || 'Patrol Route',formatSessionStatus(r.run)])});
-    const last = new Map<string,any>(); const counts = new Map<string,number>();
-    for (const scan of scans) if (scan.is_verified === true) { const id=String(scan.checkpoint_id); counts.set(id,(counts.get(id)||0)+1); if (!last.has(id) || Date.parse(scan.scan_time)>Date.parse(last.get(id).scan_time)) last.set(id,scan); }
-    summaryTables.push({title:'Last Checkpoint Scan Status (Report Window)',headers:['Checkpoint','Verified Scan Count','Last Scan Date & Time','Scanned By'],rows:checkpoints.map(cp=>{const id=String(cp.checkpoint_id);const sc=last.get(id);return [cp.name || id,counts.get(id)||0,sc ? `${localDate(env,Date.parse(sc.scan_time))} ${localHM(env,Date.parse(sc.scan_time))}` : 'No verified scan in window',sc ? guardById.get(String(sc.guard_id))?.full_name || 'Guard' : '—'];})});
+    const info = runs.map((r: any) => {
+      const sorted = r.scans.slice().sort((a: any, b: any) => Date.parse(a.scan_time) - Date.parse(b.scan_time));
+      const best = new Map<string, { sc: any; cls: ReturnType<typeof classifyReportScan> }>();
+      for (const sc of sorted) {
+        const id = String(sc.checkpoint_id); const cls = classifyReportScan(sc, cpById.get(id));
+        const cur = best.get(id);
+        if (!cur || (!cur.cls.verified && cls.verified)) best.set(id, { sc, cls });
+      }
+      const verifiedIds = new Set([...best.entries()].filter(([, v]) => v.cls.verified).map(([k]) => k));
+      const farNames = r.cps.filter((cp: any) => best.get(String(cp.checkpoint_id))?.cls.verified && best.get(String(cp.checkpoint_id))?.cls.far).map((cp: any) => cp.name);
+      const missedNames = r.cps.filter((cp: any) => !verifiedIds.has(String(cp.checkpoint_id))).map((cp: any) => cp.name);
+      const status = reportStatusInfo(formatSessionStatus(r.run), r.expected.size, verifiedIds.size, farNames.length);
+      const first = sorted[0], last = sorted[sorted.length - 1];
+      const startMs = Date.parse(r.run.start_time), endMs = r.run.end_time ? Date.parse(r.run.end_time) : null;
+      let remarks = '—';
+      if (status.kind === 'early') remarks = `${reportEndReasonText(r.run)} · ${verifiedIds.size}/${r.expected.size} stops done`;
+      else if (status.kind === 'open') remarks = `Still open · ${verifiedIds.size}/${r.expected.size} stops done`;
+      else if (farNames.length > 0) remarks = `${farNames.length} stop(s) scanned more than ${REPORT_GEOFENCE_M} m from the QR point: ${farNames.join(', ')}`;
+      else if (missedNames.length > 0) remarks = `Not scanned: ${missedNames.join(', ')}`;
+      return {
+        r, status, verified: verifiedIds.size, far: farNames.length, missed: missedNames.length, expected: r.expected.size, remarks,
+        guard: gName(r.run.guard_id), route: roundById.get(String(r.run.round_id))?.name || 'Patrol Route',
+        color: reportGuardColor(guardOrder, r.run.guard_id),
+        span: `${dayHM(startMs, startMs)} – ${endMs ? dayHM(endMs, startMs) : 'open'}`,
+        loc: first ? `${cpById.get(String(first.checkpoint_id))?.name || '—'} to ${cpById.get(String(last.checkpoint_id))?.name || '—'}` : 'No scans',
+      };
+    });
+    const expectedTotal = info.reduce((n: number, x: any) => n + x.expected, 0);
+    const verifiedTotal = info.reduce((n: number, x: any) => n + x.verified, 0);
+    const pct = (v: number, e: number) => (e ? `${(100 * v / e).toFixed(1)}%` : 'N/A');
+    const nDone = info.filter((x: any) => x.status.kind === 'done').length;
+    const nReview = info.filter((x: any) => x.status.kind === 'review').length;
+    const nEarly = info.filter((x: any) => x.status.kind === 'early').length;
+    const nOpen = info.filter((x: any) => x.status.kind === 'open').length;
+    const th = (t: string) => `<th style="${cellHead}">${esc(t)}</th>`;
+    const td = (t: any, extra = '', attrs = '') => `<td ${attrs} style="${cellRow}${extra}">${esc(t)}</td>`;
+    const colorCell = (label: string, bg: string, fg: string) => `<td data-bg="${bg}" data-fg="${fg}" style="${cellRow}background:${bg};color:${fg};font-weight:700;">${esc(label)}</td>`;
+    const markCell = (m: 'ok' | 'warn' | 'no', bg?: string) => `<td data-mark="${m}"${bg ? ` data-bg="${bg}"` : ''} style="${cellRow}${bg ? 'background:' + bg + ';' : ''}font-weight:700;">${reportMarkText(m)}</td>`;
+
+    summaryTables.push({ title: 'Executive Summary', headers: ['Total Runs', 'Completed', 'Completed (GPS review)', 'Ended Early', 'In Progress', 'Expected CP', 'Verified CP', 'Missed CP', 'Verification %'], rows: [[info.length, nDone, nReview, nEarly, nOpen, expectedTotal, verifiedTotal, expectedTotal - verifiedTotal, pct(verifiedTotal, expectedTotal)]] });
+    summaryTables.push({ title: 'Route Compliance & Completion', headers: ['Guard', 'Route', 'Start - End', 'Start / End Location', 'Expected', 'Verified', 'Status', 'Compliance %', 'Remarks'], rows: info.map((x: any) => [x.guard, x.route, x.span, x.loc, x.expected, x.verified, x.status.label, pct(x.verified, x.expected), x.remarks]) });
+
+    summaryHtml += `<h3 style="font-size:14px;color:#23399d;">1. Executive Summary</h3><table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><thead><tr>${['Total Runs', 'Completed', 'GPS Review', 'Ended Early', 'In Progress', 'Expected CP', 'Verified CP', 'Missed CP', 'Verified %'].map(th).join('')}</tr></thead><tbody><tr>${[info.length, nDone, nReview, nEarly, nOpen, expectedTotal, verifiedTotal, expectedTotal - verifiedTotal, pct(verifiedTotal, expectedTotal)].map((v) => td(v)).join('')}</tr></tbody></table>`;
+    summaryHtml += `<p style="font-size:11px;color:#475569;margin:0 0 8px;">Status colours: green = completed, yellow = completed but needs a look (a stop scanned more than ${REPORT_GEOFENCE_M} m from its QR point, or a stop missed), red = ended early, blue = still running. Each guard has one colour.</p>`;
+    summaryHtml += `<h3 style="font-size:14px;color:#23399d;">2. Route Compliance &amp; Completion</h3><table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><thead><tr>${['Guard', 'Route', 'Start – End', 'Start / End location', 'Expected CP', 'Verified CP', 'Status', 'Comp. %', 'Remarks'].map(th).join('')}</tr></thead><tbody>${info.map((x: any) => `<tr><td data-dot="${x.color}" style="${cellRow}border-left:4px solid ${x.color};font-weight:700;">${esc(x.guard)}</td>${td(x.route)}${td(x.span)}${td(x.loc)}${td(x.expected)}${td(x.verified)}${colorCell(x.status.label, x.status.bg, x.status.fg)}<td data-bar="${x.expected ? Math.round(100 * x.verified / x.expected) : 0}" data-barcolor="${REPORT_BAR_COLORS[x.status.kind]}" style="${cellRow}">${x.expected ? Math.round(100 * x.verified / x.expected) : 0}%${reportBarHtml(x.expected ? 100 * x.verified / x.expected : 0, REPORT_BAR_COLORS[x.status.kind])}</td>${td(x.remarks, 'font-size:11px;')}</tr>`).join('')}</tbody></table>`;
+
+    // one table per route: every scan in time order, then the stops nobody scanned
+    const routeIds: string[] = [];
+    for (const x of info) { const id = String(x.r.run.round_id); if (!routeIds.includes(id)) routeIds.push(id); }
+    const flat: (string | number)[][] = [];
+    routeIds.forEach((rid, ri) => {
+      const rName = roundById.get(rid)?.name || 'Patrol Route';
+      const rCps = checkpoints.filter((cp: any) => String(cp.round_id) === rid);
+      const rRuns = info.filter((x: any) => String(x.r.run.round_id) === rid);
+      const rScans = rRuns.flatMap((x: any) => x.r.scans).sort((a: any, b: any) => Date.parse(a.scan_time) - Date.parse(b.scan_time));
+      const seenOk = new Set<string>();
+      const rows: string[] = [];
+      rScans.forEach((sc: any, i: number) => {
+        const cp = cpById.get(String(sc.checkpoint_id)); const cls = classifyReportScan(sc, cp);
+        if (cls.verified) seenOk.add(String(sc.checkpoint_id));
+        const m: 'ok' | 'warn' | 'no' = !cls.verified ? 'no' : cls.far ? 'warn' : 'ok';
+        const bg = m === 'warn' ? '#fef9c3' : m === 'no' ? '#fee2e2' : undefined;
+        const t = Date.parse(sc.scan_time); const col = reportGuardColor(guardOrder, sc.guard_id);
+        const driftTxt = cls.drift != null ? `${cls.drift.toFixed(1)} m${cls.far ? ' (over ' + REPORT_GEOFENCE_M + ' m)' : ''}` : 'No GPS';
+        rows.push(`<tr${bg ? ` data-bg="${bg}"` : ''}>${td(i + 1)}${td(cp?.name || sc.checkpoint_id, 'font-weight:700;')}${markCell(m, bg)}${td(dayHM(t, Date.parse(startISO)))}<td data-dot="${col}" style="${cellRow}">${esc(gName(sc.guard_id))}</td>${td(driftTxt)}</tr>`);
+        flat.push([rName, cp?.name || String(sc.checkpoint_id), cls.verified ? (cls.far ? 'Yes (over 50 m)' : 'Yes') : 'No', new Date(t).toISOString(), gName(sc.guard_id), cls.drift != null ? Number(cls.drift.toFixed(1)) : '']);
+      });
+      for (const cp of rCps) {
+        if (seenOk.has(String(cp.checkpoint_id))) continue;
+        rows.push(`<tr data-bg="#fee2e2">${td(rows.length + 1)}${td(cp.name, 'font-weight:700;')}${markCell('no', '#fee2e2')}${td('Missed: no scan in this period')}${td('—')}${td('—')}</tr>`);
+        flat.push([rName, cp.name, 'No (missed)', '', '', '']);
+      }
+      summaryHtml += `<h3 style="font-size:14px;color:#23399d;">${3 + ri}. Route-wise Scan Status: ${esc(rName)}</h3><table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><thead><tr>${['#', 'Checkpoint', 'Verified', 'Scan time', 'Scanned by', 'Drift'].map(th).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
+    });
+    summaryTables.push({ title: 'Route-wise Scan Status', headers: ['Route', 'Checkpoint', 'Verified', 'Scan Time (UTC)', 'Scanned By', 'Drift (m)'], rows: flat });
   }
-  const summaryHtml = summaryTables.map((table,i)=>`<h3 style="font-size:14px;color:#23399d;">${i+1}. ${esc(table.title)}</h3><table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><thead><tr>${table.headers.map(h=>`<th style="${cellHead}">${esc(h)}</th>`).join('')}</tr></thead><tbody>${table.rows.map(row=>`<tr>${row.map(v=>`<td style="${cellRow}${v==='COMPLETED'?'color:#15803d;':v==='ENDED_EARLY'?'color:#b91c1c;':''}">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`).join('');
 
   let sectionHtml = '';
   if (reportType === 'incident') {
@@ -4372,7 +4481,7 @@ async function runDailyReports(env: Bindings) {
       let schedules: Record<string, { enabled: boolean; emails: string }> = {};
       try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
 
-      const typesToCheck: ReportCategory[] = ['individual', 'incident', 'daily', 'shift']; // heaviest last
+      const typesToCheck: ReportCategory[] = ['incident', 'daily', 'shift']; // heaviest last. 'individual' was merged into 'daily' (PHASE17_REPORTS)
       if (isSunday) typesToCheck.push('weekly');
       if (isFirstOfMonth) typesToCheck.push('monthly');
 
@@ -4598,7 +4707,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       const rScans = scansByRound.get(rnd.id) || [];
       const totalCheckpoints = Array.isArray(rnd.checkpoints) ? rnd.checkpoints.length : 0;
       
-      const scannedUnique = new Set(rScans.filter((s) => s.is_verified).map((s) => s.checkpoint_id)).size;
+      const scannedUnique = new Set(rScans.filter((s) => isReportScanVerified(s)).map((s) => s.checkpoint_id)).size;
       const isCompleted = totalCheckpoints > 0 && scannedUnique >= totalCheckpoints;
       if (isCompleted) completedRoutesCount++;
 
@@ -4617,7 +4726,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       };
     });
 
-    const totalVerifiedScans = scansList.filter((s) => s.is_verified).length;
+    const totalVerifiedScans = scansList.filter((s) => isReportScanVerified(s)).length;
     const reportDateStr = localDate(c.env, wStartMs);
     const plantName = tenant?.name || 'Example Industrial Plant';
     const subject = `[Daily Digest] Security & Patrol Briefing - ${plantName} - ${reportDateStr}`;
@@ -4795,7 +4904,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
         'Guard Name': g?.full_name || s.guard_id,
         'Employee Code': g?.employee_code || '—',
         'Checkpoint ID': s.checkpoint_id,
-        'Verified': s.is_verified ? 'Yes' : 'No',
+        'Verified': isReportScanVerified(s) ? 'Yes' : 'No',
         'Distance (m)': s.distance_meters != null ? Number(s.distance_meters).toFixed(1) : '—'
       };
     });
