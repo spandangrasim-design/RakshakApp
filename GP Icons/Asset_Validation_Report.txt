@@ -1,0 +1,8 @@
+App Icon/rakshak_field_512x512.png | 512x512 | 324748 bytes | basic checks passed
+Feature Graphic/rakshak_field_1024x500.png | 1024x500 | 180491 bytes | basic checks passed
+Phone Screenshots: 0 screenshots (review count if submitting this category)
+Foldable Screenshots: 0 screenshots (review count if submitting this category)
+7-inch Tablet Screenshots: 0 screenshots (review count if submitting this category)
+10-inch Tablet Screenshots: 0 screenshots (review count if submitting this category)
+Desktop Screenshots: 0 screenshots (review count if submitting this category)
+XR Screenshots: 0 screenshots (review count if submitting this category)

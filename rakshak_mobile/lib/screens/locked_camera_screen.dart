@@ -20,6 +20,9 @@ class LockedCameraScreen extends StatefulWidget {
   final double expectedLng;
   final String signature;
   final String? checkpointName;
+  // PHASE18_MANUAL_APP: set only for a "QR damaged" manual stop
+  final String? manualReason;
+  final String? manualNote;
 
   const LockedCameraScreen({
     super.key,
@@ -28,6 +31,8 @@ class LockedCameraScreen extends StatefulWidget {
     required this.expectedLng,
     required this.signature,
     this.checkpointName,
+    this.manualReason,
+    this.manualNote,
   });
 
   @override
@@ -259,6 +264,8 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
         'selfie_url': _selfieBase64,
         'location_photo_url': _locationBase64,
         'photo_url': _locationBase64 ?? _selfieBase64,
+        if (widget.manualReason != null) 'manual_reason': widget.manualReason,
+        if (widget.manualReason != null && (widget.manualNote ?? '').isNotEmpty) 'manual_note': widget.manualNote,
       };
 
       final outcome = await ApiClient.postJson(
@@ -276,6 +283,12 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
       }
 
       debugPrint('Scan upload failed: ${outcome.failure} ${outcome.describe}');
+
+      if (outcome.shouldQueue && widget.manualReason != null) {
+        // A manual stop is never queued offline (the server must see the photo and the reason now).
+        _showSnack('No connection: a manual stop needs internet. Try again when you are online.', Colors.red.shade700, seconds: 6);
+        return;
+      }
 
       if (outcome.shouldQueue) {
         await LocalDbService().queueScan(clientScanId, payload);

@@ -1,0 +1,198 @@
+diff --git a/backend/src/index.ts b/backend/src/index.ts
+index ccf1cd0..38b5d34 100644
+--- a/backend/src/index.ts
++++ b/backend/src/index.ts
+@@ -3885,7 +3885,7 @@ async function generateTypedReport(
+     supabase.from('scans').select('*')
+       .eq('tenant_id', tenantId).gte('scan_time', startISO).lte('scan_time', endISO).order('scan_time', { ascending: false }).limit(3000),
+     supabase.from('incidents').select('*')
+-      .eq('tenant_id', tenantId).gte('reported_at', startISO).lte('reported_at', endISO).order('reported_at', { ascending: false }).limit(1000),
++      .eq('tenant_id', tenantId).gte('reported_at', startISO).lt('reported_at', endISO).order('reported_at', { ascending: false }).limit(1000),
+   ]);
+ 
+   const allGuards: any[] = guardsRes.data || [];
+@@ -4065,21 +4065,24 @@ async function generateTypedReport(
+           <th style="${cellHead}color:#9a3412;">Time</th>
+           <th style="${cellHead}color:#9a3412;">Priority</th>
+           <th style="${cellHead}color:#9a3412;">Title &amp; Description</th>
++          <th style="${cellHead}color:#9a3412;">Location / GPS</th>
+           <th style="${cellHead}color:#9a3412;">Reported By</th>
+           <th style="${cellHead}color:#9a3412;">Status</th>
+         </tr></thead>
+         <tbody>
+-          ${incidents.length === 0 ? `<tr><td colspan="6" style="${cellRow}text-align:center;color:#16a34a;font-weight:600;">No incidents reported during this period.</td></tr>` : incidents.map((i) => `
++          ${incidents.length === 0 ? `<tr><td colspan="7" style="${cellRow}text-align:center;color:#16a34a;font-weight:600;">No incidents reported during this period.</td></tr>` : incidents.map((i, idx) => `
+             <tr>
+               <td style="${cellRow}font-family:monospace;font-weight:700;color:#c2410c;">${i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '—'}</td>
+               <td style="${cellRow}font-size:11px;">${i.reported_at ? esc(localHM(env, new Date(i.reported_at).getTime())) : '—'}</td>
+               <td style="${cellRow}"><strong>${esc(i.priority || 'P3')}</strong></td>
+-              <td style="${cellRow}"><strong>${esc(i.title || 'Incident')}</strong><div style="font-size:11px;color:#64748b;">${esc(i.description || '')}</div></td>
++              <td style="${cellRow}"><strong>${esc(i.title || 'Incident')}</strong><div style="font-size:11px;color:#64748b;">${esc(incidentText(i.description).description)}</div></td>
++              <td style="${cellRow}">${esc(i.plant_name || '')} / ${esc(incidentText(i.description).location)}<div>${hasIncidentGps(i) ? `Pin ${idx + 1}: ${i.gps_latitude.toFixed(6)}, ${i.gps_longitude.toFixed(6)} (${i.gps_accuracy_m} m)` : 'GPS unavailable'}</div></td>
+               <td style="${cellRow}">${esc(guardById.get(String(i.guard_id))?.full_name || 'Field Guard')}</td>
+               <td style="${cellRow}">${esc(i.status || 'OPEN')}</td>
+             </tr>`).join('')}
+         </tbody>
+       </table>
++      ${reportType === 'daily' && incidents.some(hasIncidentGps) ? `<h3>Consolidated Incident Location Map</h3><p>Numbered pins match the incident table. Coordinate plot, no street basemap.</p><img src="https://internal.invalid/route-map.svg?incident=${encodeURIComponent(incidents.map((i, idx) => hasIncidentGps(i) ? `${i.gps_latitude},${i.gps_longitude},${idx + 1}` : '').filter(Boolean).join(';'))}" />` : ''}
+       ${incidentPhotosHtml}
+     `;
+   }
+@@ -5899,6 +5902,22 @@ app.delete('/api/v1/plants/:id', async (c) => {
+ // ==========================================
+ // 6. TICKETING & INCIDENT COMMAND (WITH DUAL-LAYER GATING ENFORCEMENT)
+ // ==========================================
++function incidentText(raw: unknown) {
++  const text = typeof raw === 'string' ? raw.trim() : '';
++  const m = text.match(/^\[([^\]\r\n]+)\]\s*/);
++  return { location: m?.[1]?.trim() || 'Not recorded', description: m?.[1]?.trim() ? text.slice(m[0].length).trim() : text };
++}
++function incidentGps(body: any): Record<string, any> {
++  const lat = body.gps_latitude, lng = body.gps_longitude, acc = body.gps_accuracy_m;
++  const stamp = typeof body.gps_captured_at === 'string' ? Date.parse(body.gps_captured_at) : NaN;
++  if (typeof lat === 'number' && Number.isFinite(lat) && Math.abs(lat) <= 90 && typeof lng === 'number' && Number.isFinite(lng) && Math.abs(lng) <= 180 && typeof acc === 'number' && Number.isFinite(acc) && acc >= 0 && Number.isFinite(stamp) && stamp <= Date.now() + 300000) {
++    return { gps_latitude: lat, gps_longitude: lng, gps_accuracy_m: acc, gps_captured_at: new Date(stamp).toISOString(), gps_status: acc > 50 ? 'LOW_ACCURACY' : 'CAPTURED' };
++  }
++  return { gps_status: ['LOCATION_DISABLED','PERMISSION_DENIED','TIMEOUT','UNAVAILABLE'].includes(body.gps_status) ? body.gps_status : 'UNAVAILABLE' };
++}
++function hasIncidentGps(i: any): boolean {
++  return typeof i.gps_latitude === 'number' && Math.abs(i.gps_latitude) <= 90 && typeof i.gps_longitude === 'number' && Math.abs(i.gps_longitude) <= 180;
++}
+ app.post('/api/v1/incidents', async (c) => {
+   try {
+     const authHeader = c.req.header('Authorization');
+@@ -6006,6 +6025,7 @@ app.post('/api/v1/incidents', async (c) => {
+     }
+ 
+     const insertRecord: Record<string, any> = {
++      ...incidentGps(body),
+       client_incident_id: incidentUuid,
+       guard_id: resolvedGuardId,
+       title: title || (description ? description.substring(0, 40) : 'Security Incident'),
+@@ -6046,6 +6066,7 @@ app.post('/api/v1/incidents', async (c) => {
+ 
+     if (error) {
+       const basicRecord = {
++        ...incidentGps(body),
+         client_incident_id: incidentUuid,
+         guard_id: resolvedGuardId,
+         title: insertRecord.title,
+@@ -7144,8 +7165,9 @@ async function sendPlantIncidentEmail(
+   console.info('incident attachment summary', { caseNumber, requested: photoUrls.length, attached: files.length });
+   const observationRows = [
+     ['Plant Name', params.plantName || 'Not assigned'],
+-    ['Location', incident?.location_name || incident?.checkpoint_name || (typeof incident?.location === 'string' ? incident.location : '') || 'Not recorded'],
+-    ['Observation', observation], ['Description', params.description],
++    ['Location', incidentText(incident?.description || params.description).location],
++    ['Observation', observation], ['Description', incidentText(incident?.description || params.description).description],
++    ['GPS', incident && hasIncidentGps(incident) ? `${incident.gps_latitude}, ${incident.gps_longitude} (accuracy ${incident.gps_accuracy_m} m)` : 'Unavailable'],
+     ['Reported On', reportedOn], ['Reported By', reporter?.full_name || 'Not recorded'],
+     ['Evidence', files.length ? `${files.length} photo(s) attached${files.length < photoUrls.length ? ` of ${photoUrls.length}` : ''}` : photoUrls.length ? 'Photo recorded; attachment unavailable' : 'No photo attached'],
+     ...(groupLabel ? [['Assignment Group', groupLabel]] : []),
+diff --git a/backend/src/reports/pdf.ts b/backend/src/reports/pdf.ts
+index e5a9cec..5425e42 100644
+--- a/backend/src/reports/pdf.ts
++++ b/backend/src/reports/pdf.ts
+@@ -303,6 +303,17 @@ export interface PdfMap {
+ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
+   try {
+     const u = new URL(src);
++    if (u.searchParams.has('incident')) {
++      const pts = (u.searchParams.get('incident') || '').split(';').map(v => v.split(',').map(Number)).filter(v => v.length === 3 && v.every(Number.isFinite) && Math.abs(v[0]) <= 90 && Math.abs(v[1]) <= 180);
++      if (!pts.length) return null;
++      const w = 660, h = 250;
++      const minLat = Math.min(...pts.map(p => p[0])), maxLat = Math.max(...pts.map(p => p[0]));
++      const minLng = Math.min(...pts.map(p => p[1])), maxLng = Math.max(...pts.map(p => p[1]));
++      const cos = Math.max(0.001, Math.cos((minLat + maxLat) / 2 * Math.PI / 180));
++      const scale = Math.min(580 / Math.max(0.0001, (maxLng-minLng)*cos), 170 / Math.max(0.0001, maxLat-minLat));
++      return { w, h, tiles: [], rings: [], qrLine: [], capLine: [], drifts: [], qrMarkers: [], capMarkers: pts.map(p => ({ x: w/2 + (p[1]-(minLng+maxLng)/2)*cos*scale, y: h/2 - (p[0]-(minLat+maxLat)/2)*scale, label: 'Pin '+p[2], far: true })) };
++    }
++
+     const parse = (raw: string | null) => String(raw || '').split(';').map((i) => i.trim()).filter(Boolean).map((i) => {
+       const [la, ln, dr, qi] = i.split(',');
+       return { lat: Number(la), lng: Number(ln), drift: dr != null ? Number(dr) : 0, qrIdx: qi != null ? Number(qi) : -1 };
+@@ -373,11 +384,11 @@ export async function collectReportMaps(html: string): Promise<Record<string, Pd
+   const out: Record<string, PdfMap> = {};
+   const re = /<img\b[^>]*\bsrc\s*=\s*"([^"]*route-map\.svg[^"]*)"/gi;
+   let m: RegExpExecArray | null, n = 0;
+-  while ((m = re.exec(html)) && n < 3) {
++  while ((m = re.exec(html))) {
+     const src = decode(m[1]);
+-    if (out[src]) continue;
++    if (out[src] || (n >= 3 && !src.includes("?incident="))) continue;
+     const spec = await loadRouteMapSpec(src);
+-    if (spec) { out[src] = spec; n++; }
++    if (spec) { out[src] = spec; if (!src.includes("?incident=")) n++; }
+   }
+   return out;
+ }
+diff --git a/rakshak_field/lib/screens/incident_screen.dart b/rakshak_field/lib/screens/incident_screen.dart
+index f403165..bf51b49 100644
+--- a/rakshak_field/lib/screens/incident_screen.dart
++++ b/rakshak_field/lib/screens/incident_screen.dart
+@@ -1,3 +1,4 @@
++import 'package:geolocator/geolocator.dart';
+ import 'dart:convert';
+ import 'dart:typed_data';
+ 
+@@ -101,6 +102,8 @@ class _IncidentScreenState extends State<IncidentScreen> {
+ 
+     setState(() => _sending = true);
+     try {
++      payload.addAll(await captureIncidentGps());
++      if (!mounted) return;
+       await Api.createIncident(payload);
+       if (!mounted) return;
+       _toast('Incident reported.');
+@@ -276,3 +279,15 @@ class _IncidentScreenState extends State<IncidentScreen> {
+     );
+   }
+ }
++
++Future<Map<String, dynamic>> captureIncidentGps() async {
++  try {
++    if (!await Geolocator.isLocationServiceEnabled()) return {'gps_status': 'LOCATION_DISABLED'};
++    var permission = await Geolocator.checkPermission();
++    if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
++    if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return {'gps_status': 'PERMISSION_DENIED'};
++    final p = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high, timeLimit: const Duration(seconds: 15));
++    return {'gps_latitude': p.latitude, 'gps_longitude': p.longitude, 'gps_accuracy_m': p.accuracy,
++      'gps_captured_at': (p.timestamp ?? DateTime.now()).toUtc().toIso8601String(), 'gps_status': p.accuracy > 50 ? 'LOW_ACCURACY' : 'CAPTURED'};
++  } catch (_) { return {'gps_status': 'UNAVAILABLE'}; }
++}
+diff --git a/rakshak_mobile/lib/screens/incident_report_screen.dart b/rakshak_mobile/lib/screens/incident_report_screen.dart
+index ee02b7e..57e35bf 100644
+--- a/rakshak_mobile/lib/screens/incident_report_screen.dart
++++ b/rakshak_mobile/lib/screens/incident_report_screen.dart
+@@ -1,3 +1,4 @@
++import 'package:geolocator/geolocator.dart';
+ import 'dart:convert';
+ import 'dart:typed_data';
+ 
+@@ -194,6 +195,8 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
+       'reported_at': DateTime.now().toIso8601String(),
+     };
+ 
++    payload.addAll(await captureIncidentGps());
++    if (!mounted) return;
+     final connectivity = await Connectivity().checkConnectivity();
+     final deviceOffline =
+         connectivity.every((r) => r == ConnectivityResult.none);
+@@ -717,4 +720,15 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
+       ),
+     );
+   }
+-}
+\ No newline at end of file
++}
++Future<Map<String, dynamic>> captureIncidentGps() async {
++  try {
++    if (!await Geolocator.isLocationServiceEnabled()) return {'gps_status': 'LOCATION_DISABLED'};
++    var permission = await Geolocator.checkPermission();
++    if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
++    if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) return {'gps_status': 'PERMISSION_DENIED'};
++    final p = await Geolocator.getCurrentPosition(desiredAccuracy: LocationAccuracy.high, timeLimit: const Duration(seconds: 15));
++    return {'gps_latitude': p.latitude, 'gps_longitude': p.longitude, 'gps_accuracy_m': p.accuracy,
++      'gps_captured_at': (p.timestamp ?? DateTime.now()).toUtc().toIso8601String(), 'gps_status': p.accuracy > 50 ? 'LOW_ACCURACY' : 'CAPTURED'};
++  } catch (_) { return {'gps_status': 'UNAVAILABLE'}; }
++}

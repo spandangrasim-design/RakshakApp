@@ -1,0 +1,98 @@
+diff --git a/backend/src/index.ts b/backend/src/index.ts
+index dd94c31..7621c64 100644
+--- a/backend/src/index.ts
++++ b/backend/src/index.ts
+@@ -609,18 +609,20 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
+   const minTileY = Math.floor(topLeftWorldY / 256);
+   const maxTileY = Math.floor((topLeftWorldY + H) / 256);
+ 
++  const fetchTiles = async (service: string) => {
+   const tilePromises: Promise<string>[] = [];
+   for (let tx = minTileX; tx <= maxTileX; tx++) {
+     for (let ty = minTileY; ty <= maxTileY; ty++) {
+       const drawX = Math.round(tx * 256 - topLeftWorldX);
+       const drawY = Math.round(ty * 256 - topLeftWorldY);
+-      const tileUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${tx}`;
++      const tileUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/${zoom}/${ty}/${tx}`;
+       tilePromises.push(
+-        fetch(tileUrl)
++        fetch(tileUrl, { signal: AbortSignal.timeout(5000) })
+           .then(async (res) => {
+             if (!res.ok) return '';
+             const buf = await res.arrayBuffer();
+             const bytes = new Uint8Array(buf);
++            if (bytes.length > 524288 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return '';
+             let bin = '';
+             for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+             const b64 = btoa(bin);
+@@ -630,7 +632,13 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
+       );
+     }
+   }
+-  const tileImages = (await Promise.all(tilePromises)).join('');
++  const results = await Promise.all(tilePromises);
++  return results.every(Boolean) ? results.join('') : '';
++  };
++  let service = c.req.query('style') === 'street' ? 'World_Street_Map' : 'World_Imagery';
++  let tileImages = await fetchTiles(service);
++  if (!tileImages && service === 'World_Imagery') { service = 'World_Street_Map'; tileImages = await fetchTiles(service); }
++  const mapNote = tileImages ? (service === 'World_Imagery' ? 'Satellite: Esri World Imagery' : 'Street: Esri World Street Map') : 'Basemap unavailable';
+ 
+   const radC = (centerLat * Math.PI) / 180;
+   const metersPerTile = (40075016.686 * Math.cos(radC)) / n;
+@@ -694,8 +702,8 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
+     ${qrMarkers}
+     ${capMarkers}
+     ${driftBadges.join('')}
+-    <rect x="8" y="${H - 22}" width="235" height="16" rx="4" fill="rgba(15,23,42,0.82)"/>
+-    <text x="14" y="${H - 11}" fill="#ffffff" font-family="Arial,sans-serif" font-size="9.5" font-weight="bold">Center: ${centerLat.toFixed(5)}, ${centerLng.toFixed(5)} · Esri Map</text>
++    <rect x="8" y="${H - 22}" width="430" height="16" rx="4" fill="rgba(15,23,42,0.82)"/>
++    <text x="14" y="${H - 11}" fill="#ffffff" font-family="Arial,sans-serif" font-size="9.5" font-weight="bold">Center: ${centerLat.toFixed(5)}, ${centerLng.toFixed(5)} · ${mapNote}</text>
+   </svg>`;
+ 
+   return new Response(svg, {
+diff --git a/backend/src/reports/pdf.ts b/backend/src/reports/pdf.ts
+index d653bc5..e95499d 100644
+--- a/backend/src/reports/pdf.ts
++++ b/backend/src/reports/pdf.ts
+@@ -363,23 +363,30 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
+     const tlx = wx(cLng) - W / 2, tly = wy(cLat) - H / 2;
+     const X = (lng: number) => Math.round(wx(lng) - tlx), Y = (lat: number) => Math.round(wy(lat) - tly);
+ 
++    const fetchTiles = async (service: string) => {
+     const tiles: PdfMap['tiles'] = [];
+     const jobs: Promise<void>[] = [];
+     for (let tx = Math.floor(tlx / 256); tx <= Math.floor((tlx + W) / 256); tx++) {
+       for (let ty = Math.floor(tly / 256); ty <= Math.floor((tly + H) / 256); ty++) {
+         const dx = Math.round(tx * 256 - tlx), dy = Math.round(ty * 256 - tly);
+         jobs.push(
+-          fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${tx}`, { signal: AbortSignal.timeout(8000) })
++          fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/${zoom}/${ty}/${tx}`, { signal: AbortSignal.timeout(5000) })
+             .then(async (r) => {
+               if (!r.ok) return;
+               const b = new Uint8Array(await r.arrayBuffer());
+-              if (b[0] === 0xff && b[1] === 0xd8) tiles.push({ x: dx, y: dy, jpeg: b });
++              if (b.length <= 524288 && b[0] === 0xff && b[1] === 0xd8) tiles.push({ x: dx, y: dy, jpeg: b });
+             })
+             .catch(() => {})
+         );
+       }
+     }
+     await Promise.all(jobs);
++    return tiles.length === jobs.length ? tiles : [];
++    };
++    let service = u.searchParams.get('style') === 'street' ? 'World_Street_Map' : 'World_Imagery';
++    let tiles = await fetchTiles(service);
++    if (!tiles.length && service === 'World_Imagery') { service = 'World_Street_Map'; tiles = await fetchTiles(service); }
++
+ 
+     const ringR = Math.max(16, Math.round(50 * (256 / ((40075016.686 * Math.cos((cLat * Math.PI) / 180)) / n))));
+     const drifts: PdfMap['drifts'] = [];
+@@ -396,6 +403,7 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
+ 
+     return {
+       w: W, h: H, tiles,
++      mapNote: tiles.length ? (service === 'World_Imagery' ? 'Satellite imagery: Esri World Imagery' : 'Street map: Esri World Street Map') : 'Basemap unavailable - coordinate overlay only',
+       rings: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat), r: ringR })),
+       qrLine: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
+       capLine: cap.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),

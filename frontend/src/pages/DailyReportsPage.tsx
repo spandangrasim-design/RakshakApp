@@ -34,7 +34,7 @@ const REPORT_TYPES: {
   {
     key: 'route_completion',
     title: 'Route Completion Report (Auto on Finish)',
-    subtitle: 'Sent immediately when a guard completes a route—includes route map, GPS logs, and only incidents logged by that guard during that route.',
+    subtitle: 'Sent immediately when a guard completes a route—includes route map, GPS logs, and only incidents logged by that guard during that route. Preview, PDF and Download show the most recent completed route in the selected dates (choose a guard to narrow it).',
     frequency: 'Instant upon route completion',
     badge: 'Guard-Isolated + Map',
     icon: CheckCircle2,
@@ -48,17 +48,11 @@ const REPORT_TYPES: {
     icon: MapPin,
   },
   {
-    key: 'individual',
-    title: 'Individual Guard Dossier Report',
-    subtitle: 'All patrol runs, verified QR GPS coordinates, route map, and incidents for the selected guard.',
-    frequency: 'Daily at the send time (previous 24 hours) or On-Demand',
-    icon: Users,
-  },
-  {
     key: 'daily',
-    title: 'Daily Consolidated Digest',
-    subtitle: 'Complete 24-hour site overview with KPIs, route completion, GPS logs, and Excel workbook.',
+    title: 'Daily Consolidated Report',
+    subtitle: 'Complete 24-hour site report: executive summary, route compliance and completion in one table (colour-coded, one colour per guard), route-wise scan tables with verified / not-verified marks, GPS maps, incidents, and an Excel workbook. Pick a guard below to get the same report for one guard.',
     frequency: 'Once daily at the send time: covers the 24 hours before it',
+    badge: 'Replaces Individual Guard Dossier',
     icon: Calendar,
   },
   {
@@ -527,7 +521,7 @@ export const DailyReportsPage: React.FC = () => {
     );
   }
 
-  const activeRuleCount = Object.values(schedules).filter((r) => r?.enabled).length;
+  const activeRuleCount = REPORT_TYPES.filter((rt) => schedules[rt.key]?.enabled).length;
   const sentLogCount = log.filter((r) => r.status === 'SENT').length;
   const failedLogCount = log.filter((r) => r.status === 'FAILED').length;
 
@@ -852,6 +846,30 @@ export const DailyReportsPage: React.FC = () => {
                       </label>
                     </div>
 
+                    {rt.key === 'daily' && (() => {
+                      const old = String(schedules.individual?.emails || '').split(/[,;\s]+/).map((e) => e.trim()).filter(Boolean);
+                      const have = String(rule.emails || '').toLowerCase();
+                      const missing = old.filter((e) => !have.includes(e.toLowerCase()));
+                      if (missing.length === 0) return null;
+                      return (
+                        <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                          <strong>The old Individual Guard Dossier Report is now part of this report.</strong>{' '}
+                          Its saved recipients were not moved automatically: {missing.join(', ')}.
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const merged = [...new Set([...String(rule.emails || '').split(/[,;\s]+/).map((e) => e.trim()).filter(Boolean), ...missing])].join(', ');
+                              updateSchedule('daily', { emails: merged });
+                              updateSchedule('individual', { enabled: false });
+                            }}
+                            className="ml-2 rounded-lg border border-amber-300 bg-white px-2.5 py-1 font-bold text-amber-800 hover:bg-amber-100"
+                          >
+                            Add these recipients here
+                          </button>
+                          <span className="ml-2 opacity-80">Then press Save.</span>
+                        </div>
+                      );
+                    })()}
                     <div className="mt-4 flex flex-col gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
                       <div className="flex-1">
                         <EmailTagInput

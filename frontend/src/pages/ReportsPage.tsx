@@ -104,6 +104,12 @@ interface PatrolRun {
   verifiedStopsCount: number;
   scans: ScanRecord[];
   endReason?: string;
+  // PHASE19_HANDOVER_VIEW
+  handedTo?: string;
+  handoverState?: 'WAITING' | 'CONTINUING' | 'DONE';
+  continuedFrom?: string;
+  chainText?: string;
+  chainStops?: number;
 }
 
 interface LiveTrailData {
@@ -186,7 +192,7 @@ const ENDED_REASON_LABELS: Record<string, string> = {
   EMERGENCY: 'Emergency',
   ROUTE_BLOCKED: 'Route blocked',
   AUTO_CLOSED: 'Auto-closed after timeout',
-  OTHER: 'Other reason',
+  OTHER: 'Other',
 };
 
 function formatEndedReasonText(reason?: string | null, note?: string | null): string {
@@ -221,6 +227,49 @@ function getDistanceMeters(lat1: number, lng1: number, lat2: number, lng2: numbe
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+// PHASE19_HANDOVER_VIEW: link runs that were handed over (A -> B -> C) so the dashboard can say so
+// and show the route total, instead of calling the handed-over run "partially ended".
+function linkHandoverRuns(runs: PatrolRun[]): PatrolRun[] {
+  const ordered = [...runs].sort((a, b) => new Date(a.startTime || 0).getTime() - new Date(b.startTime || 0).getTime());
+  const next = new Map<string, PatrolRun>();
+  const prev = new Map<string, PatrolRun>();
+  const handoverName = new Map<string, string>();
+  ordered.forEach((run, i) => {
+    const m = String(run.endReason || '').match(/Handed over to (.+)$/i);
+    if (!m) return;
+    const who = m[1].trim();
+    const known = !/^next guard$/i.test(who);
+    handoverName.set(run.runId, known ? who : '');
+    const taker = ordered.slice(i + 1).find((x) => x.guardName !== run.guardName && !prev.has(x.runId) && (!known || x.guardName === who));
+    if (taker) { next.set(run.runId, taker); prev.set(taker.runId, run); }
+  });
+  for (const run of ordered) {
+    if (!handoverName.has(run.runId)) continue;
+    const nm = handoverName.get(run.runId) || next.get(run.runId)?.guardName || 'the next guard';
+    run.handedTo = nm;
+  }
+  for (const head of ordered) {
+    if (prev.has(head.runId) || (!next.has(head.runId) && !handoverName.has(head.runId))) continue;
+    const chain: PatrolRun[] = [head];
+    while (next.has(chain[chain.length - 1].runId)) chain.push(next.get(chain[chain.length - 1].runId)!);
+    const tail = chain[chain.length - 1];
+    const ids = new Set<string>();
+    chain.forEach((r) => (r.scans || []).forEach((sc) => ids.add(String(sc.checkpoint_id))));
+    const sum = chain.reduce((a, r) => a + (r.verifiedStopsCount || 0), 0);
+    const total = head.totalRouteStops || 0;
+    const stops = Math.min(total || Number.MAX_SAFE_INTEGER, ids.size > 0 ? ids.size : sum);
+    const text = chain.map((r) => `${r.guardName} ${r.verifiedStopsCount}`).join(' + ');
+    const tailState: 'WAITING' | 'CONTINUING' | 'DONE' = tail.status === 'COMPLETED' ? 'DONE' : chain.length === 1 || (tail.handedTo && !next.has(tail.runId)) ? 'WAITING' : 'CONTINUING';
+    chain.forEach((r) => {
+      if (chain.length > 1) { r.chainText = text; r.chainStops = stops; }
+      if (r.handedTo) r.handoverState = next.has(r.runId) ? (tailState === 'WAITING' ? 'WAITING' : tailState) : 'WAITING';
+      const pv = prev.get(r.runId);
+      if (pv) r.continuedFrom = pv.guardName;
+    });
+  }
+  return ordered;
 }
 
 function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRun[] {
@@ -327,8 +376,21 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
     let endReason: string | undefined = undefined;
     let handoverNote = '';
 
+    // PHASE16_HANDOVER: a walk that finished a route another guard handed over is "completed together", not a partial run
+    const sessDone = (round.completed_sessions || []).find((cs: any) => {
+      const csStart = new Date(cs.start_time).getTime();
+      const csEnd = cs.end_time ? new Date(cs.end_time).getTime() : Date.now();
+      const firstMs = new Date(first.scan_time).getTime();
+      return cs.guard_id === first.guard_id && (cs.completed_route || cs.status === 'COMPLETED') && firstMs >= csStart - 300000 && firstMs <= csEnd + 300000;
+    });
+    const prevRun: any = runs.length > 0 ? runs[runs.length - 1] : null;
+    const togetherWith = !isCompleted && sessDone && prevRun && prevRun.roundId === round.id && /^Handed over to /i.test(String(prevRun.endReason || '')) ? prevRun : null;
+
     if (isCompleted) {
       runStatus = 'COMPLETED';
+    } else if (togetherWith) {
+      runStatus = 'COMPLETED';
+      handoverNote = `Completed together with ${togetherWith.guardName}: ${togetherWith.verifiedStopsCount} + ${uniqueCps} = ${totalStops}/${totalStops} stops`;
     } else if (isHandover) {
       runStatus = 'PARTIAL';
       endReason = 'Handed over to next guard';
@@ -343,11 +405,21 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
           const firstMs = new Date(first.scan_time).getTime();
           return cs.guard_id === first.guard_id && firstMs >= csStart - 300000 && firstMs <= csEnd + 300000;
         });
-        const sessionReason = matchedSession
-          ? formatEndedReasonText((matchedSession as any).ended_reason, (matchedSession as any).ended_note)
-          : '';
-        endReason = sessionReason || 'Auto-closed after timeout';
-        handoverNote = `No scan activity for 1+ hour (not ended in app) (${uniqueCps}/${totalStops} stops done)`;
+        // PHASE16_REPORT_REASONS: one reason, and it says what really happened.
+        const ms: any = matchedSession || null;
+        const hm = (iso?: string | null) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
+        const tail = `${uniqueCps}/${totalStops} stops done`;
+        const handedOver = !!ms && /^Handed over to /i.test(String(ms.ended_note || ''));
+        if (ms && ms.ended_reason && ms.ended_reason !== 'AUTO_CLOSED') {
+          endReason = handedOver ? String(ms.ended_note) : formatEndedReasonText(ms.ended_reason, ms.ended_note);
+          handoverNote = `${handedOver ? 'Handed over' : 'Ended in the app'}${ms.end_time ? ' at ' + hm(ms.end_time) : ''} · last scan ${hm(last.scan_time)} · ${tail}`;
+        } else if (ms && ms.ended_reason === 'AUTO_CLOSED') {
+          endReason = 'Not ended by the guard: closed automatically';
+          handoverNote = `Last scan ${hm(last.scan_time)} · closed by the system${ms.end_time ? ' at ' + hm(ms.end_time) : ''} · ${tail}`;
+        } else {
+          endReason = 'Not ended in the app';
+          handoverNote = `No scan activity for 1+ hour · last scan ${hm(last.scan_time)} · ${tail}`;
+        }
       } else {
         runStatus = 'IN_PROGRESS';
       }
@@ -436,6 +508,10 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
         status: isDone ? 'COMPLETED' : 'PARTIAL',
         verifiedStopsCount: isDone ? totalStops : 0,
         scans: [],
+        ...(isDone ? {} : {
+          endReason: ((cs as any).ended_reason === 'AUTO_CLOSED' ? 'Not ended by the guard: closed automatically' : formatEndedReasonText((cs as any).ended_reason, (cs as any).ended_note)) || 'Not ended in the app',
+          handoverNote: 'No scans recorded in this session',
+        }),
       });
     }
   }
@@ -835,7 +911,7 @@ export const ReportsPage: React.FC = () => {
     const list: PatrolRun[] = [];
     for (const r of rounds) {
       const rScans = scansByRound[r.id] || [];
-      const runs = buildPatrolRunsForRound(r, rScans);
+      const runs = linkHandoverRuns(buildPatrolRunsForRound(r, rScans));
       list.push(...runs);
     }
     return list.sort((a, b) => {
@@ -1316,20 +1392,46 @@ export const ReportsPage: React.FC = () => {
                             {run.verifiedStopsCount} / {run.totalRouteStops}
                           </span>
                           <span className="ml-1 text-slate-400">stops</span>
+                          {run.chainText && (
+                            <div className="mt-0.5 whitespace-normal text-[10px] font-semibold leading-snug text-indigo-700">
+                              Route: {run.chainStops} / {run.totalRouteStops} ({run.chainText})
+                            </div>
+                          )}
                         </td>
 
                         <td className="whitespace-nowrap px-3 py-3.5">
                           {run.status === 'COMPLETED' && (
-                            <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-700">
-                              COMPLETED
-                            </span>
+                            <div className="flex max-w-xs flex-col gap-0.5 whitespace-normal break-words">
+                              <span className="inline-flex w-fit items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-700">
+                                COMPLETED
+                              </span>
+                              {run.handoverNote && (
+                                <span className="text-[9px] font-medium leading-snug text-emerald-700 whitespace-normal break-words">
+                                  {run.handoverNote}
+                                </span>
+                              )}
+                            </div>
                           )}
                           {run.status === 'PAUSED' && (
                             <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[10px] font-extrabold text-sky-700">
                               PAUSED
                             </span>
                           )}
-                          {run.status === 'PARTIAL' && (
+                          {run.handedTo && (
+                            <div className="flex max-w-xs flex-col gap-0.5 whitespace-normal break-words">
+                              <span className="inline-flex w-fit items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[10px] font-extrabold text-indigo-700">
+                                HANDED OVER → {run.handedTo}
+                              </span>
+                              <span className="text-[10px] font-semibold leading-snug text-indigo-800">
+                                {run.handoverState === 'DONE'
+                                  ? 'Route completed together'
+                                  : run.handoverState === 'CONTINUING'
+                                    ? 'Route in progress'
+                                    : `Route in progress · waiting for ${run.handedTo} to start`}
+                              </span>
+                            </div>
+                          )}
+                          {run.status === 'PARTIAL' && !run.handedTo && (
                             <div className="flex flex-col gap-0.5 whitespace-normal break-words max-w-xs">
                               <span className="inline-flex items-center rounded-full border border-orange-200 bg-orange-50 px-2.5 py-0.5 text-[10px] font-extrabold text-orange-700">
                                 PARTIALLY ENDED
@@ -1347,9 +1449,14 @@ export const ReportsPage: React.FC = () => {
                             </div>
                           )}
                           {run.status === 'IN_PROGRESS' && (
-                            <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[10px] font-extrabold text-amber-800">
-                              IN PROGRESS
-                            </span>
+                            <div className="flex flex-col gap-0.5">
+                              <span className="inline-flex w-fit items-center rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[10px] font-extrabold text-amber-800">
+                                IN PROGRESS
+                              </span>
+                              {run.continuedFrom && (
+                                <span className="text-[10px] font-semibold text-indigo-700">Continuing from {run.continuedFrom}</span>
+                              )}
+                            </div>
                           )}
                           {run.status === 'PENDING' && (
                             <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[10px] font-extrabold text-slate-500">

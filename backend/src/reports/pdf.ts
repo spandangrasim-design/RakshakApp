@@ -2,12 +2,17 @@
 // Top-Left Client Logo (Grasim), Top-Right App Logo (Rakshak), Bottom-Right Vendor Logo (Spandan IT),
 // Route-Separated Maps, Route Checkpoint Photos, and Incident Evidence Photos.
 
+type RCell = { lines: string[]; span: number; head: boolean; bg?: string; fg?: string; mark?: string; dot?: string; bar?: number; barColor?: string };
+type RRow = { cells: RCell[]; bg?: string };
+const attrOf = (a: string, n: string): string | undefined => { const m = new RegExp(n + '\\s*=\\s*"([^"]*)"', 'i').exec(a); return m ? m[1] : undefined; };
+const hexRgb = (h?: string): string | undefined => { const m = /^#?([0-9a-f]{6})$/i.exec(h || ''); if (!m) return undefined; const n = parseInt(m[1], 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => (v / 255).toFixed(3)).join(' '); };
+
 type Block =
   | { kind: 'h1' | 'h2' | 'h3'; text: string }
   | { kind: 'p'; text: string }
   | { kind: 'img'; src: string }
   | { kind: 'photo_grid'; variant: 'checkpoint' | 'incident'; items: { label: string; sub?: string; img1: string; img1Label: string; img2?: string; img2Label?: string }[] }
-  | { kind: 'table'; rows: { cells: { lines: string[]; span: number; head: boolean }[] }[] };
+  | { kind: 'table'; rows: RRow[] };
 
 export interface PdfImageAsset {
   bytes: Uint8Array;
@@ -218,9 +223,9 @@ export function parseReportHtml(html: string): Block[] {
 
   const re = /<(\/?)(table|tr|th|td|h1|h2|h3|h4|p|li|br|div|thead|tbody|img|pdf-photos)\b([^>]*)>/gi;
   let tableDepth = 0;
-  let rows: { cells: { lines: string[]; span: number; head: boolean }[] }[] = [];
-  let row: { cells: { lines: string[]; span: number; head: boolean }[] } | null = null;
-  let cell: { lines: string[]; span: number; head: boolean } | null = null;
+  let rows: RRow[] = [];
+  let row: RRow | null = null;
+  let cell: RCell | null = null;
   let buf = '';
   let heading: 'h1' | 'h2' | 'h3' | null = null;
 
@@ -247,14 +252,14 @@ export function parseReportHtml(html: string): Block[] {
         if (tableDepth === 0 && rows.length) { blocks.push({ kind: 'table', rows }); rows = []; }
       }
     } else if (tag === 'tr') {
-      if (tableDepth > 0) { closeRow(); if (!close) row = { cells: [] }; }
+      if (tableDepth > 0) { closeRow(); if (!close) row = { cells: [], bg: attrOf(attrs, 'data-bg') }; }
     } else if (tag === 'td' || tag === 'th') {
       if (tableDepth > 0) {
         closeCell();
         if (!close) {
           if (!row) row = { cells: [] };
           const sp = /colspan\s*=\s*"?(\d+)/i.exec(attrs);
-          cell = { lines: [], span: sp ? Math.max(1, Math.min(12, +sp[1])) : 1, head: tag === 'th' };
+          cell = { lines: [], span: sp ? Math.max(1, Math.min(12, +sp[1])) : 1, head: tag === 'th', bg: attrOf(attrs, 'data-bg') || row.bg, fg: attrOf(attrs, 'data-fg'), mark: attrOf(attrs, 'data-mark'), dot: attrOf(attrs, 'data-dot'), bar: attrOf(attrs, 'data-bar') != null ? Number(attrOf(attrs, 'data-bar')) : undefined, barColor: attrOf(attrs, 'data-barcolor') };
         }
       }
     } else if (/^h[1-4]$/.test(tag)) {
@@ -299,7 +304,8 @@ export interface PdfMap {
   capLine: { x: number; y: number }[];
   drifts: { x1: number; y1: number; x2: number; y2: number; label: string }[];
   qrMarkers: { x: number; y: number; label: string }[];
-  capMarkers: { x: number; y: number; label: string; far: boolean }[];
+  capMarkers: { x: number; y: number; label: string; far: boolean; color?: string }[];
+  capLines?: { rgb: string; pts: { x: number; y: number }[] }[];
 }
 
 export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
@@ -343,8 +349,8 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
     }
 
     const parse = (raw: string | null) => String(raw || '').split(';').map((i) => i.trim()).filter(Boolean).map((i) => {
-      const [la, ln, dr, qi] = i.split(',');
-      return { lat: Number(la), lng: Number(ln), drift: dr != null ? Number(dr) : 0, qrIdx: qi != null ? Number(qi) : -1 };
+      const [la, ln, dr, qi, cl] = i.split(',');
+      return { lat: Number(la), lng: Number(ln), drift: dr != null ? Number(dr) : 0, qrIdx: qi != null ? Number(qi) : -1, color: /^[0-9a-f]{6}$/i.test(cl || '') ? '#' + cl : '' };
     }).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && p.lat !== 0 && p.lng !== 0);
 
     const qr = parse(u.searchParams.get('qr')), cap = parse(u.searchParams.get('cap'));
@@ -409,7 +415,8 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
       capLine: cap.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
       drifts,
       qrMarkers: qr.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'QR #' + (i + 1) })),
-      capMarkers: cap.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'Cap #' + (i + 1), far: p.drift > 50 })),
+      capLines: (() => { const g = new Map<string, { x: number; y: number }[]>(); cap.forEach((p) => { const k = p.color || '#2563eb'; g.set(k, [...(g.get(k) || []), { x: X(p.lng), y: Y(p.lat) }]); }); return [...g.entries()].map(([k, pts]) => ({ rgb: hexRgb(k) || '0.15 0.39 0.92', pts })); })(),
+      capMarkers: cap.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'Cap #' + (i + 1) + (cap.length > 1 && i === 0 ? ' START' : cap.length > 1 && i === cap.length - 1 ? ' END' : '') + (p.color && p.drift > 50 ? ' !' : ''), far: p.drift > 50, color: p.color || undefined })),
     };
   } catch {
     return null;
@@ -545,7 +552,7 @@ export function reportHtmlToPdfBase64(
       y -= 3;
     } else if (b.kind === 'h3') {
       const lines = wrap(b.text, CWID, 10.5, true);
-      need(lines.length * 14 + 14);
+      need(lines.length * 14 + 14 + (blocks[bi + 1] && blocks[bi + 1].kind === 'table' ? 64 : 0)); // keep a heading together with the start of its table
       y -= 6;
       rect(M, y - 11, 3, 12, '0.01 0.52 0.78');
       for (const l of lines) { y -= 12; text(l, M + 8, y, 10.5, true, '0.06 0.09 0.16'); }
@@ -577,7 +584,7 @@ export function reportHtmlToPdfBase64(
         o.push(`${rgb} RG ${w} w ${dash ? '[6 4] 0 d' : '[] 0 d'} ${px(pts[0].x)} ${py(pts[0].y)} m ` + pts.slice(1).map((p) => `${px(p.x)} ${py(p.y)} l`).join(' ') + ' S [] 0 d');
       };
       poly(mp.qrLine, '0.02 0.59 0.41', true, 1.6);
-      poly(mp.capLine, '0.15 0.39 0.92', false, 1.8);
+      if (mp.capLines && mp.capLines.length) { for (const g of mp.capLines) poly(g.pts, g.rgb, false, 1.8); } else poly(mp.capLine, '0.15 0.39 0.92', false, 1.8);
       for (const d of mp.drifts) poly([{ x: d.x1, y: d.y1 }, { x: d.x2, y: d.y2 }], '0.86 0.15 0.15', true, 1.3);
       const label = (cx: number, cy: number, w: number, h: number, txt: string, rgb: string, fs: number) => {
         const bx = x0 + (cx - w / 2) * sc, by = yb + (mp.h - cy - h / 2) * sc;
@@ -589,7 +596,7 @@ export function reportHtmlToPdfBase64(
       for (const m of mp.qrMarkers) label(m.x, m.y, 42, 16, m.label, '0.02 0.59 0.41', 8);
       const occupied: {x:number;y:number}[] = [];
       for (const m of mp.capMarkers) {
-        const col = m.far ? '0.86 0.15 0.15' : '0.15 0.39 0.92';
+        const col = (m.color && hexRgb(m.color)) || (m.far ? '0.86 0.15 0.15' : '0.15 0.39 0.92');
         if (mp.incidentMap) {
           let lx=m.x, ly=m.y-22;
           outer: for (let ring=0;ring<8;ring++) {
@@ -602,7 +609,7 @@ export function reportHtmlToPdfBase64(
           occupied.push({x:lx,y:ly});
           poly([{x:m.x,y:m.y},{x:lx,y:ly}], '0.86 0.15 0.15', false, 0.8);
           label(lx,ly,44,15,m.label,col,8);
-        } else label(m.x, m.y - 22, 44, 15, m.label, col, 8);
+        } else label(m.x, m.y - 22, Math.max(44, m.label.length * 5.2 + 10), 15, m.label, col, 8);
         o.push(`${col} rg 1 G 0.8 w ${circle(x0 + m.x * sc, yb + (mp.h - m.y) * sc, 4 * sc)} B`);
       }
       if (mp.mapNote) label(mp.w/2, mp.h-10, mp.w-4, 16, mp.mapNote, '0.15 0.20 0.27', 9);
@@ -682,7 +689,7 @@ export function reportHtmlToPdfBase64(
         let ci = 0;
         for (const c of r.cells) {
           if (c.span === 1) {
-            const L = Math.max(0, ...c.lines.map((l) => Math.min(l.length, 40)));
+            const L = Math.max(0, ...c.lines.map((l) => Math.min(l.length, 32))) + (c.head ? 4 : 0) + (c.dot ? 3 : 0);
             need_w[ci] = Math.max(need_w[ci], L);
           }
           ci += c.span;
@@ -695,26 +702,40 @@ export function reportHtmlToPdfBase64(
 
       const drawRow = (r: typeof tb.rows[number], isHead: boolean, rowIdx: number) => {
         let ci = 0;
-        const laid: { x: number; w: number; lines: string[] }[] = [];
+        const laid: { x: number; w: number; lines: string[]; bg?: string; fg?: string; mark?: string; dot?: string; bar?: number; barColor?: string; inset: number }[] = [];
         let x = M;
         for (const c of r.cells) {
           const w = colW.slice(ci, ci + c.span).reduce((a, v) => a + v, 0);
           const size = isHead || c.head ? 7.8 : 8.2;
-          const lines = c.lines.flatMap((l) => wrap(l, w - 8, size, isHead || c.head));
-          laid.push({ x, w, lines: lines.length ? lines : [''] });
+          const inset = c.dot ? 10 : c.mark ? (c.mark === 'warn' ? 22 : 14) : 0;
+          const lines = c.lines.flatMap((l) => wrap(l, w - 8 - inset, size, isHead || c.head || !!(c.bg && c.fg)));
+          laid.push({ x, w, lines: lines.length ? lines : [''], bg: c.bg, fg: c.fg, mark: c.mark, dot: c.dot, bar: c.bar, barColor: c.barColor, inset });
           x += w;
           ci += c.span;
         }
         const h = Math.max(...laid.map((c) => c.lines.length)) * 10.5 + 7;
-        if (need(h) && header && !isHead) drawRow(header, true, 0);
+        if (need(h) && header && !isHead && r !== header) drawRow(header, true, 0);
         const top = y;
         const isHeaderRow = isHead || r.cells.every((c) => c.head);
         const fillRgb = isHeaderRow ? '0.92 0.95 0.98' : (rowIdx % 2 === 1 ? '0.985 0.99 0.995' : '1 1 1');
         for (const c of laid) {
-          rect(c.x, top - h, c.w, h, fillRgb, '0.82 0.86 0.90');
+          rect(c.x, top - h, c.w, h, (!isHeaderRow && hexRgb(c.bg)) || fillRgb, '0.82 0.86 0.90');
+          const coloured = !isHeaderRow && !!(c.bg && c.fg);
+          const txtRgb = (!isHeaderRow && hexRgb(c.fg)) || (isHeaderRow ? '0.06 0.09 0.16' : '0.15 0.20 0.27');
           c.lines.forEach((l, i) =>
-            text(l, c.x + 4, top - 10 - i * 10.5, isHeaderRow ? 7.8 : 8.2, isHeaderRow, isHeaderRow ? '0.06 0.09 0.16' : '0.15 0.20 0.27')
+            text(l, c.x + 4 + c.inset, top - 10 - i * 10.5, isHeaderRow ? 7.8 : 8.2, isHeaderRow || coloured, txtRgb)
           );
+          // PHASE17_REPORTS: guard colour dot and tick / cross / warning marks
+          const bx = c.x + 5, by = top - 10;
+          if (c.dot && hexRgb(c.dot)) ops().push(`${hexRgb(c.dot)} rg ${bx.toFixed(1)} ${(by - 0.5).toFixed(1)} 5.5 5.5 re f`);
+          if (c.mark === 'ok' || c.mark === 'warn') ops().push(`0.086 0.639 0.290 RG 1.6 w ${bx.toFixed(1)} ${(by + 2.5).toFixed(1)} m ${(bx + 2.8).toFixed(1)} ${(by - 0.5).toFixed(1)} l ${(bx + 8.5).toFixed(1)} ${(by + 6.5).toFixed(1)} l S`);
+          if (c.mark === 'no') ops().push(`0.863 0.149 0.149 RG 1.6 w ${bx.toFixed(1)} ${(by - 0.5).toFixed(1)} m ${(bx + 7.5).toFixed(1)} ${(by + 6.5).toFixed(1)} l S ${bx.toFixed(1)} ${(by + 6.5).toFixed(1)} m ${(bx + 7.5).toFixed(1)} ${(by - 0.5).toFixed(1)} l S`);
+          if (c.mark === 'warn') text('!', bx + 13, by, 9, true, '0.850 0.467 0.024');
+          if (c.bar != null && Number.isFinite(c.bar)) {
+            const bw = c.w - 8, pct = Math.max(0, Math.min(100, c.bar));
+            ops().push(`0.886 0.910 0.941 rg ${(c.x + 4).toFixed(1)} ${(top - h + 2).toFixed(1)} ${bw.toFixed(1)} 2.6 re f`);
+            if (pct > 0) ops().push(`${hexRgb(c.barColor) || '0.15 0.39 0.92'} rg ${(c.x + 4).toFixed(1)} ${(top - h + 2).toFixed(1)} ${(bw * pct / 100).toFixed(1)} 2.6 re f`);
+          }
         }
         y = top - h;
       };
