@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -120,16 +121,31 @@ class _RunScreenState extends State<RunScreen> {
     }
   }
 
+  // PHASE18_BG: on Android the stream runs as a foreground service (small notification), so tracking
+  // keeps going with the screen off. It only exists while a route is open.
+  LocationSettings _trackingSettings() {
+    if (Platform.isAndroid) {
+      return AndroidSettings(
+        accuracy: LocationAccuracy.bestForNavigation,
+        distanceFilter: 3,
+        intervalDuration: const Duration(seconds: 8),
+        foregroundNotificationConfig: const ForegroundNotificationConfig(
+          notificationTitle: 'Rakshak patrol in progress',
+          notificationText: 'Your location is being recorded for this route.',
+          enableWakeLock: true,
+        ),
+      );
+    }
+    return const LocationSettings(accuracy: LocationAccuracy.bestForNavigation, distanceFilter: 3);
+  }
+
   void _startGpsTracking() {
     _gpsTimer?.cancel();
     _gpsSub?.cancel();
     if (_sessionId == null || _paused) return;
 
     _gpsSub = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.bestForNavigation,
-        distanceFilter: 3,
-      ),
+      locationSettings: _trackingSettings(),
     ).listen(
       (pos) async {
         if (!mounted || _paused || _gpsPingInFlight) return;
@@ -156,13 +172,111 @@ class _RunScreenState extends State<RunScreen> {
     });
   }
 
+  // PHASE18_HANDOVER_APP
+  bool _runEndedShown = false;
+
+  Future<void> _onRunEnded(String notice) async {
+    if (_runEndedShown || !mounted) return;
+    _runEndedShown = true;
+    _gpsTimer?.cancel();
+    _gpsSub?.cancel();
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Route update'),
+        content: Text(notice),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+      ),
+    );
+    if (!mounted) return;
+    Navigator.of(context).pop();
+  }
+
+  Future<void> _handover() async {
+    if (_busy || _sessionId == null) return;
+    List<Map<String, dynamic>> guards;
+    try {
+      guards = await Api.handoverGuards();
+    } on ApiException catch (e) {
+      _snack(e.message);
+      return;
+    }
+    if (guards.isEmpty) {
+      _snack('No colleague is available to hand over to.');
+      return;
+    }
+    if (!mounted) return;
+    String? toId = guards.first['guard_id'].toString();
+    final picked = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('Hand over this route'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${_scanned.length} of ${_cps.length} stops are done. The colleague you choose will see this route waiting for them and continue the rest.',
+                style: const TextStyle(fontSize: 12),
+              ),
+              const SizedBox(height: 12),
+              DropdownButton<String>(
+                isExpanded: true,
+                value: toId,
+                items: [
+                  for (final g in guards)
+                    DropdownMenuItem<String>(value: g['guard_id'].toString(), child: Text(g['full_name'].toString())),
+                ],
+                onChanged: (v) => setLocal(() => toId = v),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, toId), child: const Text('Hand over')),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+
+    await ScanQueue.instance.flush();
+    if (ScanQueue.instance.pendingCount > 0) {
+      _snack('${ScanQueue.instance.pendingCount} scan(s) are still waiting to upload. Connect to the internet and try again.');
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await Api.handoverRun(_sessionId!, picked);
+      _gpsTimer?.cancel();
+      _gpsSub?.cancel();
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _snack('Route handed over.');
+      Navigator.of(context).pop();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _snack(e.message);
+    }
+  }
+
   Future<void> _sendLiveLocation(Position position) async {
     final id = _sessionId;
     if (id == null || _gpsPingInFlight || position.isMocked) return;
     _gpsPingInFlight = true;
     try {
-      await Api.pingRun(id, widget.route['id'].toString(), position.latitude, position.longitude);
+      await Api.pingRun(id, widget.route['id'].toString(), position.latitude, position.longitude, accuracy: position.accuracy);
       _lastPingSentAt = DateTime.now();
+    } on ApiException catch (e) {
+      // PHASE18_HANDOVER_APP: the server says this run was ended (taken over by a colleague, closed...)
+      if (e.status == 409 && e.body['run_ended'] == true) {
+        _onRunEnded((e.body['notice'] ?? 'This route was ended.').toString());
+        return;
+      }
+      rethrow;
     } finally {
       _gpsPingInFlight = false;
     }
@@ -248,6 +362,126 @@ class _RunScreenState extends State<RunScreen> {
     }
   }
 
+  // PHASE18_MANUAL_APP: scan a stop by hand because its QR is damaged or missing (needs internet, never queued).
+  Future<void> _scanManual() async {
+    final open = _cps.where((c) => !_scanned.contains(c['id'].toString())).toList();
+    if (open.isEmpty) {
+      _snack('All checkpoints of this route are already scanned.');
+      return;
+    }
+    String stopId = open.first['id'].toString();
+    String reason = 'DAMAGED';
+    final noteCtl = TextEditingController();
+    final info = await showDialog<Map<String, String>>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('QR code problem'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Choose the stop whose QR is not working. Next you will take a selfie and a photo of the damaged QR. This needs an internet connection.',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+                DropdownButton<String>(
+                  isExpanded: true,
+                  value: stopId,
+                  items: [
+                    for (final c in open)
+                      DropdownMenuItem<String>(value: c['id'].toString(), child: Text(c['name'].toString())),
+                  ],
+                  onChanged: (v) => setLocal(() => stopId = v ?? stopId),
+                ),
+                DropdownButton<String>(
+                  isExpanded: true,
+                  value: reason,
+                  items: const [
+                    DropdownMenuItem(value: 'DAMAGED', child: Text('QR is damaged')),
+                    DropdownMenuItem(value: 'UNREADABLE', child: Text('QR will not scan')),
+                    DropdownMenuItem(value: 'MISSING', child: Text('QR is missing')),
+                    DropdownMenuItem(value: 'OTHER', child: Text('Other')),
+                  ],
+                  onChanged: (v) => setLocal(() => reason = v ?? 'DAMAGED'),
+                ),
+                TextField(
+                  controller: noteCtl,
+                  maxLength: 200,
+                  decoration: const InputDecoration(labelText: 'Note (optional)'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, <String, String>{'cp': stopId, 'reason': reason, 'note': noteCtl.text.trim()}),
+              child: const Text('Continue'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (info == null || !mounted) return;
+
+    final cp = open.firstWhere((c) => c['id'].toString() == info['cp']);
+    final cpId = cp['id'].toString();
+    final cpName = cp['name'].toString();
+
+    final selfieBytes = await captureImage(context, title: 'Step 1 of 2: Take a Selfie', startFront: true);
+    if (selfieBytes == null || !mounted) {
+      _snack('Selfie is required to verify "$cpName".');
+      return;
+    }
+    final selfieStamped = await _stampShot(selfieBytes, 'Guard selfie', cpName);
+
+    final siteBytes = await captureImage(context, title: 'Step 2 of 2: Photo of the damaged QR', startFront: false);
+    if (siteBytes == null || !mounted) {
+      _snack('A photo of the damaged QR is required for "$cpName".');
+      return;
+    }
+    final siteStamped = await _stampShot(siteBytes, 'Damaged QR photo', cpName);
+
+    setState(() => _busy = true);
+    try {
+      final pos = await _position();
+      await Api.submitScan(
+        checkpointId: cpId,
+        qrLat: '',
+        qrLng: '',
+        signature: '',
+        guardLat: pos.latitude,
+        guardLng: pos.longitude,
+        clientScanId: const Uuid().v4(),
+        selfieBase64: base64Encode(selfieStamped),
+        locationPhotoBase64: base64Encode(siteStamped),
+        manualReason: info['reason'],
+        manualNote: info['note'],
+      );
+      if (!mounted) return;
+      setState(() {
+        _scanned.add(cpId);
+        cp['scanned_by'] = Session.name;
+        cp['scanned_at'] = DateTime.now().toUtc().toIso8601String();
+        _busy = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      if (e.isGeofenceLock) return;
+      _snack(e.status == null ? 'No connection: a manual stop needs internet. Try again when you are online.' : e.message);
+      return;
+    }
+
+    await showScanSuccess(context, name: cpName, photo: siteStamped, savedOffline: false);
+    if (!mounted) return;
+    if (_scanned.length >= _cps.length) await _finish();
+  }
+
   Future<void> _scan() async {
     if (_busy || _sessionId == null || _paused) return;
 
@@ -255,6 +489,12 @@ class _RunScreenState extends State<RunScreen> {
       MaterialPageRoute(builder: (_) => const ScannerScreen()),
     );
     if (raw == null || !mounted) return;
+
+    // PHASE18_MANUAL_APP: the guard pressed "QR damaged" on the scanner
+    if (raw == '__manual__') {
+      await _scanManual();
+      return;
+    }
 
     final qr = _parseQr(raw);
     if (qr == null) {
@@ -537,9 +777,11 @@ class _RunScreenState extends State<RunScreen> {
               onSelected: (v) {
                 if (v == 'pause') _pause();
                 if (v == 'end') _end();
+                if (v == 'handover') _handover();
               },
               itemBuilder: (_) => [
                 if (!_paused) const PopupMenuItem(value: 'pause', child: Text('Pause route')),
+                const PopupMenuItem(value: 'handover', child: Text('Hand over to a colleague')),
                 const PopupMenuItem(value: 'end', child: Text('End route')),
               ],
             ),

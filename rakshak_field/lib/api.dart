@@ -175,14 +175,30 @@ if (res.statusCode >= 400) {
     return _request('POST', '/field/runs/start', body: {'round_id': roundId});
   }
 
-  static Future<void> pingRun(String sessionId, String roundId, double lat, double lng) async {
+  static Future<void> pingRun(String sessionId, String roundId, double lat, double lng, {double? accuracy}) async {
     await _request('POST', '/patrols/session/ping', body: {
       'session_id': sessionId,
       'round_id': roundId,
       'lat': lat,
       'lng': lng,
+      if (accuracy != null) 'accuracy': accuracy, // PHASE18_BG
       'is_final_stop': false,
     });
+  }
+
+  // PHASE18_HANDOVER_APP
+  static Future<List<Map<String, dynamic>>> handoverGuards() async {
+    final d = await _request('GET', '/patrols/handover-guards');
+    return ((d['guards'] as List?) ?? []).map((e) => Map<String, dynamic>.from(e as Map)).toList();
+  }
+
+  static Future<void> handoverRun(String sessionId, String toGuardId) async {
+    await _request('POST', '/patrols/handover', body: {'session_id': sessionId, 'to_guard_id': toGuardId});
+  }
+
+  static Future<List<Map<String, dynamic>>> handovers() async {
+    final d = await _request('GET', '/patrols/handovers');
+    return ((d['handovers'] as List?) ?? []).map((e) => Map<String, dynamic>.from(e as Map)).toList();
   }
 
   static Future<void> pauseRun(String sessionId, {String? reason}) async {
@@ -218,6 +234,8 @@ if (res.statusCode >= 400) {
     required String selfieBase64,
     required String locationPhotoBase64,
     int queuedForSeconds = 0,
+    String? manualReason, // PHASE18_MANUAL_APP
+    String? manualNote,
   }) async {
     await _request(
       'POST',
@@ -235,6 +253,8 @@ if (res.statusCode >= 400) {
         'selfie_url': selfieBase64,
         'location_photo_url': locationPhotoBase64,
         if (queuedForSeconds > 30) 'queued_for_seconds': queuedForSeconds,
+        if (manualReason != null) 'manual_reason': manualReason,
+        if (manualReason != null && (manualNote ?? '').isNotEmpty) 'manual_note': manualNote,
       },
     );
   }

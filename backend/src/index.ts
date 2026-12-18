@@ -741,6 +741,9 @@ app.on('GET',    '/api/v1/rounds/:id/scans', adminTiers, requireModule('module_p
 app.on('POST',   '/api/v1/patrols/session/start', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('POST',   '/api/v1/patrols/session/ping', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('POST',   '/api/v1/patrols/sync', requireModule('module_patrol'), requirePermission('patrol_route'))
+app.on('GET',    '/api/v1/patrols/handover-guards', requireModule('module_patrol'), requirePermission('patrol_route'))
+app.on('POST',   '/api/v1/patrols/handover', requireModule('module_patrol'), requirePermission('patrol_route'))
+app.on('GET',    '/api/v1/patrols/handovers', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('GET',    '/api/v1/rounds/:id/live-trail', adminTiers, requireModule('module_patrol'), ownedRow('rounds', 'id', 'id'))
 app.on('GET',    '/api/v1/shifts/active', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('POST',   '/api/v1/shifts/start', requireModule('module_patrol'), requirePermission('patrol_route'))
@@ -1350,7 +1353,7 @@ app.post('/api/v1/patrols/session/ping', async (c) => {
     const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
     const guard_id = payload.sub as string;
 
-    const { session_id, round_id, lat, lng, is_final_stop } = await c.req.json();
+    const { session_id, round_id, lat, lng, is_final_stop, accuracy } = await c.req.json();
     const supabase = getSupabase(c.env);
     const auth = c.get('auth');
     const tenantId = auth?.tenant_id;
@@ -1360,7 +1363,7 @@ app.post('/api/v1/patrols/session/ping', async (c) => {
     }
     const { data: ownedSession, error: sessionError } = await supabase
       .from('patrol_sessions')
-      .select('id, guard_id, tenant_id, round_id, status')
+      .select('id, guard_id, tenant_id, round_id, status, ended_reason, ended_note')
       .eq('id', session_id)
       .eq('guard_id', authenticatedGuardId)
       .eq('tenant_id', tenantId)
@@ -1369,14 +1372,29 @@ app.post('/api/v1/patrols/session/ping', async (c) => {
     if (sessionError) throw sessionError;
     if (!ownedSession) return c.json({ success: false, message: 'Patrol session not found.' }, 404);
     if (ownedSession.status !== 'ACTIVE' && !is_final_stop) {
+      // PHASE18_HANDOVER: tell the app WHY, so it can say so to the guard (old apps ignore the extra fields)
+      if (ownedSession.status === 'ENDED_EARLY' || ownedSession.status === 'COMPLETED') {
+        const note = String((ownedSession as any).ended_note || '').trim();
+        const taken = note.match(/^Handed over to (.+)$/i);
+        const notice = taken ? `Your route was taken over by ${taken[1]}. You can stop patrolling it.`
+          : String((ownedSession as any).ended_reason || '') === 'AUTO_CLOSED' ? 'This route was closed automatically.'
+          : ownedSession.status === 'COMPLETED' ? 'This route is already completed.' : 'This route was ended.';
+        return c.json({ success: false, message: 'Patrol tracking is not active.', run_ended: true, notice }, 409);
+      }
       return c.json({ success: false, message: 'Patrol tracking is not active.' }, 409);
     }
     const validCoordinates = Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
     if (!validCoordinates) return c.json({ success: false, message: 'Invalid GPS coordinates.' }, 400);
     const now = new Date().toISOString();
-    const { error: crumbError } = await supabase.from('patrol_breadcrumbs').insert([{
-      session_id, round_id, guard_id: authenticatedGuardId, lat, lng
-    }]);
+    // PHASE18_BG: store the GPS accuracy (metres) when the app sends it; works even before the SQL column exists
+    const crumbRow: Record<string, any> = { session_id, round_id, guard_id: authenticatedGuardId, lat, lng };
+    const accNum = Number(accuracy);
+    let { error: crumbError } = await supabase.from('patrol_breadcrumbs').insert([
+      Number.isFinite(accNum) && accNum >= 0 && accNum < 100000 ? { ...crumbRow, accuracy: accNum } : crumbRow,
+    ]);
+    if (crumbError && /accuracy/i.test(String((crumbError as any).message || ''))) {
+      ({ error: crumbError } = await supabase.from('patrol_breadcrumbs').insert([crumbRow]));
+    }
     if (crumbError) throw crumbError;
     const updates: Record<string, any> = { last_lat: lat, last_lng: lng, last_ping_at: now };
     if (is_final_stop) { updates.status = 'COMPLETED'; updates.end_time = now; }
@@ -1387,6 +1405,69 @@ app.post('/api/v1/patrols/session/ping', async (c) => {
     return c.json({ success: true, session });
   } catch (error: any) {
     return c.json({ success: false, message: errMsg(error, 'Ping failed') }, 500);
+  }
+});
+
+// PHASE18_HANDOVER: colleagues a guard can hand the route to
+app.get('/api/v1/patrols/handover-guards', async (c) => {
+  try {
+    const a = c.get('auth');
+    if (!a.tenant_id) return c.json({ success: true, guards: [] });
+    const { data } = await getSupabase(c.env).from('guards').select('guard_id, full_name, is_active')
+      .eq('tenant_id', a.tenant_id).eq('tier', 'USER').neq('guard_id', a.guard_id).order('full_name');
+    return c.json({ success: true, guards: (data || []).filter((g: any) => g.is_active !== false && g.full_name).map((g: any) => ({ guard_id: g.guard_id, full_name: g.full_name })) });
+  } catch (error) {
+    return c.json({ success: false, message: errMsg(error) }, 500);
+  }
+});
+
+// PHASE18_HANDOVER: guard A hands the open run to guard B
+app.post('/api/v1/patrols/handover', async (c) => {
+  try {
+    const a = c.get('auth');
+    const { session_id, to_guard_id } = z.object({ session_id: z.string().min(1), to_guard_id: z.string().min(1) }).parse(await c.req.json());
+    const supabase = getSupabase(c.env);
+    const { data: sess } = await supabase.from('patrol_sessions').select('id, guard_id, tenant_id, round_id, status')
+      .eq('id', session_id).eq('guard_id', a.guard_id).maybeSingle();
+    if (!sess || (sess.status !== 'ACTIVE' && sess.status !== 'PAUSED')) return c.json({ success: false, message: 'This route is not open any more.' }, 404);
+    if (to_guard_id === a.guard_id) return c.json({ success: false, message: 'Choose another guard.' }, 400);
+    const { data: to } = await supabase.from('guards').select('guard_id, full_name, tenant_id, is_active').eq('guard_id', to_guard_id).maybeSingle();
+    if (!to || to.tenant_id !== sess.tenant_id || to.is_active === false) return c.json({ success: false, message: 'That guard is not available.' }, 400);
+    const iso = new Date().toISOString();
+    const base: Record<string, any> = { status: 'ENDED_EARLY', end_time: iso, ended_reason: 'OTHER', ended_note: `Handed over to ${to.full_name}`, paused_at: null };
+    let { error } = await supabase.from('patrol_sessions').update({ ...base, handover_to: to.guard_id }).eq('id', sess.id);
+    if (error) ({ error } = await supabase.from('patrol_sessions').update(base).eq('id', sess.id)); // column not created yet
+    if (error) throw error;
+    return c.json({ success: true, handed_to: to.full_name });
+  } catch (error) {
+    if (error instanceof z.ZodError) return c.json({ success: false, message: 'Invalid request.' }, 400);
+    return c.json({ success: false, message: errMsg(error) }, 500);
+  }
+});
+
+// PHASE18_HANDOVER: routes handed over TO the caller (for the banner), still waiting to be taken
+app.get('/api/v1/patrols/handovers', async (c) => {
+  try {
+    const a = c.get('auth');
+    const supabase = getSupabase(c.env);
+    const since = new Date(Date.now() - 8 * 3600000).toISOString();
+    const { data, error } = await supabase.from('patrol_sessions').select('id, round_id, guard_id, end_time')
+      .eq('handover_to', a.guard_id).gte('end_time', since).order('end_time', { ascending: false }).limit(10);
+    if (error) return c.json({ success: true, handovers: [] }); // column not created yet
+    const out: any[] = [];
+    for (const h of data || []) {
+      if (out.some((x) => x.round_id === h.round_id)) continue;
+      const { data: later } = await supabase.from('patrol_sessions').select('id').eq('round_id', h.round_id).gt('start_time', h.end_time).limit(1);
+      if (later && later.length > 0) continue; // somebody (usually me) already took it
+      const board = await computeRouteBoard(supabase, c.env, a.tenant_id, a.guard_id, h.round_id);
+      const r: any = board[0];
+      if (!r || r.status === 'DONE') continue;
+      const { data: from } = await supabase.from('guards').select('full_name').eq('guard_id', h.guard_id).maybeSingle();
+      out.push({ round_id: h.round_id, route: r.name, from: from?.full_name || 'A colleague', at: h.end_time, scanned: r.progress.scanned, total: r.progress.total });
+    }
+    return c.json({ success: true, handovers: out });
+  } catch (error) {
+    return c.json({ success: false, message: errMsg(error) }, 500);
   }
 });
 

@@ -25,6 +25,7 @@ class RoutesScreen extends StatefulWidget {
 
 class _RoutesScreenState extends State<RoutesScreen> {
   List<Map<String, dynamic>> _routes = [];
+  List<Map<String, dynamic>> _handovers = []; // PHASE18_HANDOVER_APP
   bool _loading = true;
   String? _error;
   Timer? _timer;
@@ -48,9 +49,14 @@ class _RoutesScreenState extends State<RoutesScreen> {
     if (!silent) setState(() => _loading = true);
     try {
       final r = await Api.routes();
+      List<Map<String, dynamic>> h = <Map<String, dynamic>>[];
+      try {
+        h = await Api.handovers();
+      } catch (_) {}
       if (!mounted) return;
       setState(() {
         _routes = r;
+        _handovers = h;
         _error = null;
         _loading = false;
       });
@@ -153,6 +159,26 @@ class _RoutesScreenState extends State<RoutesScreen> {
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: [
                   const SliverToBoxAdapter(child: QueueBanner()),
+                  for (final h in _handovers)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(pad.left, 12, pad.right, 0),
+                        child: AppCard(
+                          color: const Color(0xFFFEF3C7),
+                          borderColor: const Color(0xFFF59E0B),
+                          child: Row(children: [
+                            const Icon(Icons.swap_horiz, color: Color(0xFF92400E)),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                '${h['from']} handed "${h['route']}" over to you (${h['scanned']} of ${h['total']} stops done). Open it from the list below to continue.',
+                                style: const TextStyle(fontWeight: FontWeight.w700, color: Color(0xFF92400E), fontSize: 13),
+                              ),
+                            ),
+                          ]),
+                        ),
+                      ),
+                    ),
                   SliverToBoxAdapter(child: Padding(padding: EdgeInsets.fromLTRB(pad.left, 0, pad.right, 0), child: const ZoneChip())),
                   if (_routes.isNotEmpty)
                     SliverToBoxAdapter(

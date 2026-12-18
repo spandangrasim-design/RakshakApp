@@ -27,11 +27,16 @@ class _ScannerScreenState extends State<ScannerScreen> with WidgetsBindingObserv
   Future<void> _cameraQueue = Future<void>.value();
   bool _isDisposing = false;
   bool _found = false;
+  bool _showManual = false; // PHASE18_MANUAL_APP
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // A damaged QR never gives a "failed scan", so the manual button appears after 15 seconds.
+    Future.delayed(const Duration(seconds: 15), () {
+      if (mounted && !_found) setState(() => _showManual = true);
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final animation = ModalRoute.of(context)?.animation;
@@ -223,6 +228,20 @@ class _ScannerScreenState extends State<ScannerScreen> with WidgetsBindingObserv
               ),
             ),
           ),
+          if (_showManual)
+            Positioned(
+              bottom: 96,
+              child: ElevatedButton.icon(
+                onPressed: () async {
+                  if (_found) return;
+                  _found = true;
+                  await _stopScanner();
+                  if (mounted) Navigator.of(context).pop('__manual__');
+                },
+                icon: const Icon(Icons.report_problem_outlined),
+                label: const Text('QR damaged or missing? Scan manually'),
+              ),
+            ),
           const Positioned(
             bottom: 48,
             child: Text(

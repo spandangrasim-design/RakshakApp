@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
@@ -38,6 +39,8 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
   String _lastPingTime = '';
   double? _lastPingLat;
   double? _lastPingLng;
+  List<dynamic> _handovers = []; // PHASE18_HANDOVER_APP
+  bool _runEndedShown = false;
 
   @override
   void initState() {
@@ -48,6 +51,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
   @override
   void dispose() {
     _breadcrumbTimer?.cancel();
+    _stopKeepAlive();
     super.dispose();
   }
 
@@ -93,6 +97,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
     await Future.wait([
       _fetchAssignedRoutes(),
       _syncTodayVerifiedScansFromServer(),
+      _fetchHandovers(),
     ]);
 
     if (mounted) {
@@ -227,6 +232,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
         final data = jsonDecode(res.body);
         if (data['success'] == true && data['session'] != null) {
           _breadcrumbTimer?.cancel();
+          _stopKeepAlive();
           setState(() {
             _activeSessionId = data['session']['id']?.toString();
             _isLiveTracking = true;
@@ -240,6 +246,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
             _sendBreadcrumbPing(
                 roundId: roundId, isFinalStop: false, forceSend: true);
           });
+          _startKeepAlive(); // PHASE18_BG
         }
       }
     } catch (e) {
@@ -278,7 +285,7 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
         }
       }
 
-      await http.post(
+      final http.Response pingRes = await http.post(
         Uri.parse(ApiConfig.sessionPingUrl),
         headers: {
           'Content-Type': 'application/json',
@@ -289,13 +296,26 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
           'round_id': roundId,
           'lat': pos.latitude,
           'lng': pos.longitude,
+          'accuracy': pos.accuracy,
           'is_final_stop': isFinalStop,
         }),
       );
 
+      if (pingRes.statusCode == 409 && !isFinalStop) {
+        // PHASE18_HANDOVER_APP: the server says this run was ended (taken over by a colleague, closed...)
+        try {
+          final b = jsonDecode(pingRes.body);
+          if (b is Map && b['run_ended'] == true) {
+            await _onRunEnded((b['notice'] ?? 'This route was ended.').toString());
+            return;
+          }
+        } catch (_) {}
+      }
+
       if (!mounted) return;
       if (isFinalStop) {
         _breadcrumbTimer?.cancel();
+        _stopKeepAlive();
         setState(() {
           _isLiveTracking = false;
           _activeSessionId = null;
@@ -488,6 +508,155 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
       ),
     );
     return result;
+  }
+
+  // PHASE18_HANDOVER_APP
+  // PHASE18_BG: keeps tracking alive with the screen off (Android foreground service, only while a route is open)
+  StreamSubscription<Position>? _keepAliveSub;
+
+  void _startKeepAlive() {
+    _keepAliveSub?.cancel();
+    try {
+      final LocationSettings settings = Platform.isAndroid
+          ? AndroidSettings(
+              accuracy: LocationAccuracy.high,
+              distanceFilter: 0,
+              intervalDuration: const Duration(seconds: 10),
+              foregroundNotificationConfig: const ForegroundNotificationConfig(
+                notificationTitle: 'Rakshak patrol in progress',
+                notificationText: 'Your location is being recorded for this route.',
+                enableWakeLock: true,
+              ),
+            )
+          : const LocationSettings(accuracy: LocationAccuracy.high);
+      _keepAliveSub = Geolocator.getPositionStream(locationSettings: settings).listen((_) {}, onError: (_) {});
+    } catch (_) {}
+  }
+
+  void _stopKeepAlive() {
+    _keepAliveSub?.cancel();
+    _keepAliveSub = null;
+  }
+
+  Future<void> _fetchHandovers() async {
+    try {
+      final r = await http.get(
+        Uri.parse(ApiConfig.handoversUrl),
+        headers: {'Authorization': 'Bearer $_token'},
+      );
+      final b = jsonDecode(r.body);
+      if (b is Map && b['handovers'] is List && mounted) {
+        setState(() => _handovers = b['handovers'] as List);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _onRunEnded(String notice) async {
+    if (_runEndedShown || !mounted) return;
+    _runEndedShown = true;
+    _breadcrumbTimer?.cancel();
+    _stopKeepAlive();
+    setState(() {
+      _isLiveTracking = false;
+      _activeSessionId = null;
+    });
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Route update'),
+        content: Text(notice),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+      ),
+    );
+    _runEndedShown = false;
+  }
+
+  Future<void> _handoverRoute() async {
+    final sid = _activeSessionId;
+    if (sid == null) return;
+    List<dynamic> guards = [];
+    try {
+      final r = await http.get(
+        Uri.parse(ApiConfig.handoverGuardsUrl),
+        headers: {'Authorization': 'Bearer $_token'},
+      );
+      final b = jsonDecode(r.body);
+      if (b is Map && b['guards'] is List) guards = b['guards'] as List;
+    } catch (_) {}
+    if (!mounted) return;
+    if (guards.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No colleague is available to hand over to.')),
+      );
+      return;
+    }
+    String? toId = guards.first['guard_id'].toString();
+    final picked = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('Hand over this route'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${_verifiedCheckpointIds.length} stops are done. The colleague you choose will see this route waiting for them and continue the rest.',
+                style: const TextStyle(fontSize: 12),
+              ),
+              const SizedBox(height: 12),
+              DropdownButton<String>(
+                isExpanded: true,
+                value: toId,
+                items: [
+                  for (final g in guards)
+                    DropdownMenuItem<String>(
+                      value: g['guard_id'].toString(),
+                      child: Text(g['full_name'].toString()),
+                    ),
+                ],
+                onChanged: (v) => setLocal(() => toId = v),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, toId), child: const Text('Hand over')),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    try {
+      final r = await http.post(
+        Uri.parse(ApiConfig.handoverUrl),
+        headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer $_token'},
+        body: jsonEncode({'session_id': sid, 'to_guard_id': picked}),
+      );
+      final b = jsonDecode(r.body);
+      if (!mounted) return;
+      if (b is Map && b['success'] == true) {
+        _breadcrumbTimer?.cancel();
+        _stopKeepAlive();
+        setState(() {
+          _isLiveTracking = false;
+          _activeSessionId = null;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Route handed over.')),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text((b is Map ? b['message'] : null)?.toString() ?? 'Could not hand over.')),
+        );
+      }
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No connection. Try again when you are online.')),
+      );
+    }
   }
 
   Future<void> _handleScanCheckpoint({
@@ -849,10 +1018,22 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                               ),
                             ),
                           ),
+                          if (_activeSessionId != null)
+                            TextButton.icon(
+                              onPressed: _handoverRoute,
+                              icon: const Icon(Icons.swap_horiz,
+                                  size: 14, color: Colors.white70),
+                              label: const Text(
+                                'Hand over',
+                                style: TextStyle(
+                                    color: Colors.white70, fontSize: 12),
+                              ),
+                            ),
                           if (verifiedCount > 0)
                             TextButton.icon(
                               onPressed: () async {
                                 _breadcrumbTimer?.cancel();
+                                _stopKeepAlive();
                                 setState(() {
                                   _isLiveTracking = false;
                                   _activeSessionId = null;
@@ -895,6 +1076,25 @@ class _PatrolRouteScreenState extends State<PatrolRouteScreen> {
                     ],
                   ),
                 ),
+
+                for (final h in _handovers)
+                  Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFEF3C7),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFFF59E0B)),
+                    ),
+                    child: Text(
+                      '${h['from']} handed "${h['route']}" over to you (${h['scanned']} of ${h['total']} stops done). Start the route to continue.',
+                      style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF92400E),
+                          fontSize: 13),
+                    ),
+                  ),
 
                 Expanded(
                   child: checkpoints.isEmpty

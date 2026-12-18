@@ -19,4 +19,8 @@ class ApiConfig {
   static const String myAssignedRouteUrl = '$apiBase/guards/my-assigned-route';
   static const String sessionStartUrl = '$apiBase/patrols/session/start';
   static const String sessionPingUrl = '$apiBase/patrols/session/ping';
+  // PHASE18_HANDOVER_APP
+  static const String handoverGuardsUrl = '$apiBase/patrols/handover-guards';
+  static const String handoverUrl = '$apiBase/patrols/handover';
+  static const String handoversUrl = '$apiBase/patrols/handovers';
 }
