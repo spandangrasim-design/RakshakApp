@@ -186,7 +186,7 @@ const ENDED_REASON_LABELS: Record<string, string> = {
   EMERGENCY: 'Emergency',
   ROUTE_BLOCKED: 'Route blocked',
   AUTO_CLOSED: 'Auto-closed after timeout',
-  OTHER: 'Other reason',
+  OTHER: 'Other',
 };
 
 function formatEndedReasonText(reason?: string | null, note?: string | null): string {
@@ -327,8 +327,21 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
     let endReason: string | undefined = undefined;
     let handoverNote = '';
 
+    // PHASE16_HANDOVER: a walk that finished a route another guard handed over is "completed together", not a partial run
+    const sessDone = (round.completed_sessions || []).find((cs: any) => {
+      const csStart = new Date(cs.start_time).getTime();
+      const csEnd = cs.end_time ? new Date(cs.end_time).getTime() : Date.now();
+      const firstMs = new Date(first.scan_time).getTime();
+      return cs.guard_id === first.guard_id && (cs.completed_route || cs.status === 'COMPLETED') && firstMs >= csStart - 300000 && firstMs <= csEnd + 300000;
+    });
+    const prevRun: any = runs.length > 0 ? runs[runs.length - 1] : null;
+    const togetherWith = !isCompleted && sessDone && prevRun && prevRun.roundId === round.id && /^Handed over to /i.test(String(prevRun.endReason || '')) ? prevRun : null;
+
     if (isCompleted) {
       runStatus = 'COMPLETED';
+    } else if (togetherWith) {
+      runStatus = 'COMPLETED';
+      handoverNote = `Completed together with ${togetherWith.guardName}: ${togetherWith.verifiedStopsCount} + ${uniqueCps} = ${totalStops}/${totalStops} stops`;
     } else if (isHandover) {
       runStatus = 'PARTIAL';
       endReason = 'Handed over to next guard';
@@ -343,11 +356,21 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
           const firstMs = new Date(first.scan_time).getTime();
           return cs.guard_id === first.guard_id && firstMs >= csStart - 300000 && firstMs <= csEnd + 300000;
         });
-        const sessionReason = matchedSession
-          ? formatEndedReasonText((matchedSession as any).ended_reason, (matchedSession as any).ended_note)
-          : '';
-        endReason = sessionReason || 'Auto-closed after timeout';
-        handoverNote = `No scan activity for 1+ hour (not ended in app) (${uniqueCps}/${totalStops} stops done)`;
+        // PHASE16_REPORT_REASONS: one reason, and it says what really happened.
+        const ms: any = matchedSession || null;
+        const hm = (iso?: string | null) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
+        const tail = `${uniqueCps}/${totalStops} stops done`;
+        const handedOver = !!ms && /^Handed over to /i.test(String(ms.ended_note || ''));
+        if (ms && ms.ended_reason && ms.ended_reason !== 'AUTO_CLOSED') {
+          endReason = handedOver ? String(ms.ended_note) : formatEndedReasonText(ms.ended_reason, ms.ended_note);
+          handoverNote = `${handedOver ? 'Handed over' : 'Ended in the app'}${ms.end_time ? ' at ' + hm(ms.end_time) : ''} · last scan ${hm(last.scan_time)} · ${tail}`;
+        } else if (ms && ms.ended_reason === 'AUTO_CLOSED') {
+          endReason = 'Not ended by the guard: closed automatically';
+          handoverNote = `Last scan ${hm(last.scan_time)} · closed by the system${ms.end_time ? ' at ' + hm(ms.end_time) : ''} · ${tail}`;
+        } else {
+          endReason = 'Not ended in the app';
+          handoverNote = `No scan activity for 1+ hour · last scan ${hm(last.scan_time)} · ${tail}`;
+        }
       } else {
         runStatus = 'IN_PROGRESS';
       }
@@ -436,6 +459,10 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
         status: isDone ? 'COMPLETED' : 'PARTIAL',
         verifiedStopsCount: isDone ? totalStops : 0,
         scans: [],
+        ...(isDone ? {} : {
+          endReason: ((cs as any).ended_reason === 'AUTO_CLOSED' ? 'Not ended by the guard: closed automatically' : formatEndedReasonText((cs as any).ended_reason, (cs as any).ended_note)) || 'Not ended in the app',
+          handoverNote: 'No scans recorded in this session',
+        }),
       });
     }
   }
@@ -1320,9 +1347,16 @@ export const ReportsPage: React.FC = () => {
 
                         <td className="whitespace-nowrap px-3 py-3.5">
                           {run.status === 'COMPLETED' && (
-                            <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-700">
-                              COMPLETED
-                            </span>
+                            <div className="flex max-w-xs flex-col gap-0.5 whitespace-normal break-words">
+                              <span className="inline-flex w-fit items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-700">
+                                COMPLETED
+                              </span>
+                              {run.handoverNote && (
+                                <span className="text-[9px] font-medium leading-snug text-emerald-700 whitespace-normal break-words">
+                                  {run.handoverNote}
+                                </span>
+                              )}
+                            </div>
                           )}
                           {run.status === 'PAUSED' && (
                             <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[10px] font-extrabold text-sky-700">

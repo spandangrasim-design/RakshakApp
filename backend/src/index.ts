@@ -1225,24 +1225,9 @@ app.post('/api/v1/patrols/session/start', async (c) => {
 
     const tenantId = c.get('auth').tenant_id;
 
-    // Lock route if another guard currently holds an ACTIVE or PAUSED session
-    const { data: otherActive } = await supabase
-      .from('patrol_sessions')
-      .select('id, guard_id, status')
-      .eq('round_id', round_id)
-      .in('status', ['ACTIVE', 'PAUSED'])
-      .or('completed_route.is.null,completed_route.eq.false')
-      .neq('guard_id', guard_id)
-      .order('start_time', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (otherActive?.id) {
-      return c.json({
-        success: false,
-        message: 'This route is currently in progress by another guard until completed or ended.'
-      }, 409);
-    }
+    // PHASE16_HANDOVER: blocked only while the other guard is active; after 60 idle minutes the route is handed over
+    const lock = await resolveRouteLockForStart(supabase, tenantId, round_id, guard_id);
+    if (lock.blocked) return c.json({ success: false, message: lock.message }, 409);
 
     // Reuse existing ACTIVE/PAUSED session for this guard + route so back/reopen never creates duplicates
     const { data: myOpenSessions } = await supabase
@@ -2197,6 +2182,54 @@ function currentShift(env: Bindings, shifts: ShiftDef[], nowMs = Date.now()): Sh
 
 const SESSION_COLS = 'id, round_id, guard_id, status, completed_route, start_time, end_time, ended_reason, paused_at, pause_reason, last_ping_at';
 
+// PHASE16_HANDOVER: who has done stops in this cycle (several guards can share one route)
+function routeContributors(scanned: Map<string, { guard_id: string }>, nm: (id: string) => string): { name: string; stops: number }[] {
+  const byGuard = new Map<string, number>();
+  for (const v of scanned.values()) byGuard.set(v.guard_id, (byGuard.get(v.guard_id) || 0) + 1);
+  return [...byGuard.entries()].sort((x, y) => y[1] - x[1]).map(([id, n]) => ({ name: nm(id), stops: n }));
+}
+
+// PHASE16_HANDOVER: another guard's open walk blocks the route only while it is alive. After TAKEOVER_IDLE_MS without a scan or ping,
+// the next guard may start; the old walk is closed as "Handed over to <name>" (reason OTHER keeps the existing database values).
+const TAKEOVER_IDLE_MS = 60 * 60000;
+async function resolveRouteLockForStart(supabase: any, tenantId: string | null | undefined, roundId: string, newGuardId: string): Promise<{ blocked: boolean; message?: string }> {
+  let q = supabase.from('patrol_sessions').select('id, guard_id, status, start_time, last_ping_at')
+    .eq('round_id', roundId).in('status', ['ACTIVE', 'PAUSED']).or('completed_route.is.null,completed_route.eq.false').neq('guard_id', newGuardId);
+  if (tenantId) q = q.eq('tenant_id', tenantId);
+  const { data: others } = await q;
+  if (!others || others.length === 0) return { blocked: false };
+
+  const t = (v: any) => (v ? new Date(v).getTime() : 0);
+  const nowMs = Date.now();
+  const { data: cps } = await supabase.from('checkpoints').select('checkpoint_id').eq('round_id', roundId);
+  const cpIds = (cps || []).map((x: any) => x.checkpoint_id).filter(Boolean);
+  const lastScan = new Map<string, number>();
+  if (cpIds.length > 0) {
+    const since = new Date(Math.min(...others.map((o: any) => t(o.start_time)))).toISOString();
+    const { data: sc } = await supabase.from('scans').select('guard_id, scan_time')
+      .in('guard_id', [...new Set(others.map((o: any) => o.guard_id))]).in('checkpoint_id', cpIds).gte('scan_time', since);
+    for (const s of sc || []) { const x = t(s.scan_time); if (x > (lastScan.get(s.guard_id) || 0)) lastScan.set(s.guard_id, x); }
+  }
+  const lastActivity = (o: any) => Math.max(t(o.last_ping_at), t(o.start_time), lastScan.get(o.guard_id) || 0);
+  const busy = others.filter((o: any) => nowMs - lastActivity(o) < TAKEOVER_IDLE_MS);
+
+  const names = new Map<string, string>();
+  const ids = [...new Set([newGuardId, ...others.map((o: any) => o.guard_id)])];
+  const { data: gs } = await supabase.from('guards').select('guard_id, full_name').in('guard_id', ids);
+  for (const g of gs || []) names.set(g.guard_id, g.full_name);
+
+  if (busy.length > 0) {
+    const o = busy.sort((x: any, y: any) => lastActivity(y) - lastActivity(x))[0];
+    const mins = Math.max(1, Math.round((nowMs - lastActivity(o)) / 60000));
+    return { blocked: true, message: `${names.get(o.guard_id) || 'Another guard'} is on this route (last activity ${mins} min ago). You can take it over after 60 minutes without activity.` };
+  }
+  const iso = new Date(nowMs).toISOString();
+  await supabase.from('patrol_sessions').update({
+    status: 'ENDED_EARLY', end_time: iso, ended_reason: 'OTHER', ended_note: `Handed over to ${names.get(newGuardId) || 'next guard'}`, paused_at: null,
+  }).in('id', others.map((o: any) => o.id));
+  return { blocked: false };
+}
+
 async function computeRouteBoard(supabase: any, env: Bindings, tenant: string | null | undefined, viewerGuardId: string | null, onlyRoundId?: string) {
   const nowMs = Date.now();
   const dayStartIso = startOfSiteDayISO(env);
@@ -2278,6 +2311,7 @@ async function computeRouteBoard(supabase: any, env: Bindings, tenant: string | 
     }
     const total = rCps.length;
     const progress = scanned.size;
+    const contributors = routeContributors(scanned, nm);
 
     const doneSession = rSess.filter((s) => s.completed_route && ms(s.end_time) >= cStart && ms(s.start_time) >= cStart).sort((x, y) => String(y.end_time).localeCompare(String(x.end_time)))[0];
     const active = rSess.filter((s) => s.status === 'ACTIVE' && !s.completed_route);
@@ -2302,7 +2336,8 @@ async function computeRouteBoard(supabase: any, env: Bindings, tenant: string | 
         return { id: x.checkpoint_id, name: x.name, sequence_order: x.sequence_order || idx + 1, scanned: !!sc, scanned_by: sc ? nm(sc.guard_id) : null, scanned_at: sc ? sc.at : null };
       }),
       progress: { scanned: progress, total },
-      done_by: status === 'DONE' ? (doneSession ? nm(doneSession.guard_id) : lastScan ? nm(lastScan.guard_id) : null) : null,
+      done_by: status === 'DONE' ? (contributors.length > 1 ? contributors.map((x) => x.name).join(' + ') : doneSession ? nm(doneSession.guard_id) : lastScan ? nm(lastScan.guard_id) : null) : null,
+      contributors,
       done_at: status === 'DONE' ? (doneSession ? doneSession.end_time : lastScan ? lastScan.at : null) : null,
       on_it: [...new Set(active.map((s) => nm(s.guard_id)))],
       paused_by: [...new Set(paused.map((s) => nm(s.guard_id)))],
@@ -2366,25 +2401,9 @@ app.post('/api/v1/field/runs/start', async (c) => {
       return c.json({ success: true, session_id: route.my_run.session_id, status: route.my_run.status, resumed: true });
     }
 
-    // Lock route while another guard has an ACTIVE or PAUSED session
-    const { data: otherGuardSession } = await supabase
-      .from('patrol_sessions')
-      .select('id, guard_id, status')
-      .eq('tenant_id', a.tenant_id)
-      .eq('round_id', round_id)
-      .in('status', ['ACTIVE', 'PAUSED'])
-      .or('completed_route.is.null,completed_route.eq.false')
-      .neq('guard_id', a.guard_id)
-      .order('start_time', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (otherGuardSession?.id) {
-      return c.json({
-        success: false,
-        message: 'This route is currently in progress by another guard until completed or ended.'
-      }, 409);
-    }
+    // PHASE16_HANDOVER: blocked only while the other guard is active; after 60 idle minutes the route is handed over
+    const lock = await resolveRouteLockForStart(supabase, a.tenant_id, round_id, a.guard_id);
+    if (lock.blocked) return c.json({ success: false, message: lock.message }, 409);
 
     const { data: existingSessions } = await supabase
       .from('patrol_sessions')
