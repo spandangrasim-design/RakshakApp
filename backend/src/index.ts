@@ -139,6 +139,8 @@ const scanSchema = z.object({
   selfie_url: z.string().optional(),
   location_photo_url: z.string().optional(),
   photo_url: z.string().optional(),
+  manual_reason: z.enum(['DAMAGED', 'MISSING', 'UNREADABLE', 'OTHER']).optional(), // PHASE18_MANUAL
+  manual_note: z.string().max(300).optional(),
   queued_for_seconds: z.number().min(0).max(172800).optional() // offline scans: how long the phone held it (the phone's own measurement, so its clock cannot fake the time)
 })
 
@@ -1012,7 +1014,7 @@ app.post('/api/v1/scans', async (c) => {
     const body = await c.req.json();
     const {
       client_scan_id, checkpoint_id, qr_lat, qr_lng, signature,
-      guard_lat, guard_lng, uptime_seconds, selfie_url, location_photo_url, photo_url, queued_for_seconds
+      guard_lat, guard_lng, uptime_seconds, selfie_url, location_photo_url, photo_url, queued_for_seconds, manual_reason, manual_note
     } = scanSchema.parse(body);
 
     const supabase = getSupabase(c.env);
@@ -1020,7 +1022,11 @@ app.post('/api/v1/scans', async (c) => {
     const cp = await loadCheckpointForScan(supabase, auth, checkpoint_id);
     if (!cp) return c.json({ success: false, message: 'Checkpoint not found.' }, 404);
 
-    if (!isValidCheckpointSignature(c.env.QR_SECRET, cp, signature, qr_lat, qr_lng) && !(await legacyQrAccepted(supabase, c.env, auth.tenant_id, cp, signature, qr_lat, qr_lng))) {
+    // PHASE18_MANUAL: a manual (QR damaged) stop needs a photo of the damaged QR; its signature cannot be checked.
+    if (manual_reason && !(location_photo_url || selfie_url || photo_url)) {
+      return c.json({ success: false, message: 'Take a photo of the damaged QR code first.' }, 400);
+    }
+    if (!manual_reason && !isValidCheckpointSignature(c.env.QR_SECRET, cp, signature, qr_lat, qr_lng) && !(await legacyQrAccepted(supabase, c.env, auth.tenant_id, cp, signature, qr_lat, qr_lng))) {
       return c.json({ success: false, message: 'Invalid or forged QR Code detected.' }, 403);
     }
     if (!isGuardNearCheckpoint(c.env, cp, guard_lat, guard_lng)) {
@@ -1093,6 +1099,21 @@ app.post('/api/v1/scans', async (c) => {
       })
       .eq('client_scan_id', client_scan_id)
       .eq('guard_id', guard_id); // can only touch your own scan
+
+    if (manual_reason) {
+      try {
+        const nowIso = new Date().toISOString();
+        const r1 = await supabase.from('scans').update({ is_manual: true, manual_reason, manual_note: manual_note || null })
+          .eq('client_scan_id', client_scan_id).eq('guard_id', guard_id);
+        const r2 = await supabase.from('checkpoints').update({
+          qr_issue_at: nowIso, qr_issue_reason: manual_reason, qr_issue_note: manual_note || null,
+          qr_issue_by: guard_id, qr_issue_photo: finalLocationUrl || finalSelfieUrl || null,
+        }).eq('checkpoint_id', cp.checkpoint_id);
+        if (r1.error || r2.error) console.error('manual stop tag failed (run SQL/023_qr_manual.sql):', String((r1.error || r2.error)?.message || '').slice(0, 200));
+      } catch (manErr: any) {
+        console.error('manual stop tag failed:', String(manErr?.message || manErr).slice(0, 200));
+      }
+    }
 
     let routeCompleted = false;
     let autoCompleteError: string | null = null;
@@ -2868,6 +2889,52 @@ app.post('/api/v1/field/runs/:id/complete', async (c) => {
     return c.json({ success: true, done_at: doneAt });
   } catch (error) {
     return c.json({ success: false, message: errMsg(error, 'Could not complete route') }, 500);
+  }
+});
+
+// PHASE18_MANUAL: stops whose QR needed a manual (photo) scan and have not been fixed yet.
+app.get('/api/v1/qr-issues', async (c) => {
+  try {
+    const supabase = getSupabase(c.env);
+    const { data, error } = await applyTenant(
+      supabase.from('checkpoints').select('checkpoint_id, name, round_id, qr_issue_at, qr_issue_reason, qr_issue_note, qr_issue_by, qr_issue_photo').not('qr_issue_at', 'is', null),
+      scopeTenant(c)
+    ).order('qr_issue_at', { ascending: false });
+    if (error) {
+      if (/qr_issue/i.test(String((error as any).message || ''))) return c.json({ success: true, issues: [] });
+      throw error;
+    }
+    const rows: any[] = data || [];
+    const roundIds = [...new Set(rows.map((r) => r.round_id).filter(Boolean))];
+    const guardIds = [...new Set(rows.map((r) => r.qr_issue_by).filter(Boolean))];
+    const [rr, gg] = await Promise.all([
+      roundIds.length ? supabase.from('rounds').select('id, name').in('id', roundIds) : Promise.resolve({ data: [] as any[] }),
+      guardIds.length ? supabase.from('guards').select('guard_id, full_name').in('guard_id', guardIds) : Promise.resolve({ data: [] as any[] }),
+    ]);
+    const rn = new Map<string, string>(((rr as any).data || []).map((x: any) => [x.id, x.name]));
+    const gn = new Map<string, string>(((gg as any).data || []).map((x: any) => [x.guard_id, x.full_name]));
+    return c.json({
+      success: true,
+      issues: rows.map((r) => ({
+        checkpoint_id: r.checkpoint_id, stop: r.name, route: rn.get(r.round_id) || '', reason: r.qr_issue_reason,
+        note: r.qr_issue_note, reported_at: r.qr_issue_at, reported_by: gn.get(r.qr_issue_by) || '', photo: r.qr_issue_photo,
+      })),
+    });
+  } catch (error) {
+    return c.json({ success: false, message: errMsg(error) }, 500);
+  }
+});
+
+app.post('/api/v1/qr-issues/:id/fixed', async (c) => {
+  try {
+    const supabase = getSupabase(c.env);
+    const { data: found } = await applyTenant(supabase.from('checkpoints').select('checkpoint_id'), scopeTenant(c)).eq('checkpoint_id', c.req.param('id')).maybeSingle();
+    if (!found) return c.json({ success: false, message: 'Stop not found.' }, 404);
+    const { error } = await supabase.from('checkpoints').update({ qr_issue_at: null, qr_issue_reason: null, qr_issue_note: null, qr_issue_by: null, qr_issue_photo: null }).eq('checkpoint_id', c.req.param('id'));
+    if (error) throw error;
+    return c.json({ success: true });
+  } catch (error) {
+    return c.json({ success: false, message: errMsg(error) }, 500);
   }
 });
 

@@ -13,6 +13,52 @@ import type { QRData } from '../components/QRSheetPDF';
 // Point this to your backend domain (leave empty string '' if same origin)
 const API_BASE = API_ROOT;
 
+// PHASE18_MANUAL: stops whose QR was damaged and scanned by hand (photo) - waiting for a new QR.
+function QrIssuesPanel() {
+  const [issues, setIssues] = useState<any[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const load = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/qr-issues`);
+      const d = await res.json();
+      if (d.success) setIssues(d.issues || []);
+    } catch { /* the list is optional */ }
+  };
+  useEffect(() => { load(); }, []);
+  const fixed = async (id: string) => {
+    setBusy(id);
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/qr-issues/${id}/fixed`, { method: 'POST' });
+      const d = await res.json();
+      if (!d.success) throw new Error(d.message);
+      await load();
+    } catch (e: any) { alert(e.message || 'Could not update.'); }
+    setBusy(null);
+  };
+  if (issues.length === 0) return null;
+  return (
+    <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 shadow-xs">
+      <div className="mb-2 text-sm font-bold text-amber-900">QR needs fixing ({issues.length})</div>
+      <div className="space-y-2">
+        {issues.map((i) => (
+          <div key={i.checkpoint_id} className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-200 bg-white p-2.5">
+            {i.photo ? <a href={i.photo} target="_blank" rel="noreferrer"><img src={i.photo} alt="damaged QR" className="h-14 w-14 rounded-lg object-cover" /></a> : null}
+            <div className="min-w-0 flex-1 text-xs text-slate-700">
+              <div className="font-bold text-slate-900">{i.stop} <span className="font-normal text-slate-500">· {i.route}</span></div>
+              <div>{String(i.reason || '').toLowerCase()}{i.note ? ` - ${i.note}` : ''}</div>
+              <div className="text-[11px] text-slate-500">{i.reported_by ? `by ${i.reported_by}, ` : ''}{i.reported_at ? new Date(i.reported_at).toLocaleString() : ''}</div>
+            </div>
+            <button type="button" disabled={busy === i.checkpoint_id} onClick={() => fixed(i.checkpoint_id)}
+              className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50">
+              Mark fixed
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 interface Checkpoint {
   id: string;
   name: string;
@@ -1272,6 +1318,7 @@ const QRGenerator: React.FC = () => {
         {/* SAVED ROUNDS WORKSPACE */}
         {routeWorkspace === 'routes' && (
           <div className="space-y-4">
+            <QrIssuesPanel />
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
               <div className="flex flex-wrap items-center gap-1.5">
                 {([
