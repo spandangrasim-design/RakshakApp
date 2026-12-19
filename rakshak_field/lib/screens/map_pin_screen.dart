@@ -244,7 +244,14 @@ class _MapPinScreenState extends State<MapPinScreen> {
                       Expanded(
                         child: ElevatedButton(
                           onPressed: okPin ? () => Navigator.pop(context, pin) : null,
-                          style: ElevatedButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+                          style: ElevatedButton.styleFrom(
+                            minimumSize: const Size.fromHeight(44),
+                            backgroundColor: okPin ? const Color(0xFF2748D6) : const Color(0xFFE2E8F0),
+                            foregroundColor: okPin ? Colors.white : const Color(0xFF475569),
+                            disabledBackgroundColor: const Color(0xFFE2E8F0),
+                            disabledForegroundColor: const Color(0xFF475569),
+                            elevation: okPin ? 2 : 0,
+                          ), // PHASE20_BTN
                           child: const Text('Use this location'),
                         ),
                       ),

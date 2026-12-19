@@ -7747,7 +7747,7 @@ async function sendPlantIncidentEmail(
     ['Plant Name', params.plantName || 'Not assigned'],
     ['Location', incidentText(incident?.description || params.description).location],
     ['Observation', observation], ['Description', incidentText(incident?.description || params.description).description],
-    ['GPS', incident && hasIncidentGps(incident) ? `${incident.gps_latitude}, ${incident.gps_longitude} (${incident.gps_source === 'MAP_PIN' ? 'manual pin on map, gallery photo' : 'accuracy ' + incident.gps_accuracy_m + ' m'})${incidentGpsNote(incident)}` : (incidentGalleryOnly(incident) ? 'Gallery photo - location not verified' : 'Unavailable')],
+    // PHASE20_EMAIL: no GPS row in the incident e-mail (the location stays in the portal, GIS map and reports)
     ['Reported On', reportedOn], ['Reported By', reporter?.full_name || 'Not recorded'],
     ['Evidence', files.length ? `${files.length} photo(s) attached${files.length < photoUrls.length ? ` of ${photoUrls.length}` : ''}` : photoUrls.length ? 'Photo recorded; attachment unavailable' : 'No photo attached'],
     ...(groupLabel ? [['Assignment Group', groupLabel]] : []),
