@@ -418,7 +418,12 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
           handoverNote = `Last scan ${hm(last.scan_time)} · closed by the system${ms.end_time ? ' at ' + hm(ms.end_time) : ''} · ${tail}`;
         } else {
           endReason = 'Not ended in the app';
-          handoverNote = `No scan activity for 1+ hour · last scan ${hm(last.scan_time)} · ${tail}`;
+          // PHASE21_AUTOCLOSE_TIME: how long it has been quiet and when the system will close it (8 h after the last scan)
+          const quietMin = Math.max(60, Math.floor(msSinceLast / 60000));
+          const quietText = quietMin >= 120 ? `${Math.floor(quietMin / 60)} h ${quietMin % 60} m` : `${quietMin} min`;
+          const closeAtMs = new Date(last.scan_time).getTime() + 8 * 3600000;
+          const closeAtText = new Date(closeAtMs).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+          handoverNote = `No scan for ${quietText} · last scan ${hm(last.scan_time)} · ${tail} · ${closeAtMs > Date.now() ? `auto-closes ${closeAtText}` : 'auto-close is due (checked every 10 min)'}`;
         }
       } else {
         runStatus = 'IN_PROGRESS';

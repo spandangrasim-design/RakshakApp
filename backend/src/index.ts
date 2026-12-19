@@ -3237,7 +3237,7 @@ function reportWorkTableHtml(rows: { guardId: string; name: string; window: stri
 const reportMarkText = (m: 'ok' | 'warn' | 'no') => (m === 'ok' ? '✅' : m === 'warn' ? '✅ ⚠' : '❌');
 
 // Runs that were left open for far too long are closed by the scheduler so the board never shows ghosts.
-// PHASE16_IDLE_AUTOCLOSE: closed 8 hours after the LAST ACTIVITY (latest scan or app ping), never earlier than 8 hours after the start.
+// PHASE21_SCAN_ONLY: closed 8 hours after the LAST SCAN (or 8 hours after the start if there is no scan). App pings do NOT count.
 // Hard stop: 24 hours after the start, whatever the phone is doing.
 const IDLE_AUTOCLOSE_MS = 8 * 3600000;
 const HARD_AUTOCLOSE_MS = 24 * 3600000;
@@ -3253,7 +3253,7 @@ async function closeStaleRuns(env: Bindings) {
   for (const s of cands || []) {
     const startMs = t(s.start_time);
     if (nowMs - startMs >= HARD_AUTOCLOSE_MS) { toClose.push(s.id); continue; }
-    let last = Math.max(startMs, t(s.last_ping_at));
+    let last = startMs; // PHASE21_SCAN_ONLY: pings no longer keep a run open
     const { data: cps } = await supabase.from('checkpoints').select('checkpoint_id').eq('round_id', s.round_id);
     const ids = (cps || []).map((x: any) => x.checkpoint_id).filter(Boolean);
     if (ids.length > 0) {
