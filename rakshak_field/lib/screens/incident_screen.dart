@@ -9,6 +9,9 @@ import 'package:uuid/uuid.dart';
 import '../api.dart';
 import '../session.dart';
 import '../theme/app_theme.dart';
+import 'package:latlong2/latlong.dart'; // PHASE20_PIN
+import '../geofence/geofence_core.dart';
+import 'map_pin_screen.dart';
 import 'camera_capture_screen.dart';
 
 /// Shows only the fields this guard is allowed to fill, numbered 1..n with no gaps.
@@ -28,6 +31,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
   late String _plantName = Api.plants.isNotEmpty ? Api.plants.first : '';
   String _category = 'Security / Patrol';
   final List<Uint8List> _photos = [];
+  LatLng? _pin; // PHASE20_PIN: location chosen on the map for gallery-only incidents
   final List<String> _photoSources = []; // PHASE20_GALLERY: 'camera' or 'gallery', same order as _photos
   bool _sending = false;
   final _gps = IncidentGpsController();
@@ -79,6 +83,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
     setState(() {
       _photos.add(bytes);
       _photoSources.add('camera');
+      _pin = null; // a camera photo brings the live location back
     });
   }
 
@@ -103,7 +108,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('Choose from gallery'),
-              subtitle: const Text('No location is recorded for gallery photos'),
+              subtitle: const Text('You can choose the real place on a map'),
               onTap: () => Navigator.pop(ctx, ImageSource.gallery),
             ),
           ],
@@ -135,7 +140,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
         }
       });
       if (files.length > room) _toast('Only 5 photos are allowed. Extra photos were ignored.');
-      _toast('Gallery photo added. Its location will not be recorded.');
+      _toast('Gallery photo added. You can choose the real place on the map below.');
     } catch (_) {
       if (mounted) _toast('Could not open the gallery.');
     }
@@ -145,7 +150,22 @@ class _IncidentScreenState extends State<IncidentScreen> {
     setState(() {
       _photos.removeAt(index);
       if (index < _photoSources.length) _photoSources.removeAt(index);
+      if (!(_photoSources.isNotEmpty && _photoSources.every((s) => s == 'gallery'))) _pin = null;
     });
+  }
+
+  bool get _galleryOnly =>
+      _fields.contains('photo') &&
+      _photos.isNotEmpty &&
+      _photoSources.length == _photos.length &&
+      _photoSources.every((s) => s == 'gallery');
+
+  Future<void> _pickPin() async {
+    final p = await Navigator.push<LatLng>(
+      context,
+      MaterialPageRoute(builder: (_) => MapPinScreen(policy: GeofenceService.instance.currentPolicy)),
+    );
+    if (p != null && mounted) setState(() => _pin = p);
   }
 
   // PHASE20_POLISH: the Submit button is highlighted once there is enough to send
@@ -190,14 +210,11 @@ class _IncidentScreenState extends State<IncidentScreen> {
 
     setState(() => _sending = true);
     try {
-      final galleryOnly = _fields.contains('photo') &&
-          _photos.isNotEmpty &&
-          _photoSources.length == _photos.length &&
-          _photoSources.every((s) => s == 'gallery');
-      if (galleryOnly) {
-        payload['gps_status'] = 'UNAVAILABLE'; // gallery photos only: no location
-      } else {
-        payload.addAll(await _gps.forSubmission());
+      payload.addAll(await _gps.forSubmission()); // the guard's live location is the default
+      if (_galleryOnly && _pin != null) {
+        payload['location_source'] = 'MAP_PIN'; // the server uses the pin instead of the live location
+        payload['pin_latitude'] = _pin!.latitude;
+        payload['pin_longitude'] = _pin!.longitude;
       }
       if (!mounted) return;
       await Api.createIncident(payload);
@@ -373,6 +390,10 @@ class _IncidentScreenState extends State<IncidentScreen> {
                 ),
               ),
             const SizedBox(height: 18),
+          ],
+          if (_galleryOnly) ...[
+            GalleryPinCard(pin: _pin, onPick: _pickPin, onClear: () => setState(() => _pin = null)),
+            const SizedBox(height: 12),
           ],
           IncidentGpsCard(controller: _gps, locked: _sending),
           const SizedBox(height: 16),

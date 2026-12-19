@@ -202,6 +202,7 @@ class GeofenceService with WidgetsBindingObserver {
 
   /// Only industries that actually use geofencing pay for GPS lookups on every request.
   bool get wantsFix => _policy?.enforced == true;
+  GeoPolicy? get currentPolicy => _policy; // PHASE20_PIN: used by the map pin screen
   String get apiHost => _apiBase.isEmpty ? '' : Uri.parse(_apiBase).host;
 
   /// Safe to call many times; only the first call after sign-in does the work.

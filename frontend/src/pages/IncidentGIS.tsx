@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import L from 'leaflet';
 import { API_V1 } from '../lib/api';
 
-type Incident = { case_number?: number; client_incident_id?: string; incident_id?: string; title?: string; plant_name?: string; priority?: string; status?: string; reported_at: string; gps_latitude?: number; gps_longitude?: number; gps_accuracy_m?: number; gps_status?: string; photo_sources?: string[] };
+type Incident = { case_number?: number; client_incident_id?: string; incident_id?: string; title?: string; plant_name?: string; priority?: string; status?: string; reported_at: string; gps_latitude?: number; gps_longitude?: number; gps_accuracy_m?: number; gps_status?: string; photo_sources?: string[]; gps_source?: string };
 const valid = (i: Incident) => typeof i.gps_latitude === 'number' && Math.abs(i.gps_latitude) <= 85.0511 && typeof i.gps_longitude === 'number' && Math.abs(i.gps_longitude) <= 180;
 const today = () => new Date(Date.now() + 19800000).toISOString().slice(0,10);
 const label = (i: Incident) => i.case_number == null ? 'Incident' : `RKS-${String(i.case_number).padStart(6,'0')}`;
@@ -50,9 +50,9 @@ export default function IncidentGIS({onBack}: {onBack: () => void}) {
     for(const i of mapped){const key=`${i.gps_latitude},${i.gps_longitude}`; groups.set(key,[...(groups.get(key)||[]),i]);}
     for(const items of groups.values()) {
       const i=items[0], point: L.LatLngTuple=[i.gps_latitude!,i.gps_longitude!]; points.push(point);
-      const marker=L.circleMarker(point,{radius:items.length>1?12:8,color:'#fff',weight:2,fillColor:color(i),fillOpacity:0.95}).addTo(map);
+      const manual=i.gps_source==='MAP_PIN'; /* PHASE20_PIN: dashed ring = pinned by hand */ const marker=L.circleMarker(point,{radius:items.length>1?12:8,color:manual?color(i):'#fff',weight:manual?3:2,dashArray:manual?'4':undefined,fillColor:color(i),fillOpacity:manual?0.3:0.95}).addTo(map);
       const popup=document.createElement('div');
-      for(const item of items){const line=document.createElement('p');line.textContent=`${label(item)} · ${item.title||''} · ${item.priority||'Unspecified'} · GPS ±${item.gps_accuracy_m ?? 'unknown'} m`;popup.appendChild(line);}
+      for(const item of items){const line=document.createElement('p');line.textContent=`${label(item)} · ${item.title||''} · ${item.priority||'Unspecified'} · ${item.gps_source==='MAP_PIN' ? 'MANUAL PIN' : 'GPS ±'+(item.gps_accuracy_m ?? 'unknown')+' m'}`;popup.appendChild(line);}
       marker.bindPopup(popup); if(items.length>1) marker.bindTooltip(String(items.length),{permanent:true,direction:'center'});
     }
     if(points.length) map.fitBounds(L.latLngBounds(points),{padding:[35,35],maxZoom:18});
@@ -64,7 +64,7 @@ export default function IncidentGIS({onBack}: {onBack: () => void}) {
   const prioCls = (p?: string) => /^P1\b/i.test(p || '') ? 'border-red-200 bg-red-50 text-red-700' : /^P2\b/i.test(p || '') ? 'border-orange-200 bg-orange-50 text-orange-700' : /^P3\b/i.test(p || '') ? 'border-amber-200 bg-amber-50 text-amber-700' : 'border-slate-200 bg-slate-50 text-slate-600';
   const statusCls = (s?: string) => /RESOLVED|CLOSED/i.test(s || '') ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-amber-200 bg-amber-50 text-amber-700';
   const gpsText = (i: Incident) => valid(i)
-    ? (typeof i.gps_accuracy_m === 'number' ? `±${Math.round(i.gps_accuracy_m * 10) / 10} m` : '±unknown')
+    ? (i.gps_source === 'MAP_PIN' ? 'Manual pin on map' : (typeof i.gps_accuracy_m === 'number' ? `±${Math.round(i.gps_accuracy_m * 10) / 10} m` : '±unknown') + (Array.isArray(i.photo_sources) && i.photo_sources.length > 0 && i.photo_sources.every((x) => x === 'gallery') ? ' · gallery photo' : ''))
     : (Array.isArray(i.photo_sources) && i.photo_sources.length > 0 && i.photo_sources.every((x) => x === 'gallery') ? 'Gallery photo · no location' : 'Unavailable');
   const kpis: [string, number][] = [
     ['Loaded incidents', filtered.length],
@@ -113,7 +113,7 @@ export default function IncidentGIS({onBack}: {onBack: () => void}) {
           {enabled
             ? <div ref={host} className="overflow-hidden rounded-xl border border-slate-200" style={{ height: 440, zIndex: 0 }} />
             : <p className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-10 text-center text-xs font-semibold text-slate-500">Enable imagery only if approved for your plant.</p>}
-          <p className="mt-3 text-[11px] text-slate-500">Red: P1 · Orange: P2 · Amber: P3 · Blue: other. Identical coordinates are grouped.</p>
+          <p className="mt-3 text-[11px] text-slate-500">Red: P1 · Orange: P2 · Amber: P3 · Blue: other. Identical coordinates are grouped. Dashed ring = location pinned by hand (gallery photo).</p>
         </div>
 
         <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-xs">

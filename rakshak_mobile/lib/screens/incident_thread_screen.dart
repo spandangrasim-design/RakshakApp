@@ -64,13 +64,13 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
             ListTile(
               leading: const Icon(Icons.camera_alt_outlined),
               title: const Text('Take photo now'),
-              subtitle: const Text('Your live location is recorded'),
+              subtitle: const Text('Use the camera'),
               onTap: () => Navigator.pop(ctx, ImageSource.camera),
             ),
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('Choose from gallery'),
-              subtitle: const Text('No location is recorded for gallery photos'),
+              subtitle: const Text('Pick an existing photo'),
               onTap: () => Navigator.pop(ctx, ImageSource.gallery),
             ),
           ],
@@ -481,3 +481,4 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
     );
   }
 }
+// PHASE20_PIN

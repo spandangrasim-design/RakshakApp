@@ -15,6 +15,9 @@ import '../services/incident_service.dart';
 import '../services/local_db_service.dart';
 import '../services/sync_service.dart';
 import '../theme/app_theme.dart';
+import 'package:latlong2/latlong.dart'; // PHASE20_PIN
+import '../geofence/geofence_core.dart';
+import 'map_pin_screen.dart';
 
 class IncidentReportScreen extends StatefulWidget {
   const IncidentReportScreen({super.key});
@@ -60,6 +63,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
   String? _photoBase64;
   Uint8List? _photoBytes;
   bool _photoFromGallery = false; // PHASE20_GALLERY
+  LatLng? _pin; // PHASE20_PIN: location chosen on the map for a gallery photo
   final ImagePicker _picker = ImagePicker();
 
   final List<String> _quickTemplates = [
@@ -145,7 +149,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('Choose from gallery'),
-              subtitle: const Text('No location is recorded for gallery photos'),
+              subtitle: const Text('You can choose the real place on a map'),
               onTap: () => Navigator.pop(ctx, ImageSource.gallery),
             ),
           ],
@@ -169,6 +173,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
         setState(() {
           _photoBytes = bytes;
           _photoFromGallery = source == ImageSource.gallery;
+          if (!_photoFromGallery) _pin = null;
           _photoBase64 = 'data:image/jpeg;base64,${base64Encode(bytes)}';
         });
       }
@@ -176,8 +181,17 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       debugPrint('Photo error: $e');
     }
     if (mounted && _photoBytes != null && _photoFromGallery) {
-      _showSnack('Gallery photo added. Its location will not be recorded.', Colors.black87);
+      _showSnack('Gallery photo added. You can choose the real place on the map below.', Colors.black87);
     }
+  }
+
+  // PHASE20_PIN: open the map and let the guard drop a pin
+  Future<void> _pickPin() async {
+    final p = await Navigator.push<LatLng>(
+      context,
+      MaterialPageRoute(builder: (_) => MapPinScreen(policy: GeofenceService.instance.currentPolicy)),
+    );
+    if (p != null && mounted) setState(() => _pin = p);
   }
 
   void _showSnack(String text, Color color, {int seconds = 4}) {
@@ -236,10 +250,11 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       'reported_at': DateTime.now().toIso8601String(),
     };
 
-    if (_photoBase64 != null && _photoFromGallery) {
-      payload['gps_status'] = 'UNAVAILABLE'; // gallery photo only: no location
-    } else {
-      payload.addAll(await _gps.forSubmission());
+    payload.addAll(await _gps.forSubmission()); // the guard's live location is the default
+    if (_photoBase64 != null && _photoFromGallery && _pin != null) {
+      payload['location_source'] = 'MAP_PIN'; // the server uses the pin instead of the live location
+      payload['pin_latitude'] = _pin!.latitude;
+      payload['pin_longitude'] = _pin!.longitude;
     }
     if (!mounted) return;
     final connectivity = await Connectivity().checkConnectivity();
@@ -726,6 +741,10 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                 ),
             ],
             const SizedBox(height: 28),
+            if (_photoBase64 != null && _photoFromGallery) ...[
+              GalleryPinCard(pin: _pin, onPick: _pickPin, onClear: () => setState(() => _pin = null)),
+              const SizedBox(height: 12),
+            ],
             IncidentGpsCard(controller: _gps, locked: _isSubmitting),
             const SizedBox(height: 16),
             ElevatedButton.icon(

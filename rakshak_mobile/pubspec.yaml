@@ -32,6 +32,8 @@ dependencies:
   connectivity_plus: ^6.0.3
   uuid: ^4.3.3
   image_picker: ^1.0.4
+  flutter_map: ^7.0.2 # PHASE20_PIN (map to pin a location)
+  latlong2: ^0.9.1
   system_clock: ^3.0.0 #access system clock 
 
 dev_dependencies:
