@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 
 import '../api.dart';
 import '../session.dart';
+import '../theme/app_theme.dart';
 import 'camera_capture_screen.dart';
 
 /// Shows only the fields this guard is allowed to fill, numbered 1..n with no gaps.
@@ -145,6 +146,13 @@ class _IncidentScreenState extends State<IncidentScreen> {
       _photos.removeAt(index);
       if (index < _photoSources.length) _photoSources.removeAt(index);
     });
+  }
+
+  // PHASE20_POLISH: the Submit button is highlighted once there is enough to send
+  bool _incidentReady() {
+    final needsText = _fields.contains('title') || _fields.contains('description');
+    if (!needsText) return true;
+    return _title.text.trim().isNotEmpty || _desc.text.trim().isNotEmpty;
   }
 
   Future<void> _submit() async {
@@ -293,20 +301,14 @@ class _IncidentScreenState extends State<IncidentScreen> {
                   'Evidence Photos (${_photos.length}/5)',
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
-                if (_photos.length < 5)
-                  TextButton.icon(
-                    onPressed: _sending ? null : _addPhoto,
-                    icon: const Icon(Icons.add_a_photo_outlined),
-                    label: Text(_photos.isEmpty ? 'Take Photo' : 'Add More'),
-                  ),
               ],
             ),
             const SizedBox(height: 6),
             if (_photos.isEmpty)
               OutlinedButton.icon(
                 onPressed: _sending ? null : _addPhoto,
-                icon: const Icon(Icons.camera_alt_outlined),
-                label: const Text('Capture Incident Photo (Up to 5)'),
+                icon: const Icon(Icons.add_a_photo_outlined),
+                label: const Text('Add Incident Photo (Up to 5)'),
                 style: OutlinedButton.styleFrom(
                     minimumSize: const Size.fromHeight(48)),
               )
@@ -374,11 +376,23 @@ class _IncidentScreenState extends State<IncidentScreen> {
           ],
           IncidentGpsCard(controller: _gps, locked: _sending),
           const SizedBox(height: 16),
-          ElevatedButton(
-            onPressed: _sending ? null : _submit,
-            style: ElevatedButton.styleFrom(
-                minimumSize: const Size.fromHeight(48)),
-            child: Text(_sending ? 'Submitting...' : 'Submit Incident Report'),
+          AnimatedBuilder(
+            animation: Listenable.merge([_title, _desc]),
+            builder: (context, _) {
+              final ready = !_sending && _incidentReady();
+              return ElevatedButton(
+                onPressed: _sending ? null : _submit,
+                style: ElevatedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(48),
+                  backgroundColor: ready ? AppColors.brand : AppColors.line,
+                  foregroundColor: ready ? Colors.white : AppColors.inkSoft,
+                  disabledBackgroundColor: AppColors.line,
+                  disabledForegroundColor: AppColors.inkSoft,
+                  elevation: ready ? 2 : 0,
+                ),
+                child: Text(_sending ? 'Submitting...' : 'Submit Incident Report'),
+              );
+            },
           ),
         ],
       ),
