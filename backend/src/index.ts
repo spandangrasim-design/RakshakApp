@@ -4566,7 +4566,7 @@ async function generateTypedReport(
               <td style="${cellRow}font-size:11px;">${i.reported_at ? esc(localHM(env, new Date(i.reported_at).getTime())) : '—'}</td>
               <td style="${cellRow}"><strong>${esc(i.priority || 'P3')}</strong></td>
               <td style="${cellRow}"><strong>${esc(i.title || 'Incident')}</strong><div style="font-size:11px;color:#64748b;">${esc(incidentText(i.description).description)}</div></td>
-              <td style="${cellRow}">${esc(i.plant_name || '')} / ${esc(incidentText(i.description).location)}<div>${hasIncidentGps(i) ? `Pin ${idx + 1}: ${i.gps_latitude.toFixed(6)}, ${i.gps_longitude.toFixed(6)} (${i.gps_accuracy_m} m)` : 'GPS unavailable'}</div></td>
+              <td style="${cellRow}">${esc(i.plant_name || '')} / ${esc(incidentText(i.description).location)}<div>${hasIncidentGps(i) ? `Pin ${idx + 1}: ${i.gps_latitude.toFixed(6)}, ${i.gps_longitude.toFixed(6)} (${i.gps_accuracy_m} m)` : (incidentGalleryOnly(i) ? 'Gallery photo - location not verified' : 'GPS unavailable')}</div></td>
               <td style="${cellRow}">${esc(guardById.get(String(i.guard_id))?.full_name || 'Field Guard')}</td>
               <td style="${cellRow}">${esc(i.status || 'OPEN')}</td>
             </tr>`).join('')}
@@ -6436,6 +6436,11 @@ function incidentGps(body: any): Record<string, any> {
   }
   return { gps_status: ['LOCATION_DISABLED','PERMISSION_DENIED','TIMEOUT','UNAVAILABLE'].includes(body.gps_status) ? body.gps_status : 'UNAVAILABLE' };
 }
+// PHASE20_GALLERY: an incident whose photos are ALL from the phone gallery has no verified location
+function incidentGalleryOnly(i: any): boolean {
+  const s = i && i.photo_sources;
+  return Array.isArray(s) && s.length > 0 && s.every((x: any) => x === 'gallery');
+}
 function hasIncidentGps(i: any): boolean {
   return typeof i.gps_latitude === 'number' && Math.abs(i.gps_latitude) <= 90 && typeof i.gps_longitude === 'number' && Math.abs(i.gps_longitude) <= 180;
 }
@@ -6524,11 +6529,15 @@ app.post('/api/v1/incidents', async (c) => {
       rawPhotos.push(photo_url.trim());
     }
     const storedPhotoUrls: string[] = [];
-    for (const p of rawPhotos) {
-      const up = await storeImage(c.env.R2_BUCKET, url.origin, 'incidents', 'photo', p);
-      if (up) storedPhotoUrls.push(up);
+    const storedPhotoSources: string[] = [];
+    const photoSourcesIn: any[] = Array.isArray(body.photo_sources) ? body.photo_sources : [];
+    for (let pi = 0; pi < rawPhotos.length; pi++) {
+      const up = await storeImage(c.env.R2_BUCKET, url.origin, 'incidents', 'photo', rawPhotos[pi]);
+      if (up) { storedPhotoUrls.push(up); storedPhotoSources.push(photoSourcesIn[pi] === 'gallery' ? 'gallery' : 'camera'); }
     }
     const finalPhotoUrl = storedPhotoUrls[0] || null;
+    // PHASE20_GALLERY: only gallery photos -> never store a location for this incident
+    const galleryOnly = storedPhotoSources.length > 0 && storedPhotoSources.every((x) => x === 'gallery');
 
     // PHASE12_INCIDENT_GROUPS: the alert goes to the plant (if plant routing is on) and/or the assignment group (if groups are on).
     const routing = incidentRouting(authCtx);
@@ -6546,7 +6555,7 @@ app.post('/api/v1/incidents', async (c) => {
     }
 
     const insertRecord: Record<string, any> = {
-      ...incidentGps(body),
+      ...incidentGps(galleryOnly ? {} : body),
       client_incident_id: incidentUuid,
       guard_id: resolvedGuardId,
       title: title || (description ? description.substring(0, 40) : 'Security Incident'),
@@ -6587,7 +6596,7 @@ app.post('/api/v1/incidents', async (c) => {
 
     if (error) {
       const basicRecord = {
-        ...incidentGps(body),
+        ...incidentGps(galleryOnly ? {} : body),
         client_incident_id: incidentUuid,
         guard_id: resolvedGuardId,
         title: insertRecord.title,
@@ -6609,6 +6618,14 @@ app.post('/api/v1/incidents', async (c) => {
         .single();
       if (retry.error) return c.json({ success: false, message: 'Database error', error: retry.error }, 500);
       data = retry.data;
+    }
+
+    // PHASE20_GALLERY: remember which photos came from the gallery (separate update: works even if SQL/026 was not run)
+    if (storedPhotoSources.length > 0) {
+      try {
+        const srcUpd = await supabase.from('incidents').update({ photo_sources: storedPhotoSources }).eq('client_incident_id', incidentUuid);
+        if (srcUpd.error) console.warn('photo_sources not saved (run SQL/026_gallery_photos.sql):', srcUpd.error.message);
+      } catch (_) {}
     }
 
     // Only dispatch Gmail if licensed to this tenant
@@ -7700,7 +7717,7 @@ async function sendPlantIncidentEmail(
     ['Plant Name', params.plantName || 'Not assigned'],
     ['Location', incidentText(incident?.description || params.description).location],
     ['Observation', observation], ['Description', incidentText(incident?.description || params.description).description],
-    ['GPS', incident && hasIncidentGps(incident) ? `${incident.gps_latitude}, ${incident.gps_longitude} (accuracy ${incident.gps_accuracy_m} m)` : 'Unavailable'],
+    ['GPS', incident && hasIncidentGps(incident) ? `${incident.gps_latitude}, ${incident.gps_longitude} (accuracy ${incident.gps_accuracy_m} m)` : (incidentGalleryOnly(incident) ? 'Gallery photo - location not verified' : 'Unavailable')],
     ['Reported On', reportedOn], ['Reported By', reporter?.full_name || 'Not recorded'],
     ['Evidence', files.length ? `${files.length} photo(s) attached${files.length < photoUrls.length ? ` of ${photoUrls.length}` : ''}` : photoUrls.length ? 'Photo recorded; attachment unavailable' : 'No photo attached'],
     ...(groupLabel ? [['Assignment Group', groupLabel]] : []),

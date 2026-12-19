@@ -39,6 +39,7 @@ interface Incident {
   status: string;
   photo_url: string | null;
   photo_urls?: string[];
+  photo_sources?: string[]; // PHASE20_GALLERY
   reported_at: string;
   category?: string;
   assigned_to?: string | null;
@@ -417,6 +418,13 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
       .map(url => getSecureMediaUrl(url))
       .filter((url): url is string => Boolean(url))
   ));
+  // PHASE20_GALLERY: photos the guard picked from the phone gallery (no verified location)
+  const galleryPhotoUrls = new Set<string>(
+    (Array.isArray(incident.photo_urls) ? incident.photo_urls : [])
+      .filter((_, i) => Array.isArray(incident.photo_sources) && incident.photo_sources[i] === 'gallery')
+      .map((u) => getSecureMediaUrl(u))
+      .filter((u): u is string => Boolean(u))
+  );
 
   return (
     <div className="min-h-screen bg-[#f8fafc] font-sans text-xs text-slate-800 pb-12">
@@ -705,7 +713,7 @@ export const IncidentDetails: React.FC<{ user?: any }> = ({ user }) => {
                     <img src={url} alt={`Field Evidence ${index + 1}`} loading="lazy"
                       className="w-full h-48 object-contain bg-slate-50" />
                     <span className="block px-2 py-2 text-center font-semibold text-slate-600">
-                      Evidence {index + 1} · View full image
+                      Evidence {index + 1}{galleryPhotoUrls.has(url) ? ' · GALLERY photo (location not verified)' : ''} · View full image
                     </span>
                   </a>
                 ))}

@@ -59,6 +59,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
 
   String? _photoBase64;
   Uint8List? _photoBytes;
+  bool _photoFromGallery = false; // PHASE20_GALLERY
   final ImagePicker _picker = ImagePicker();
 
   final List<String> _quickTemplates = [
@@ -127,10 +128,37 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
     });
   }
 
-  Future<void> _capturePhoto() async {
+  // PHASE20_GALLERY: camera (live location) or gallery (no location)
+  Future<void> _choosePhoto() async {
+    final src = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('Take photo now'),
+              subtitle: const Text('Your live location is recorded'),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Choose from gallery'),
+              subtitle: const Text('No location is recorded for gallery photos'),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (src != null) await _capturePhoto(source: src);
+  }
+
+  Future<void> _capturePhoto({ImageSource source = ImageSource.camera}) async {
     try {
       final XFile? photo = await _picker.pickImage(
-        source: ImageSource.camera,
+        source: source,
         imageQuality: 55,
         maxWidth: 1024,
       );
@@ -140,11 +168,15 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
         if (!mounted) return;
         setState(() {
           _photoBytes = bytes;
+          _photoFromGallery = source == ImageSource.gallery;
           _photoBase64 = 'data:image/jpeg;base64,${base64Encode(bytes)}';
         });
       }
     } catch (e) {
       debugPrint('Photo error: $e');
+    }
+    if (mounted && _photoBytes != null && _photoFromGallery) {
+      _showSnack('Gallery photo added. Its location will not be recorded.', Colors.black87);
     }
   }
 
@@ -200,10 +232,15 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       'impact': selectedMeta['impact'],
       'urgency': selectedMeta['urgency'],
       'photo_url': _photoBase64 ?? '',
+      'photo_sources': _photoBase64 == null ? <String>[] : <String>[_photoFromGallery ? 'gallery' : 'camera'],
       'reported_at': DateTime.now().toIso8601String(),
     };
 
-    payload.addAll(await _gps.forSubmission());
+    if (_photoBase64 != null && _photoFromGallery) {
+      payload['gps_status'] = 'UNAVAILABLE'; // gallery photo only: no location
+    } else {
+      payload.addAll(await _gps.forSubmission());
+    }
     if (!mounted) return;
     final connectivity = await Connectivity().checkConnectivity();
     final deviceOffline =
@@ -647,7 +684,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                               ],
                             ),
                             TextButton.icon(
-                              onPressed: _capturePhoto,
+                              onPressed: _choosePhoto,
                               icon: const Icon(Icons.camera_alt_outlined,
                                   size: 16),
                               label: const Text('Retake'),
@@ -660,7 +697,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                 )
               else
                 InkWell(
-                  onTap: _capturePhoto,
+                  onTap: _choosePhoto,
                   borderRadius: BorderRadius.circular(14),
                   child: Container(
                     height: 110,
