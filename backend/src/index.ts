@@ -8,6 +8,7 @@ import { registerGeofenceRoutes } from './geofence/routes'
 import { registerGroupRoutes } from './groups/routes'
 import { stripReportEvidencePhotos, reportHtmlToPdfBase64, reportMailSummary, collectReportMaps, PdfImageAsset, parseImageAsset, PdfBrandingAssets } from './reports/pdf' // PHASE14_REPORT_PDF
 import { geofenceGate, geofenceDecide } from './geofence/enforce'
+import { loadPolicy as geoLoadPolicy, evaluate as geoEvaluate } from './geofence/policy' // PHASE20_PIN
 import { z } from 'zod'
 import CryptoJS from 'crypto-js'
 import {
@@ -3236,7 +3237,7 @@ function reportWorkTableHtml(rows: { guardId: string; name: string; window: stri
 const reportMarkText = (m: 'ok' | 'warn' | 'no') => (m === 'ok' ? '✅' : m === 'warn' ? '✅ ⚠' : '❌');
 
 // Runs that were left open for far too long are closed by the scheduler so the board never shows ghosts.
-// PHASE16_IDLE_AUTOCLOSE: closed 8 hours after the LAST ACTIVITY (latest scan or app ping), never earlier than 8 hours after the start.
+// PHASE21_SCAN_ONLY: closed 8 hours after the LAST SCAN (or 8 hours after the start if there is no scan). App pings do NOT count.
 // Hard stop: 24 hours after the start, whatever the phone is doing.
 const IDLE_AUTOCLOSE_MS = 8 * 3600000;
 const HARD_AUTOCLOSE_MS = 24 * 3600000;
@@ -3252,7 +3253,7 @@ async function closeStaleRuns(env: Bindings) {
   for (const s of cands || []) {
     const startMs = t(s.start_time);
     if (nowMs - startMs >= HARD_AUTOCLOSE_MS) { toClose.push(s.id); continue; }
-    let last = Math.max(startMs, t(s.last_ping_at));
+    let last = startMs; // PHASE21_SCAN_ONLY: pings no longer keep a run open
     const { data: cps } = await supabase.from('checkpoints').select('checkpoint_id').eq('round_id', s.round_id);
     const ids = (cps || []).map((x: any) => x.checkpoint_id).filter(Boolean);
     if (ids.length > 0) {
@@ -4566,7 +4567,7 @@ async function generateTypedReport(
               <td style="${cellRow}font-size:11px;">${i.reported_at ? esc(localHM(env, new Date(i.reported_at).getTime())) : '—'}</td>
               <td style="${cellRow}"><strong>${esc(i.priority || 'P3')}</strong></td>
               <td style="${cellRow}"><strong>${esc(i.title || 'Incident')}</strong><div style="font-size:11px;color:#64748b;">${esc(incidentText(i.description).description)}</div></td>
-              <td style="${cellRow}">${esc(i.plant_name || '')} / ${esc(incidentText(i.description).location)}<div>${hasIncidentGps(i) ? `Pin ${idx + 1}: ${i.gps_latitude.toFixed(6)}, ${i.gps_longitude.toFixed(6)} (${i.gps_accuracy_m} m)` : 'GPS unavailable'}</div></td>
+              <td style="${cellRow}">${esc(i.plant_name || '')} / ${esc(incidentText(i.description).location)}<div>${hasIncidentGps(i) ? `Pin ${idx + 1}: ${i.gps_latitude.toFixed(6)}, ${i.gps_longitude.toFixed(6)} (${i.gps_source === 'MAP_PIN' ? 'manual pin on map' : i.gps_accuracy_m + ' m'})${incidentGpsNote(i)}` : (incidentGalleryOnly(i) ? 'Gallery photo - location not verified' : 'GPS unavailable')}</div></td>
               <td style="${cellRow}">${esc(guardById.get(String(i.guard_id))?.full_name || 'Field Guard')}</td>
               <td style="${cellRow}">${esc(i.status || 'OPEN')}</td>
             </tr>`).join('')}
@@ -6436,6 +6437,30 @@ function incidentGps(body: any): Record<string, any> {
   }
   return { gps_status: ['LOCATION_DISABLED','PERMISSION_DENIED','TIMEOUT','UNAVAILABLE'].includes(body.gps_status) ? body.gps_status : 'UNAVAILABLE' };
 }
+// PHASE20_GALLERY: an incident whose photos are ALL from the phone gallery has no verified location
+function incidentGalleryOnly(i: any): boolean {
+  const s = i && i.photo_sources;
+  return Array.isArray(s) && s.length > 0 && s.every((x: any) => x === 'gallery');
+}
+// PHASE20_PIN: a gallery-photo incident may carry a location the guard pinned on a map.
+// Organisations with geofencing: the pin must be inside the work zone, otherwise it is ignored (live location is used).
+async function resolveIncidentPin(env: any, supabase: any, tenantId: string | null, body: any): Promise<{ lat: number; lng: number } | null> {
+  const lat = body?.pin_latitude, lng = body?.pin_longitude;
+  if (body?.location_source !== 'MAP_PIN' || typeof lat !== 'number' || typeof lng !== 'number') return null;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 85 || Math.abs(lng) > 180) return null;
+  try {
+    const policy: any = await geoLoadPolicy(supabase, tenantId, env?.GEOFENCE_KILL_SWITCH);
+    if (policy && policy.enforced) {
+      const d = geoEvaluate(policy, { lat, lng, accuracy_m: 0, captured_at: Date.now() });
+      if (!d.allowed) return null;
+    }
+  } catch (_) { return null; } // cannot check the zone: do not trust the pin
+  return { lat, lng };
+}
+function incidentGpsNote(i: any): string {
+  if (!i || i.gps_source === 'MAP_PIN') return '';
+  return incidentGalleryOnly(i) ? ' - gallery photo: location is where the guard was when reporting' : '';
+}
 function hasIncidentGps(i: any): boolean {
   return typeof i.gps_latitude === 'number' && Math.abs(i.gps_latitude) <= 90 && typeof i.gps_longitude === 'number' && Math.abs(i.gps_longitude) <= 180;
 }
@@ -6524,11 +6549,17 @@ app.post('/api/v1/incidents', async (c) => {
       rawPhotos.push(photo_url.trim());
     }
     const storedPhotoUrls: string[] = [];
-    for (const p of rawPhotos) {
-      const up = await storeImage(c.env.R2_BUCKET, url.origin, 'incidents', 'photo', p);
-      if (up) storedPhotoUrls.push(up);
+    const storedPhotoSources: string[] = [];
+    const photoSourcesIn: any[] = Array.isArray(body.photo_sources) ? body.photo_sources : [];
+    for (let pi = 0; pi < rawPhotos.length; pi++) {
+      const up = await storeImage(c.env.R2_BUCKET, url.origin, 'incidents', 'photo', rawPhotos[pi]);
+      if (up) { storedPhotoUrls.push(up); storedPhotoSources.push(photoSourcesIn[pi] === 'gallery' ? 'gallery' : 'camera'); }
     }
     const finalPhotoUrl = storedPhotoUrls[0] || null;
+    // PHASE20_GALLERY / PHASE20_PIN: only gallery photos -> a hand-placed map pin may replace the live location
+    const galleryOnly = storedPhotoSources.length > 0 && storedPhotoSources.every((x) => x === 'gallery');
+    const mapPin = galleryOnly ? await resolveIncidentPin(c.env, supabase, authCtx.tenant_id, body) : null;
+    const gpsBody: any = mapPin ? { gps_latitude: mapPin.lat, gps_longitude: mapPin.lng, gps_accuracy_m: 0, gps_captured_at: new Date().toISOString() } : body;
 
     // PHASE12_INCIDENT_GROUPS: the alert goes to the plant (if plant routing is on) and/or the assignment group (if groups are on).
     const routing = incidentRouting(authCtx);
@@ -6546,7 +6577,7 @@ app.post('/api/v1/incidents', async (c) => {
     }
 
     const insertRecord: Record<string, any> = {
-      ...incidentGps(body),
+      ...incidentGps(gpsBody),
       client_incident_id: incidentUuid,
       guard_id: resolvedGuardId,
       title: title || (description ? description.substring(0, 40) : 'Security Incident'),
@@ -6587,7 +6618,7 @@ app.post('/api/v1/incidents', async (c) => {
 
     if (error) {
       const basicRecord = {
-        ...incidentGps(body),
+        ...incidentGps(gpsBody),
         client_incident_id: incidentUuid,
         guard_id: resolvedGuardId,
         title: insertRecord.title,
@@ -6609,6 +6640,22 @@ app.post('/api/v1/incidents', async (c) => {
         .single();
       if (retry.error) return c.json({ success: false, message: 'Database error', error: retry.error }, 500);
       data = retry.data;
+    }
+
+    // PHASE20_GALLERY: remember which photos came from the gallery (separate update: works even if SQL/026 was not run)
+    if (storedPhotoSources.length > 0) {
+      try {
+        const srcUpd = await supabase.from('incidents').update({ photo_sources: storedPhotoSources }).eq('client_incident_id', incidentUuid);
+        if (srcUpd.error) console.warn('photo_sources not saved (run SQL/026_gallery_photos.sql):', srcUpd.error.message);
+      } catch (_) {}
+    }
+
+    // PHASE20_PIN: remember that the location is a hand-placed pin (separate update, works even if SQL/027 was not run)
+    if (mapPin) {
+      try {
+        const pinUpd = await supabase.from('incidents').update({ gps_source: 'MAP_PIN' }).eq('client_incident_id', incidentUuid);
+        if (pinUpd.error) console.warn('gps_source not saved (run SQL/027_gps_source.sql):', pinUpd.error.message);
+      } catch (_) {}
     }
 
     // Only dispatch Gmail if licensed to this tenant
@@ -7700,7 +7747,7 @@ async function sendPlantIncidentEmail(
     ['Plant Name', params.plantName || 'Not assigned'],
     ['Location', incidentText(incident?.description || params.description).location],
     ['Observation', observation], ['Description', incidentText(incident?.description || params.description).description],
-    ['GPS', incident && hasIncidentGps(incident) ? `${incident.gps_latitude}, ${incident.gps_longitude} (accuracy ${incident.gps_accuracy_m} m)` : 'Unavailable'],
+    // PHASE20_EMAIL: no GPS row in the incident e-mail (the location stays in the portal, GIS map and reports)
     ['Reported On', reportedOn], ['Reported By', reporter?.full_name || 'Not recorded'],
     ['Evidence', files.length ? `${files.length} photo(s) attached${files.length < photoUrls.length ? ` of ${photoUrls.length}` : ''}` : photoUrls.length ? 'Photo recorded; attachment unavailable' : 'No photo attached'],
     ...(groupLabel ? [['Assignment Group', groupLabel]] : []),

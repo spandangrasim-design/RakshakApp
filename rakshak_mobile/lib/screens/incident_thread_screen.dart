@@ -54,8 +54,32 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
   }
 
   Future<void> _pickImage() async {
+    // PHASE20_GALLERY: camera or gallery
+    final src = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('Take photo now'),
+              subtitle: const Text('Use the camera'),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Choose from gallery'),
+              subtitle: const Text('Pick an existing photo'),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (src == null) return;
     final XFile? image = await _picker.pickImage(
-      source: ImageSource.camera,
+      source: src,
       imageQuality: 60,
       maxWidth: 1024,
     );
@@ -457,3 +481,4 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
     );
   }
 }
+// PHASE20_PIN
