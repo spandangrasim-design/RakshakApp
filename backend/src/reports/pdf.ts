@@ -574,7 +574,11 @@ export function reportHtmlToPdfBase64(
       y -= 3;
     } else if (b.kind === 'h3') {
       const lines = wrap(b.text, CWID, 10.5, true);
-      need(lines.length * 14 + 14 + (blocks[bi + 1] && blocks[bi + 1].kind === 'table' ? 64 : 0)); // keep a heading together with the start of its table
+      // keep a heading together with the start of its table, or with its caption line + map (PHASE26B_KEEP)
+      const nb: any = blocks[bi + 1], nb2: any = blocks[bi + 2];
+      const mapOf: any = nb && nb.kind === 'p' && nb2 && nb2.kind === 'img' ? maps[nb2.src] : nb && nb.kind === 'img' ? maps[nb.src] : null;
+      const keep = nb && nb.kind === 'table' ? 64 : mapOf ? (nb.kind === 'p' ? 18 : 0) + Math.min(1, CWID / mapOf.w) * mapOf.h + 12 : 0;
+      need(lines.length * 14 + 14 + keep);
       y -= 6;
       rect(M, y - 11, 3, 12, '0.01 0.52 0.78');
       for (const l of lines) { y -= 12; text(l, M + 8, y, 10.5, true, '0.06 0.09 0.16'); }
