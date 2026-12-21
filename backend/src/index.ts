@@ -4913,34 +4913,39 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
 
     // Custom Daily Send Time Scheduler (defaults to 20:00 site local time)
     const sendTime = (cfg['DAILY_REPORT_SEND_TIME'] || '20:00').trim();
-    const [targetH, targetM] = sendTime.split(':').map((n) => parseInt(n, 10) || 0);
-    const localNow = new Date(nowMs + siteOffsetMinutes(env) * MIN_MS);
-    const curMinutes = localNow.getUTCHours() * 60 + localNow.getUTCMinutes();
-    const targetMinutes = targetH * 60 + targetM;
-    // PHASE23_CUTOFF: the hour after the send time may run past midnight (send time 23:30 -> runs at 00:10). Those runs still belong to the send time's day.
-    const sinceTarget = (curMinutes - targetMinutes + 1440) % 1440;
-    const sendMs = curMinutes < targetMinutes ? nowMs - 86400000 : nowMs;
-    const sendLocal = new Date(sendMs + siteOffsetMinutes(env) * MIN_MS);
-    const todayStr = localDate(env, sendMs);
-    const isSunday = sendLocal.getUTCDay() === 0;
-    const isFirstOfMonth = sendLocal.getUTCDate() === 1;
+    // PHASE25_OWN_TIME: every scheduled report has its own send time (rule.send_time); the old single time is the default.
+    //   Weekly: rule.weekday (0 = Sunday .. 6). Monthly: rule.month_day (1 .. 28).
+    const offMs = siteOffsetMinutes(env) * MIN_MS;
+    const curLocal = new Date(nowMs + offMs);
+    const curMinutes = curLocal.getUTCHours() * 60 + curLocal.getUTCMinutes();
+    let schedules: Record<string, any> = {};
+    try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
+    const timeOf = (rule: any): string => { const v = String((rule && rule.send_time) || '').trim(); return /^\d{1,2}:\d{2}$/.test(v) ? v : sendTime; };
+    const numOr = (v: any, lo: number, hi: number, dflt: number): number => { const n = Number(v); return v !== '' && v != null && Number.isInteger(n) && n >= lo && n <= hi ? n : dflt; };
 
-    // PHASE16_SCHEDULER_SAFE: 60-minute window = six 10-minute runs, one report per run (the covered period is anchored to the send time).
-    if (sinceTarget < 60) {
-      let schedules: Record<string, { enabled: boolean; emails: string }> = {};
-      try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
-
-      const typesToCheck: ReportCategory[] = ['incident', 'daily', 'shift']; // heaviest last. 'individual' was merged into 'daily' (PHASE17_REPORTS)
-      if (isSunday) typesToCheck.push('weekly');
-      if (isFirstOfMonth) typesToCheck.push('monthly');
+    // PHASE16_SCHEDULER_SAFE: each report has a 60-minute window after its own time = six 10-minute runs, one report per run (its period is anchored to its own time).
+    {
+      const typesToCheck: ReportCategory[] = ['incident', 'daily', 'weekly', 'monthly']; // heaviest last. 'individual' was merged into 'daily' (PHASE17_REPORTS). The timed Shift report was removed: shift reports go when a shift ends.
 
       for (const rType of typesToCheck) {
         if (budget <= 0) break;
         const rule = schedules[rType] as MailRule;
         if (!rule || !rule.enabled) continue;
+        const own = timeOf(rule);
+        const [oh, om] = own.split(':').map((n) => parseInt(n, 10) || 0);
+        const ownMinutes = oh * 60 + om;
+        if ((curMinutes - ownMinutes + 1440) % 1440 >= 60) continue; // not within the hour after this report's own time
+        const sendMs = curMinutes < ownMinutes ? nowMs - 86400000 : nowMs; // after midnight: the run still belongs to the send day
+        const sendLocal = new Date(sendMs + offMs);
+        if (rType === 'weekly' && sendLocal.getUTCDay() !== numOr((rule as any).weekday, 0, 6, 0)) continue;
+        if (rType === 'monthly' && sendLocal.getUTCDate() !== numOr((rule as any).month_day, 1, 28, 1)) continue;
+        const dayStr = localDate(env, sendMs);
         const mail = await resolveMailGroups(supabase, t.id, rule);
         const recips = mail.to;
-        const logKey = { tenant_id: t.id, guard_id: `AUTO_${rType.toUpperCase()}`, shift_name: `Scheduled ${rType.toUpperCase()} (${sendTime})`, report_date: todayStr };
+        const logKey = { tenant_id: t.id, guard_id: `AUTO_${rType.toUpperCase()}`, shift_name: `Scheduled ${rType.toUpperCase()} (${own})`, report_date: dayStr };
+        // one scheduled send per report per day, even if its time was edited after the first row was written
+        const { data: prior } = await supabase.from('daily_report_log').select('shift_name').eq('tenant_id', t.id).eq('guard_id', logKey.guard_id).eq('report_date', dayStr).limit(1).maybeSingle();
+        if (prior && prior.shift_name) logKey.shift_name = String(prior.shift_name);
         if (recips.length === 0) {
           // Switched on but nobody to send to: say so in the log (the insert is ignored if today's row already exists).
           try { await supabase.from('daily_report_log').insert([{ ...logKey, status: 'SKIPPED', error: 'No recipient saved for this report. Add an email or plant and press Save.' }]); } catch (_) {}
@@ -4964,7 +4969,7 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
         budget--;
 
         try {
-          const win = scheduledReportWindow(env, sendTime, rType, sendMs);
+          const win = scheduledReportWindow(env, own, rType, sendMs);
           const built = await generateTypedReport(supabase, env, t.id, t.name, rType, win.startMs, win.endMs, undefined, undefined, win.label);
           const res = await sendReportEmail(env, t.id, mail, built.subject, built.html, {
             filename: built.filename,
@@ -5043,7 +5048,9 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       let cutoffLabel: string | undefined;
       const shiftNarrowed = !!(body?.shift_name && body?.date_from && parseShifts(cfg['DAILY_REPORT_SHIFTS']).some((s) => s.name === body.shift_name));
       if ((rType === 'daily' || rType === 'incident') && !shiftNarrowed) {
-        const cw = cutoffWindowForDates(c.env, (cfg['DAILY_REPORT_SEND_TIME'] || '20:00').trim(), body?.date_from, body?.date_to, Date.now());
+        let ownTime = (cfg['DAILY_REPORT_SEND_TIME'] || '20:00').trim();
+        try { const v = String(((JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}') as any)[rType] || {}).send_time || '').trim(); if (/^\d{1,2}:\d{2}$/.test(v)) ownTime = v; } catch (_) { /* old single time */ } // PHASE25_OWN_TIME
+        const cw = cutoffWindowForDates(c.env, ownTime, body?.date_from, body?.date_to, Date.now());
         customStartMs = cw.startMs; customEndMs = cw.endMs; cutoffLabel = cw.label;
       }
       const filterGuardId = body?.guard_id ? String(body.guard_id) : undefined;
