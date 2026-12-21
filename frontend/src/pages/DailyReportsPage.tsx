@@ -8,7 +8,7 @@ type ReportCategory = 'route_completion' | 'individual' | 'shift' | 'daily' | 'w
 interface Shift { name: string; start: string; end: string }
 interface GuardOption { guard_id: string; full_name: string; employee_code?: string }
 interface RouteOption { id: string; name: string }
-interface ScheduleRule { enabled: boolean; emails: string; cc?: string; bcc?: string; plants_to?: string[]; plants_cc?: string[]; plants_bcc?: string[] }
+interface ScheduleRule { enabled: boolean; emails: string; cc?: string; bcc?: string; plants_to?: string[]; plants_cc?: string[]; plants_bcc?: string[]; send_time?: string; weekday?: number; month_day?: number }
 interface PlantOption { id: string; name: string; plant_code?: string | null }
 interface LogRow {
   id?: string | number;
@@ -71,7 +71,7 @@ const REPORT_TYPES: {
   },
   {
     key: 'incident',
-    title: 'Incident & Exception Report',
+    title: 'Security and Safety Observations Report',
     subtitle: 'All logged P1–P4 security, fire, safety, and equipment incidents in the selected date window.',
     frequency: 'Daily at the send time (previous 24 hours)',
     icon: ShieldAlert,
@@ -111,6 +111,43 @@ const clockMinusOneMin = (t: string): string => {
   m -= 1;
   if (m < 0) { m = 59; h = (h + 23) % 24; }
   return clock12(`${h}:${m}`);
+};
+
+// PHASE25_UI: every scheduled report has its own send time (the server reads the same fields)
+const SITE_OFF_MIN = 330; // site time zone, the same default as the server (IST)
+const SCHEDULED_KEYS: ReportCategory[] = ['daily', 'incident', 'weekly', 'monthly'];
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const okTime = (t?: string): boolean => !!t && /^\d{1,2}:\d{2}$/.test(String(t).trim());
+const ruleTime = (r: ScheduleRule | undefined, dflt: string): string => (okTime(r?.send_time) ? String(r?.send_time).trim() : dflt);
+const p2s = (n: number): string => String(n).padStart(2, '0');
+const siteParts = (ms: number) => { const d = new Date(ms + SITE_OFF_MIN * 60000); return { wd: d.getUTCDay(), day: d.getUTCDate(), mon: d.getUTCMonth(), h: d.getUTCHours(), m: d.getUTCMinutes() }; };
+const fmtSite = (ms: number, withWeekday = false): string => { const p = siteParts(ms); return `${withWeekday ? WEEKDAY_NAMES[p.wd].slice(0, 3) + ' ' : ''}${p.day} ${MONTH_SHORT[p.mon]} ${p2s(p.h)}:${p2s(p.m)}`; };
+const asNum = (v: unknown, lo: number, hi: number, d: number): number => { const n = Number(v); return v !== '' && v != null && Number.isInteger(n) && n >= lo && n <= hi ? n : d; };
+const nextRun = (key: ReportCategory, rule: ScheduleRule | undefined, dflt: string, nowMs: number = Date.now()): { target: number; start: number; end: number } | null => {
+  const [h, m] = ruleTime(rule, dflt).split(':').map((n) => parseInt(n, 10) || 0);
+  const off = SITE_OFF_MIN * 60000;
+  const dayStart = Math.floor((nowMs + off) / 86400000) * 86400000;
+  for (let d = 0; d <= 62; d++) {
+    const target = dayStart + d * 86400000 + (h * 60 + m) * 60000 - off;
+    if (target <= nowMs) continue;
+    const p = siteParts(target);
+    if (key === 'weekly' && p.wd !== asNum(rule?.weekday, 0, 6, 0)) continue;
+    if (key === 'monthly' && p.day !== asNum(rule?.month_day, 1, 28, 1)) continue;
+    const span = key === 'weekly' ? 7 : key === 'monthly' ? 30 : 1;
+    return { target, start: target - span * 86400000, end: target - 1 };
+  }
+  return null;
+};
+const mailSummary = (rule: ScheduleRule, plants: PlantOption[]): string => {
+  const names = (ids?: string[]) => (ids || []).map((id) => plants.find((p) => String(p.id) === String(id))?.name || '').filter(Boolean);
+  const count = (raw?: string) => String(raw || '').split(/[,;\s]+/).filter(Boolean).length;
+  const part = (label: string, raw?: string, ids?: string[]) => {
+    const n = count(raw);
+    const bits = [n ? `${n} mail${n === 1 ? '' : 's'}` : '', names(ids).join(', ')].filter(Boolean);
+    return `${label}: ${bits.length ? bits.join(' + ') : 'none'}`;
+  };
+  return [part('To', rule.emails, rule.plants_to), part('CC', rule.cc, rule.plants_cc), part('BCC', rule.bcc, rule.plants_bcc)].join('  ·  ');
 };
 
 const todayISO = () => new Date().toISOString().slice(0, 10);
@@ -285,6 +322,7 @@ export const DailyReportsPage: React.FC = () => {
   const [preview, setPreview] = useState<{ subject: string; html: string } | null>(null);
   const [dirty, setDirty] = useState(false);
   const [showRouteOverrides, setShowRouteOverrides] = useState(false);
+  const [openMail, setOpenMail] = useState<Record<string, boolean>>({}); // PHASE25_UI
 
   // Clean Telemetry Filters
   const [dateFrom, setDateFrom] = useState<string>(todayISO());
@@ -627,8 +665,8 @@ export const DailyReportsPage: React.FC = () => {
           </div>
         )}
 
-        {/* 4-Card Summary KPI Strip (Acts as Quick View Switcher) */}
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {/* 3-Card Summary KPI Strip (Acts as Quick View Switcher) */} {/* PHASE25C_NOTILE */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <button
             type="button"
             onClick={() => setWorkspaceView('dispatch')}
@@ -647,22 +685,6 @@ export const DailyReportsPage: React.FC = () => {
               </div>
             </div>
             <SlidersHorizontal className={`h-5 w-5 ${workspaceView === 'dispatch' ? 'text-sky-400' : 'text-slate-400'}`} />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWorkspaceView('automation')}
-            className={`flex items-center justify-between rounded-2xl border p-4 text-left transition ${
-              workspaceView === 'automation'
-                ? 'border-indigo-500 bg-indigo-50/70 ring-2 ring-indigo-500/20'
-                : 'border-slate-200 bg-white hover:border-slate-300'
-            }`}
-          >
-            <div>
-              <div className="text-[11px] font-bold uppercase text-indigo-700">Daily Digest Cutoff</div>
-              <div className="mt-1 font-mono text-2xl font-extrabold text-slate-900">{sendTime}</div>
-            </div>
-            <Clock className="h-5 w-5 text-indigo-600" />
           </button>
 
           <button
@@ -721,12 +743,21 @@ export const DailyReportsPage: React.FC = () => {
                     onChange={(e) => setSelectedReportKey(e.target.value as any)}
                     className="bg-transparent text-xs font-extrabold text-slate-900 outline-none"
                   >
-                    {REPORT_TYPES.map((rt) => (
-                      <option key={rt.key} value={rt.key}>
-                        {rt.title}
-                      </option>
-                    ))}
-                    <option value="ALL">Show All 7 Report Rules</option>
+                    <optgroup label="Sent instantly (when something happens)">
+                      {REPORT_TYPES.filter((rt) => !SCHEDULED_KEYS.includes(rt.key)).map((rt) => (
+                        <option key={rt.key} value={rt.key}>
+                          {rt.title}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Scheduled (own send time)">
+                      {REPORT_TYPES.filter((rt) => SCHEDULED_KEYS.includes(rt.key)).map((rt) => (
+                        <option key={rt.key} value={rt.key}>
+                          {rt.title}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <option value="ALL">Show all reports</option>
                   </select>
                 </div>
 
@@ -828,10 +859,12 @@ export const DailyReportsPage: React.FC = () => {
                             )}
                           </div>
                           <p className="mt-0.5 text-xs text-slate-500">{rt.subtitle}</p>
-                          <div className="mt-1.5 flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
-                            <Clock className="h-3 w-3" />
-                            Schedule: <strong className="text-slate-600">{rt.frequency}</strong>
-                          </div>
+                          {!SCHEDULED_KEYS.includes(rt.key) && (
+                            <div className="mt-1.5 flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
+                              <Clock className="h-3 w-3" />
+                              Schedule: <strong className="text-slate-600">{rt.frequency}</strong>
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -846,6 +879,63 @@ export const DailyReportsPage: React.FC = () => {
                       </label>
                     </div>
 
+                    {SCHEDULED_KEYS.includes(rt.key) && (() => {
+                      const run = nextRun(rt.key, rule, sendTime);
+                      const own = okTime(rule.send_time);
+                      const lab = 'mb-1 text-[11px] font-bold uppercase tracking-wide text-slate-500';
+                      const box = 'rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800 outline-none focus:border-brand-500';
+                      return (
+                        <div className="mt-4 rounded-xl border border-indigo-100 bg-indigo-50/50 p-3">
+                          <div className="flex flex-wrap items-end gap-3">
+                            {rt.key === 'weekly' && (
+                              <div>
+                                <div className={lab}>Send on</div>
+                                <select value={asNum(rule.weekday, 0, 6, 0)} onChange={(e) => updateSchedule(rt.key, { weekday: Number(e.target.value) })} className={box}>
+                                  {WEEKDAY_NAMES.map((n, i) => (
+                                    <option key={n} value={i}>{n}</option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+                            {rt.key === 'monthly' && (
+                              <div>
+                                <div className={lab}>Send on day</div>
+                                <select value={asNum(rule.month_day, 1, 28, 1)} onChange={(e) => updateSchedule(rt.key, { month_day: Number(e.target.value) })} className={box}>
+                                  {Array.from({ length: 28 }, (_, i) => i + 1).map((n) => (
+                                    <option key={n} value={n}>{n}</option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+                            <div>
+                              <div className={lab}>Send time</div>
+                              <input type="time" value={ruleTime(rule, sendTime)} onChange={(e) => updateSchedule(rt.key, { send_time: e.target.value })} className={box} />
+                            </div>
+                            {own && (
+                              <button type="button" onClick={() => updateSchedule(rt.key, { send_time: '' })} className="pb-1.5 text-[11px] font-bold text-brand-600 hover:underline">
+                                Use default ({clock12(sendTime)})
+                              </button>
+                            )}
+                            <div className="min-w-[14rem] flex-1 pb-1 text-xs text-slate-600">
+                              {!rule.enabled ? (
+                                <span className="font-semibold text-slate-400">Auto-send is off for this report.</span>
+                              ) : run ? (
+                                <>
+                                  Next: <strong className="text-slate-900">{fmtSite(run.target, true)}</strong> · covers {fmtSite(run.start)} to {fmtSite(run.end)}
+                                </>
+                              ) : null}
+                              <div className="text-[11px] text-slate-400">Times are site time. {own ? 'This report has its own time.' : 'Using the default time.'}</div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                    {rt.key === 'shift' && !(rule.plants_to || []).length && !emails.trim() && (
+                      <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                        <strong>No plant or fallback recipient is set.</strong> Shift reports are sent when each shift ends, to the plants chosen under <em>To: add whole plants</em>, the Fallback Recipient(s) in the Automation tab, and each guard&apos;s supervisor.
+                        With none of these set, the delivery log shows &ldquo;No recipient configured&rdquo; and nothing is sent.
+                      </div>
+                    )}
                     {rt.key === 'daily' && (() => {
                       const old = String(schedules.individual?.emails || '').split(/[,;\s]+/).map((e) => e.trim()).filter(Boolean);
                       const have = String(rule.emails || '').toLowerCase();
@@ -938,7 +1028,20 @@ export const DailyReportsPage: React.FC = () => {
                       </div>
                     </div>
 
-                    <MailExtras rule={rule} plants={plantsList} onChange={(patch) => updateSchedule(rt.key, patch)} />
+                    <div className="mt-3 border-t border-slate-100 pt-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setOpenMail((p) => ({ ...p, [rt.key]: !p[rt.key] }))}
+                        className="flex w-full flex-wrap items-center justify-between gap-2 text-left text-xs font-bold text-slate-600 hover:text-slate-900"
+                      >
+                        <span>{mailSummary(rule, plantsList)}</span>
+                        <span className="inline-flex items-center gap-1 text-brand-600">
+                          {openMail[rt.key] ? 'Hide' : 'Edit'} plants, CC &amp; BCC
+                          {openMail[rt.key] ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                        </span>
+                      </button>
+                      {openMail[rt.key] && <MailExtras rule={rule} plants={plantsList} onChange={(patch) => updateSchedule(rt.key, patch)} />}
+                    </div>
 
                     {/* Optional Per-Route Override Drawer inside Route Completion Card */}
                     {rt.key === 'route_completion' && routesList.length > 0 && (
@@ -1038,7 +1141,7 @@ export const DailyReportsPage: React.FC = () => {
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">Daily Consolidated Dispatch Time</label>
+                <label className="mb-1 block text-xs font-bold text-slate-700">Default send time (used by a report that has no time of its own)</label>
                 <input
                   type="time"
                   value={sendTime}

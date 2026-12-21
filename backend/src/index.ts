@@ -580,18 +580,37 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
 
   const qrPts = parsePts(c.req.query('qr'));
   const capPts = parsePts(c.req.query('cap'));
-  const all = [...qrPts, ...capPts];
+  // PHASE24_TRAIL: walked path. Format: <colour>:lat,lng;lat,lng|<colour>:lat,lng;...
+  const trailAll = String(c.req.query('trail') || '').split('|').filter(Boolean).map((g) => {
+    const cut = g.indexOf(':');
+    const col = cut > 0 ? g.slice(0, cut) : '';
+    const pts = (cut > 0 ? g.slice(cut + 1) : g).split(';').map((it) => it.split(',').map(Number))
+      .filter((a) => a.length === 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]) && a[0] !== 0 && a[1] !== 0)
+      .map((a) => ({ lat: a[0], lng: a[1] }));
+    return { color: /^[0-9a-f]{6}$/i.test(col) ? '#' + col : '#2563eb', pts, gap: col === 'gap' };
+  }).filter((g) => g.pts.length > 1);
+  const trailGroups = trailAll.filter((g) => !g.gap).slice(0, 40); // PHASE28_GAPS: 'gap' groups are dotted lines (no GPS signal)
+  const gapGroups = trailAll.filter((g) => g.gap).slice(0, 20);
+  const all = [...qrPts, ...capPts, ...trailGroups.flatMap((g) => g.pts), ...gapGroups.flatMap((g) => g.pts)];
 
-  const W = 660, H = 300;
+  const W = 660;
+  let H = 300; // PHASE24C_FIT: grows (up to 440) for tall routes
   if (all.length === 0) {
     const emptySvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><rect width="100%" height="100%" fill="#f8fafc"/></svg>`;
     return new Response(emptySvg, { headers: { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'public, max-age=86400' } });
   }
 
-  const centerLat = all.reduce((s, p) => s + p.lat, 0) / all.length;
-  const centerLng = all.reduce((s, p) => s + p.lng, 0) / all.length;
-
-  const zoom = Number(c.req.query('z') || 17);
+  // PHASE24C_FIT: zoom out until every point (and the labels around it) fits in the picture; centre on the middle of the route
+  const bMinLat = Math.min(...all.map((p) => p.lat)), bMaxLat = Math.max(...all.map((p) => p.lat));
+  const bMinLng = Math.min(...all.map((p) => p.lng)), bMaxLng = Math.max(...all.map((p) => p.lng));
+  const centerLat = (bMinLat + bMaxLat) / 2;
+  const centerLng = (bMinLng + bMaxLng) / 2;
+  const PAD_X = 34, PAD_TOP = 46, PAD_BOT = 46; // room for the stop labels (above the point) and the drift badge + caption bar (below) PHASE26_PDFMAP
+  const worldX = (lng: number, zz: number) => ((lng + 180) / 360) * Math.pow(2, zz) * 256;
+  const worldY = (lat: number, zz: number) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * Math.pow(2, zz) * 256; };
+  let zoom = Math.min(19, Math.max(8, Number(c.req.query('z') || 17)));
+  H = Math.min(440, Math.max(300, Math.ceil(worldY(bMinLat, zoom) - worldY(bMaxLat, zoom)) + PAD_TOP + PAD_BOT));
+  while (zoom > 8 && ((worldX(bMaxLng, zoom) - worldX(bMinLng, zoom)) > W - 2 * PAD_X || (worldY(bMinLat, zoom) - worldY(bMaxLat, zoom)) > H - PAD_TOP - PAD_BOT)) zoom--;
   const n = Math.pow(2, zoom);
   const lngToWorldX = (lng: number) => ((lng + 180) / 360) * n * 256;
   const latToWorldY = (lat: number) => {
@@ -602,7 +621,7 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
   const cWorldX = lngToWorldX(centerLng);
   const cWorldY = latToWorldY(centerLat);
   const topLeftWorldX = cWorldX - W / 2;
-  const topLeftWorldY = cWorldY - H / 2;
+  const topLeftWorldY = cWorldY - (PAD_TOP + (H - PAD_BOT)) / 2; // PHASE24C_FIT: the route sits in the free area between the label margins
 
   const toX = (lng: number) => Math.round(lngToWorldX(lng) - topLeftWorldX);
   const toY = (lat: number) => Math.round(latToWorldY(lat) - topLeftWorldY);
@@ -699,10 +718,21 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
     </g>`;
   }).join('');
 
+  const trailSvg = trailGroups.map((g) => {
+    const line = g.pts.map((p) => `${toX(p.lng)},${toY(p.lat)}`).join(' ');
+    return `<polyline fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linejoin="round" stroke-linecap="round" opacity="0.85" points="${line}" /><polyline fill="none" stroke="${g.color}" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" points="${line}" />`;
+  }).join('') + (trailGroups.length > 0 ? (() => {
+    const a = trailGroups[0].pts[0], z = trailGroups[trailGroups.length - 1].pts[trailGroups[trailGroups.length - 1].pts.length - 1];
+    return `<circle cx="${toX(a.lng)}" cy="${toY(a.lat)}" r="6" fill="#16a34a" stroke="#ffffff" stroke-width="2.5"/><circle cx="${toX(z.lng)}" cy="${toY(z.lat)}" r="6" fill="#dc2626" stroke="#ffffff" stroke-width="2.5"/>`;
+  })() : '');
+
+  const gapSvg = gapGroups.map((g) => { const line = g.pts.map((p) => `${toX(p.lng)},${toY(p.lat)}`).join(' '); return `<polyline fill="none" stroke="#ffffff" stroke-width="4.5" opacity="0.85" points="${line}" /><polyline fill="none" stroke="#334155" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="1,6" points="${line}" />`; }).join('');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
     <rect width="${W}" height="${H}" fill="#f1f5f9"/>
     ${tileImages}
     ${geofenceRings}
+    ${trailSvg}
+    ${gapSvg}
     ${qrPts.length > 1 ? `<polyline fill="none" stroke="#059669" stroke-width="2.5" stroke-dasharray="6,4" points="${qrPolyline}" />` : ''}
     ${(() => { const g = new Map<string, string[]>(); capPts.forEach((p) => { const k = p.color || '#2563eb'; g.set(k, [...(g.get(k) || []), `${toX(p.lng)},${toY(p.lat)}`]); }); return [...g.entries()].filter(([, pts]) => pts.length > 1).map(([k, pts]) => `<polyline fill="none" stroke="${k}" stroke-width="2.5" points="${pts.join(' ')}" />`).join(''); })()}
     ${driftLines.join('')}
@@ -1477,13 +1507,26 @@ app.get('/api/v1/rounds/:id/live-trail', async (c) => {
     const roundId = c.req.param('id');
     const sessionId = (c.req.query('session_id') || '').trim();
     const supabase = getSupabase(c.env);
-
-    let sessionQuery = supabase.from('patrol_sessions').select('*').eq('round_id', roundId);
-    if (sessionId) sessionQuery = sessionQuery.eq('id', sessionId);
-    const { data: session } = await sessionQuery
-      .order('start_time', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    // PHASE28_TRAIL: a run that has no real session id (built from scans) is found by guard + time window, so the map shows THAT
+    // run's walked path and not the newest session of the route.
+    const qGuard = (c.req.query('guard_id') || '').trim();
+    const qFrom = Date.parse(c.req.query('from') || '');
+    const qTo = Date.parse(c.req.query('to') || '');
+    let picked: any[] = [];
+    if (!sessionId && qGuard && Number.isFinite(qFrom)) {
+      const toMs = Number.isFinite(qTo) ? qTo : Date.now();
+      const { data: cand } = await supabase.from('patrol_sessions').select('*')
+        .eq('round_id', roundId).eq('guard_id', qGuard)
+        .lte('start_time', new Date(toMs + 5 * 60000).toISOString())
+        .order('start_time', { ascending: true }).limit(50);
+      picked = (cand || []).filter((x: any) => (x.end_time ? Date.parse(x.end_time) : Number.MAX_SAFE_INTEGER) >= qFrom - 5 * 60000);
+    } else {
+      let sessionQuery = supabase.from('patrol_sessions').select('*').eq('round_id', roundId);
+      if (sessionId) sessionQuery = sessionQuery.eq('id', sessionId);
+      const { data: one } = await sessionQuery.order('start_time', { ascending: false }).limit(1).maybeSingle();
+      if (one) picked = [one];
+    }
+    const session: any = picked.length > 0 ? picked[picked.length - 1] : null;
 
     if (!session) {
       return c.json({ success: true, has_session: false, breadcrumbs: [] });
@@ -1491,9 +1534,10 @@ app.get('/api/v1/rounds/:id/live-trail', async (c) => {
 
     const { data: breadcrumbs } = await supabase
       .from('patrol_breadcrumbs')
-      .select('lat, lng, recorded_at')
-      .eq('session_id', session.id)
-      .order('recorded_at', { ascending: true });
+      .select('lat, lng, recorded_at, session_id')
+      .in('session_id', picked.map((x: any) => x.id))
+      .order('recorded_at', { ascending: true })
+      .limit(5000);
 
     const { data: guard } = await supabase
       .from('guards')
@@ -2711,7 +2755,7 @@ async function dispatchRouteCompletionReport(
     // Allow a 2-minute buffer before session.start_time so the first scan that initiated the run is never missed
     const windowStartISO = new Date(new Date(chainSessions[0].start_time).getTime() - 2 * 60000).toISOString();
 
-    const [scansRes, incRes] = await Promise.all([
+    const [scansRes, incRes, trailRes] = await Promise.all([
       cpIds.length > 0
         ? supabase.from('scans').select('*')
             .in('guard_id', chainGuardIds)
@@ -2727,10 +2771,25 @@ async function dispatchRouteCompletionReport(
         .gte('reported_at', windowStartISO)
         .lte('reported_at', doneAt)
         .order('reported_at', { ascending: true }),
+      // PHASE24_TRAIL: the guard's walked path for this route run
+      supabase.from('patrol_breadcrumbs').select('session_id, lat, lng, recorded_at')
+        .in('session_id', chainSessions.map((x: any) => String(x.id)))
+        .order('recorded_at', { ascending: true }).limit(3000),
     ]);
 
     const scans: any[] = scansRes.data || [];
     const incidents: any[] = incRes.data || [];
+    const crumbs: any[] = (trailRes && (trailRes as any).data) || [];
+    const trailOrder = reportGuardOrder(chainSessions, scans);
+    const perSessionCap = Math.max(40, Math.floor(150 / chainSessions.length));
+    const trails: { color: string; pts: { lat: number; lng: number }[] }[] = [];
+    for (const cs of chainSessions) {
+      const rows = crumbs.filter((b: any) => String(b.session_id) === String(cs.id) && Number.isFinite(Number(b.lat)) && Number.isFinite(Number(b.lng)) && Number(b.lat) !== 0 && Number(b.lng) !== 0);
+      const gcol = reportGuardColor(trailOrder, cs.guard_id);
+      const split = splitTrailRows(rows, perSessionCap); // PHASE28_GAPS
+      for (const sg of split.segs) if (sg.length > 1) trails.push({ color: gcol, pts: sg });
+      for (const g of split.gaps.slice(0, 10)) trails.push({ color: 'gap', pts: [g.a, g.b] });
+    }
 
     // Collect recipients exclusively from dedicated 'route_completion' card + optional per-route override + supervisor
     let schedules: Record<string, { enabled: boolean; emails: string }> = {};
@@ -2775,7 +2834,7 @@ async function dispatchRouteCompletionReport(
       ? (validDrifts.reduce((a, c) => a + c, 0) / validDrifts.length).toFixed(1) + ' m'
       : '—';
 
-    const mapHtml = buildStaticRouteMapSvg(checkpoints, scans);
+    const mapHtml = buildStaticRouteMapSvg(checkpoints, scans, [{ id: session.round_id, name: roundName }], chainSessions, cpById, chainGuardRows, undefined, trails); // PHASE24_TRAIL: also fixes the map that was not drawn
     const startMs = new Date(chainSessions[0].start_time).getTime();
     const endMs = new Date(doneAt).getTime();
     const startHM = localHM(env, startMs);
@@ -2965,6 +3024,18 @@ async function dispatchRouteCompletionReport(
       'Description': i.description || '—',
       'Status': i.status || 'OPEN',
     })) : [{ Notice: `No incidents reported by ${guard.full_name} during this route` }]), 'Guard Incidents');
+
+    if (crumbs.length > 0) {
+      const prevT = new Map<string, number>();
+      const gOfSession = (sid: any) => { const cs = chainSessions.find((x: any) => String(x.id) === String(sid)); return cs ? gnameOf(cs.guard_id) : 'Guard'; };
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(crumbs.slice(0, 3000).map((b: any) => {
+        const tms = Date.parse(b.recorded_at);
+        const before = prevT.get(String(b.session_id));
+        prevT.set(String(b.session_id), tms);
+        const note = before != null && Number.isFinite(tms) && tms - before > TRAIL_GAP_MS ? `No GPS for ${Math.round((tms - before) / 60000)} min before this point` : ''; // PHASE28_GAPS
+        return { 'Guard': gOfSession(b.session_id), 'Date & Time': Number.isNaN(tms) ? '—' : `${localDate(env, tms)} ${localHM(env, tms)}`, 'Latitude': Number(b.lat), 'Longitude': Number(b.lng), 'Note': note };
+      })), 'GPS Trail');
+    }
 
     const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
     const filename = `Route_Completed_${roundName.replace(/[^a-zA-Z0-9]/g, '_')}_${(guard.full_name || 'Guard').replace(/[^a-zA-Z0-9]/g, '_')}_${dateStr}.xlsx`;
@@ -3233,6 +3304,32 @@ function reportWorkTableHtml(rows: { guardId: string; name: string; window: stri
     return `<tr><td data-dot="${col}" style="${cellRow}border-left:4px solid ${col};font-weight:700;">${esc(w.name)}</td><td style="${cellRow}">${esc(w.window)}</td><td style="${cellRow}font-weight:700;">${w.stops} of ${expected}</td><td data-bar="${pct}" data-barcolor="${col}" style="${cellRow}">${pct}%${reportBarHtml(w.share, col)}</td><td style="${cellRow}font-size:11px;">${esc(w.note)}</td></tr>`;
   }).join('');
   return `<table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;margin-bottom:16px;"><thead><tr>${['Guard', 'On route', 'Stops done', 'Share of route', 'Handover'].map(th).join('')}</tr></thead><tbody>${body}</tbody></table>`;
+}
+// PHASE28_GAPS: a walked path is cut where the phone sent no GPS for more than 5 minutes (drawn dotted, never as a solid line)
+const TRAIL_GAP_MS = 5 * 60000;
+function splitTrailRows(rows: any[], capPts: number): { segs: { lat: number; lng: number }[][]; gaps: { a: { lat: number; lng: number }; b: { lat: number; lng: number }; fromMs: number; toMs: number }[] } {
+  const raw: any[][] = [];
+  const gaps: { a: { lat: number; lng: number }; b: { lat: number; lng: number }; fromMs: number; toMs: number }[] = [];
+  let cur: any[] = [];
+  for (const r of rows) {
+    const prev = cur[cur.length - 1];
+    if (prev) {
+      const pt = Date.parse(prev.recorded_at), t = Date.parse(r.recorded_at);
+      if (Number.isFinite(pt) && Number.isFinite(t) && t - pt > TRAIL_GAP_MS) {
+        gaps.push({ a: { lat: Number(prev.lat), lng: Number(prev.lng) }, b: { lat: Number(r.lat), lng: Number(r.lng) }, fromMs: pt, toMs: t });
+        raw.push(cur); cur = [];
+      }
+    }
+    cur.push(r);
+  }
+  if (cur.length) raw.push(cur);
+  const total = Math.max(1, rows.length);
+  const segs = raw.map((seg) => {
+    const cap = Math.max(2, Math.round((capPts * seg.length) / total));
+    const step = Math.max(1, Math.ceil(seg.length / cap));
+    return seg.filter((_: any, i: number) => i % step === 0 || i === seg.length - 1).map((b: any) => ({ lat: Number(b.lat), lng: Number(b.lng) }));
+  });
+  return { segs, gaps };
 }
 const reportMarkText = (m: 'ok' | 'warn' | 'no') => (m === 'ok' ? '✅' : m === 'warn' ? '✅ ⚠' : '❌');
 
@@ -4079,7 +4176,8 @@ function buildSingleRouteSectionHtml(
   cpById: Map<string, any>,
   guardById: Map<string, any>,
   apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev',
-  guardOrder: string[] = []
+  guardOrder: string[] = [],
+  trails: { color: string; pts: { lat: number; lng: number }[] }[] = [] // PHASE24_TRAIL
 ): string {
   const qrPts: { lat: number; lng: number; id: string; name: string }[] = [];
   const scanPts: { lat: number; lng: number; drift?: number; qrIdx: number; color: string }[] = [];
@@ -4112,7 +4210,7 @@ function buildSingleRouteSectionHtml(
     }
   });
 
-  const allPts = [...qrPts, ...scanPts];
+  const allPts = [...qrPts, ...scanPts, ...trails.flatMap((t) => t.pts)];
   let mapImgHtml = '';
   let gmapsRouteUrl = 'https://www.google.com/maps';
 
@@ -4134,7 +4232,8 @@ function buildSingleRouteSectionHtml(
 
     const qrParam = qrPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`).join(';');
     const capParam = scanPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)},${Math.round(p.drift ?? 0)},${p.qrIdx},${p.color.replace('#', '')}`).join(';');
-    const compositeMapUrl = `${apiOrigin}/api/v1/public/route-map.svg?qr=${encodeURIComponent(qrParam)}&cap=${encodeURIComponent(capParam)}&z=${zoom}`;
+    const trailParam = trails.length > 0 ? '&trail=' + encodeURIComponent(trails.map((t) => `${t.color.replace('#', '')}:${t.pts.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join(';')}`).join('|')) : '';
+    const compositeMapUrl = `${apiOrigin}/api/v1/public/route-map.svg?qr=${encodeURIComponent(qrParam)}&cap=${encodeURIComponent(capParam)}&z=${zoom}${trailParam}`;
     gmapsRouteUrl = `https://www.google.com/maps/search/?api=1&query=${centerLat.toFixed(6)},${centerLng.toFixed(6)}`;
     mapImgHtml = `<img src="${compositeMapUrl}" width="660" height="250" alt="Route Map - ${esc(routeName)}" style="width:100%;max-width:660px;height:auto;border-radius:8px;border:1px solid #cbd5e1;display:block;margin:0 auto;" />`;
   }
@@ -4180,7 +4279,7 @@ function buildSingleRouteSectionHtml(
 
   return `
     <h3 style="margin:18px 0 8px;font-size:13px;color:#0f172a;">Route #${routeIndex}: ${esc(routeName)} — GPS Map &amp; Checkpoint Visual Proofs</h3>
-    <p style="margin:0 0 8px;font-size:11px;color:#475569;">Expected Checkpoints: ${qrPts.length}  |  Guard Captures: ${scanPts.length}  |  <a href="${gmapsRouteUrl}" target="_blank">Open Pins in Google Maps</a></p>
+    <p style="margin:0 0 8px;font-size:11px;color:#475569;">Expected Checkpoints: ${qrPts.length}  |  Guard Captures: ${scanPts.length}  |  <a href="${gmapsRouteUrl}" target="_blank">Open Pins in Google Maps</a>${trails.length > 0 ? '  |  Line = path walked by the guard (green dot = start, red dot = end)' + (trails.some((t) => t.color === 'gap') ? ', dotted = no GPS signal for more than 5 minutes' : '') : ''}</p>
     ${mapImgHtml}
     ${htmlPhotoCards}
   `;
@@ -4193,7 +4292,8 @@ function buildStaticRouteMapSvg(
   sessions: any[] = [],
   cpById: Map<string, any> = new Map(),
   guardById: Map<string, any> = new Map(),
-  apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev'
+  apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev',
+  trails: { color: string; pts: { lat: number; lng: number }[] }[] = [] // PHASE24_TRAIL
 ): string {
   // strictly build separate maps in the exact order of routes shown in Shift & Patrol Execution Summary
   const orderedRouteIds: string[] = [];
@@ -4227,7 +4327,7 @@ function buildStaticRouteMapSvg(
     );
 
     if (rCps.length > 0 || rScans.length > 0) {
-      sections.push(buildSingleRouteSectionHtml(idx + 1, rName, rCps, rScans, cpById, guardById, apiOrigin, reportGuardOrder(sessions, scans)));
+      sections.push(buildSingleRouteSectionHtml(idx + 1, rName, rCps, rScans, cpById, guardById, apiOrigin, reportGuardOrder(sessions, scans), trails));
     }
   });
 
@@ -4335,7 +4435,7 @@ async function generateTypedReport(
       || plantRows.find((p) => String(p.name || '').trim().toLowerCase() === String(i.plant_name || '').trim().toLowerCase());
     return { code: String(hit?.plant_code || '').trim(), name: String(hit?.name || i.plant_name || '').trim() };
   };
-  const plantText = (i: any) => { const p = plantInfo(i); return p.code && p.name ? `${p.code} · ${p.name}` : (p.code || p.name || '—'); };
+  const plantText = (i: any) => { const p = plantInfo(i); return p.name || p.code || '—'; }; // PHASE24_OBS: plant name only (code only if there is no name)
 
   if (filterGuardId) {
     sessions = sessions.filter((s) => String(s.guard_id) === String(filterGuardId));
@@ -4354,7 +4454,7 @@ async function generateTypedReport(
     daily: 'Daily Consolidated Report',
     weekly: 'Weekly Executive Security & Compliance Summary',
     monthly: 'Monthly Security Operations & Audit Report',
-    incident: 'Daily Consolidated Incident Report', // PHASE22_INCIDENT
+    incident: 'Security and Safety Observations Report', // PHASE24_OBS
   };
 
   const cellHead = 'padding:9px 11px;background:#f8fafc;font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;border-bottom:1px solid #e2e8f0;text-align:left;';
@@ -4538,7 +4638,7 @@ async function generateTypedReport(
   let sectionHtml = '';
   if (reportType === 'incident') {
     sectionHtml = `
-      <h3 style="margin:0 0 10px;font-size:14px;color:#0f172a;">Incidents &amp; Exceptions Reported (${incidents.length})</h3>
+      <h3 style="margin:0 0 10px;font-size:14px;color:#0f172a;">Security and Safety Observations (${incidents.length})</h3><!-- PHASE24B_HEADING -->
       <table style="width:100%;border-collapse:collapse;border:1px solid #fed7aa;">
         <thead><tr>
           <th style="${cellHead}">Case #</th>
@@ -4546,17 +4646,15 @@ async function generateTypedReport(
           <th style="${cellHead}">Plant</th>
           <th style="${cellHead}">Title &amp; Details</th>
           <th style="${cellHead}">Reported By</th>
-          <th style="${cellHead}">Status</th>
         </tr></thead>
         <tbody>
-          ${incidents.length === 0 ? `<tr><td colspan="6" style="${cellRow}text-align:center;color:#16a34a;font-weight:600;">No incidents reported during this period.</td></tr>` : incidents.map((i) => `
+          ${incidents.length === 0 ? `<tr><td colspan="5" style="${cellRow}text-align:center;color:#16a34a;font-weight:600;">No incidents reported during this period.</td></tr>` : incidents.map((i) => `
             <tr>
               <td style="${cellRow}font-family:monospace;font-weight:700;color:#c2410c;">${i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '—'}</td>
               <td style="${cellRow}font-size:11px;">${i.reported_at ? esc(localHM(env, new Date(i.reported_at).getTime())) : '—'}</td>
               <td style="${cellRow}"><strong>${esc(plantText(i))}</strong></td>
               <td style="${cellRow}"><strong>${esc(i.title || 'Incident')}</strong><div style="font-size:11px;color:#64748b;">${esc(incidentText(i.description).description)}</div>${incidentText(i.description).location !== 'Not recorded' ? `<div style="font-size:11px;color:#475569;">Location: ${esc(incidentText(i.description).location)}</div>` : ''}</td>
               <td style="${cellRow}">${esc(guardById.get(String(i.guard_id))?.full_name || 'Field Guard')}</td>
-              <td style="${cellRow}">${esc(i.status || 'OPEN')}</td>
             </tr>`).join('')}
         </tbody>
       </table>
@@ -4588,7 +4686,7 @@ async function generateTypedReport(
 
       ${routeSectionsHtml}
 
-      ${skipIncidents ? '<p style="margin:18px 0 0;font-size:12px;color:#64748b;">Incidents are not listed here. They are sent separately in the Daily Consolidated Incident Report.</p>' : `
+      ${skipIncidents ? '<p style="margin:18px 0 0;font-size:12px;color:#64748b;">Incidents are not listed here. They are sent separately in the Security and Safety Observations Report.</p>' : `
       <h3 style="margin:20px 0 10px;font-size:14px;color:#0f172a;">Incidents &amp; Exceptions Reported (${incidents.length})</h3>
       <table style="width:100%;border-collapse:collapse;border:1px solid #fed7aa;">
         <thead><tr style="background:#fff7ed;">
@@ -4663,19 +4761,17 @@ async function generateTypedReport(
       return [
         i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '—',
         tms ? `${localDate(env, tms)} ${localHM(env, tms)}` : '—',
-        p.code || '—',
-        p.name || '—',
+        p.name || p.code || '—',
         incidentText(i.description).location === 'Not recorded' ? '—' : incidentText(i.description).location,
         String(i.title || 'Incident'),
         incidentText(i.description).description,
         String(guardById.get(String(i.guard_id))?.full_name || 'Field Guard'),
-        String(i.status || 'OPEN'),
       ];
     });
     XLSX.utils.book_append_sheet(
       wb,
       XLSX.utils.aoa_to_sheet([
-        ['Case #', 'Date & Time', 'Plant ID', 'Plant Name', 'Location', 'Title', 'Details', 'Reported By', 'Status'],
+        ['Case #', 'Date & Time', 'Plant Name', 'Location', 'Title', 'Details', 'Reported By'],
         ...(incRows.length > 0 ? incRows : [['No incidents reported during this period.']]),
       ]),
       'Incidents'
@@ -4701,7 +4797,7 @@ async function generateTypedReport(
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([table.headers, ...table.rows]), table.title.slice(0,31));
   }
   const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
-  const filename = `${tenantName.replace(/[^a-zA-Z0-9]/g, '_')}_${reportType.toUpperCase()}_Report_${localDate(env, nowMs)}.xlsx`;
+  const filename = `${tenantName.replace(/[^a-zA-Z0-9]/g, '_')}_${reportType === 'incident' ? 'Security_Safety_Observations' : reportType.toUpperCase()}_Report_${localDate(env, nowMs)}.xlsx`; // PHASE24_OBS
 
   
   // Structured payload for instant frontend @react-pdf/renderer PDF download
@@ -4866,34 +4962,39 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
 
     // Custom Daily Send Time Scheduler (defaults to 20:00 site local time)
     const sendTime = (cfg['DAILY_REPORT_SEND_TIME'] || '20:00').trim();
-    const [targetH, targetM] = sendTime.split(':').map((n) => parseInt(n, 10) || 0);
-    const localNow = new Date(nowMs + siteOffsetMinutes(env) * MIN_MS);
-    const curMinutes = localNow.getUTCHours() * 60 + localNow.getUTCMinutes();
-    const targetMinutes = targetH * 60 + targetM;
-    // PHASE23_CUTOFF: the hour after the send time may run past midnight (send time 23:30 -> runs at 00:10). Those runs still belong to the send time's day.
-    const sinceTarget = (curMinutes - targetMinutes + 1440) % 1440;
-    const sendMs = curMinutes < targetMinutes ? nowMs - 86400000 : nowMs;
-    const sendLocal = new Date(sendMs + siteOffsetMinutes(env) * MIN_MS);
-    const todayStr = localDate(env, sendMs);
-    const isSunday = sendLocal.getUTCDay() === 0;
-    const isFirstOfMonth = sendLocal.getUTCDate() === 1;
+    // PHASE25_OWN_TIME: every scheduled report has its own send time (rule.send_time); the old single time is the default.
+    //   Weekly: rule.weekday (0 = Sunday .. 6). Monthly: rule.month_day (1 .. 28).
+    const offMs = siteOffsetMinutes(env) * MIN_MS;
+    const curLocal = new Date(nowMs + offMs);
+    const curMinutes = curLocal.getUTCHours() * 60 + curLocal.getUTCMinutes();
+    let schedules: Record<string, any> = {};
+    try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
+    const timeOf = (rule: any): string => { const v = String((rule && rule.send_time) || '').trim(); return /^\d{1,2}:\d{2}$/.test(v) ? v : sendTime; };
+    const numOr = (v: any, lo: number, hi: number, dflt: number): number => { const n = Number(v); return v !== '' && v != null && Number.isInteger(n) && n >= lo && n <= hi ? n : dflt; };
 
-    // PHASE16_SCHEDULER_SAFE: 60-minute window = six 10-minute runs, one report per run (the covered period is anchored to the send time).
-    if (sinceTarget < 60) {
-      let schedules: Record<string, { enabled: boolean; emails: string }> = {};
-      try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
-
-      const typesToCheck: ReportCategory[] = ['incident', 'daily', 'shift']; // heaviest last. 'individual' was merged into 'daily' (PHASE17_REPORTS)
-      if (isSunday) typesToCheck.push('weekly');
-      if (isFirstOfMonth) typesToCheck.push('monthly');
+    // PHASE16_SCHEDULER_SAFE: each report has a 60-minute window after its own time = six 10-minute runs, one report per run (its period is anchored to its own time).
+    {
+      const typesToCheck: ReportCategory[] = ['incident', 'daily', 'weekly', 'monthly']; // heaviest last. 'individual' was merged into 'daily' (PHASE17_REPORTS). The timed Shift report was removed: shift reports go when a shift ends.
 
       for (const rType of typesToCheck) {
         if (budget <= 0) break;
         const rule = schedules[rType] as MailRule;
         if (!rule || !rule.enabled) continue;
+        const own = timeOf(rule);
+        const [oh, om] = own.split(':').map((n) => parseInt(n, 10) || 0);
+        const ownMinutes = oh * 60 + om;
+        if ((curMinutes - ownMinutes + 1440) % 1440 >= 60) continue; // not within the hour after this report's own time
+        const sendMs = curMinutes < ownMinutes ? nowMs - 86400000 : nowMs; // after midnight: the run still belongs to the send day
+        const sendLocal = new Date(sendMs + offMs);
+        if (rType === 'weekly' && sendLocal.getUTCDay() !== numOr((rule as any).weekday, 0, 6, 0)) continue;
+        if (rType === 'monthly' && sendLocal.getUTCDate() !== numOr((rule as any).month_day, 1, 28, 1)) continue;
+        const dayStr = localDate(env, sendMs);
         const mail = await resolveMailGroups(supabase, t.id, rule);
         const recips = mail.to;
-        const logKey = { tenant_id: t.id, guard_id: `AUTO_${rType.toUpperCase()}`, shift_name: `Scheduled ${rType.toUpperCase()} (${sendTime})`, report_date: todayStr };
+        const logKey = { tenant_id: t.id, guard_id: `AUTO_${rType.toUpperCase()}`, shift_name: `Scheduled ${rType.toUpperCase()} (${own})`, report_date: dayStr };
+        // one scheduled send per report per day, even if its time was edited after the first row was written
+        const { data: prior } = await supabase.from('daily_report_log').select('shift_name').eq('tenant_id', t.id).eq('guard_id', logKey.guard_id).eq('report_date', dayStr).limit(1).maybeSingle();
+        if (prior && prior.shift_name) logKey.shift_name = String(prior.shift_name);
         if (recips.length === 0) {
           // Switched on but nobody to send to: say so in the log (the insert is ignored if today's row already exists).
           try { await supabase.from('daily_report_log').insert([{ ...logKey, status: 'SKIPPED', error: 'No recipient saved for this report. Add an email or plant and press Save.' }]); } catch (_) {}
@@ -4917,7 +5018,7 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
         budget--;
 
         try {
-          const win = scheduledReportWindow(env, sendTime, rType, sendMs);
+          const win = scheduledReportWindow(env, own, rType, sendMs);
           const built = await generateTypedReport(supabase, env, t.id, t.name, rType, win.startMs, win.endMs, undefined, undefined, win.label);
           const res = await sendReportEmail(env, t.id, mail, built.subject, built.html, {
             filename: built.filename,
@@ -4996,7 +5097,9 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
       let cutoffLabel: string | undefined;
       const shiftNarrowed = !!(body?.shift_name && body?.date_from && parseShifts(cfg['DAILY_REPORT_SHIFTS']).some((s) => s.name === body.shift_name));
       if ((rType === 'daily' || rType === 'incident') && !shiftNarrowed) {
-        const cw = cutoffWindowForDates(c.env, (cfg['DAILY_REPORT_SEND_TIME'] || '20:00').trim(), body?.date_from, body?.date_to, Date.now());
+        let ownTime = (cfg['DAILY_REPORT_SEND_TIME'] || '20:00').trim();
+        try { const v = String(((JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}') as any)[rType] || {}).send_time || '').trim(); if (/^\d{1,2}:\d{2}$/.test(v)) ownTime = v; } catch (_) { /* old single time */ } // PHASE25_OWN_TIME
+        const cw = cutoffWindowForDates(c.env, ownTime, body?.date_from, body?.date_to, Date.now());
         customStartMs = cw.startMs; customEndMs = cw.endMs; cutoffLabel = cw.label;
       }
       const filterGuardId = body?.guard_id ? String(body.guard_id) : undefined;

@@ -306,9 +306,15 @@ export interface PdfMap {
   qrMarkers: { x: number; y: number; label: string }[];
   capMarkers: { x: number; y: number; label: string; far: boolean; color?: string }[];
   capLines?: { rgb: string; pts: { x: number; y: number }[] }[];
+  trailLines?: { rgb: string; pts: { x: number; y: number }[] }[]; // PHASE26_PDFMAP: walked path
+  trailEnds?: { start: { x: number; y: number }; end: { x: number; y: number } };
+  gapLines?: { x1: number; y1: number; x2: number; y2: number }[]; // PHASE28_GAPS: no GPS signal for more than 5 minutes
 }
 
-export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
+// PHASE27_TILES: one budget for the whole report. A tile that was already downloaded for an earlier map is reused (costs nothing).
+export interface TileCtx { cache: Map<string, Promise<Uint8Array | null>>; left: number; mapsLeft: number; }
+
+export async function loadRouteMapSpec(src: string, noTiles = false, ctx?: TileCtx): Promise<PdfMap | null> {
   try {
     const u = new URL(src);
     if (u.searchParams.has('incident')) {
@@ -354,44 +360,89 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
     }).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && p.lat !== 0 && p.lng !== 0);
 
     const qr = parse(u.searchParams.get('qr')), cap = parse(u.searchParams.get('cap'));
-    const all = [...qr, ...cap];
+    // PHASE26_PDFMAP: walked path, and a frame that fits every point (same rules as the web map)
+    const trailAll = String(u.searchParams.get('trail') || '').split('|').filter(Boolean).map((g) => {
+      const cut = g.indexOf(':');
+      const col = cut > 0 ? g.slice(0, cut) : '';
+      const pts = (cut > 0 ? g.slice(cut + 1) : g).split(';').map((it) => it.split(',').map(Number))
+        .filter((a) => a.length === 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]) && a[0] !== 0 && a[1] !== 0)
+        .map((a) => ({ lat: a[0], lng: a[1] }));
+      return { color: /^[0-9a-f]{6}$/i.test(col) ? '#' + col : '#2563eb', pts, gap: col === 'gap' };
+    }).filter((g) => g.pts.length > 1);
+    const trailGroups = trailAll.filter((g) => !g.gap).slice(0, 40); // PHASE28_GAPS
+    const gapGroups = trailAll.filter((g) => g.gap).slice(0, 20);
+    const all = [...qr, ...cap, ...trailGroups.flatMap((g) => g.pts), ...gapGroups.flatMap((g) => g.pts)];
     if (all.length === 0) return null;
 
-    const W = 660, H = 250;
-    const cLat = all.reduce((a, p) => a + p.lat, 0) / all.length;
-    const cLng = all.reduce((a, p) => a + p.lng, 0) / all.length;
-    const zoom = Number(u.searchParams.get('z') || 17), n = Math.pow(2, zoom);
-    const wx = (lng: number) => ((lng + 180) / 360) * n * 256;
-    const wy = (lat: number) => {
-      const r = (lat * Math.PI) / 180;
-      return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n * 256;
+    const W = 660;
+    const bMinLat = Math.min(...all.map((p) => p.lat)), bMaxLat = Math.max(...all.map((p) => p.lat));
+    const bMinLng = Math.min(...all.map((p) => p.lng)), bMaxLng = Math.max(...all.map((p) => p.lng));
+    const cLat = (bMinLat + bMaxLat) / 2;
+    const cLng = (bMinLng + bMaxLng) / 2;
+    const PAD_X = 34, PAD_TOP = 46, PAD_BOT = 46; // room for the stop labels above a point and the drift badge + caption bar below
+    const wxz = (lng: number, zz: number) => ((lng + 180) / 360) * Math.pow(2, zz) * 256;
+    const wyz = (lat: number, zz: number) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * Math.pow(2, zz) * 256; };
+    const zFit = Math.min(19, Math.max(8, Number(u.searchParams.get('z') || 17)));
+    const layout = (zStart: number) => {
+      let zoom = zStart;
+      const H = Math.min(440, Math.max(300, Math.ceil(wyz(bMinLat, zoom) - wyz(bMaxLat, zoom)) + PAD_TOP + PAD_BOT));
+      while (zoom > 8 && ((wxz(bMaxLng, zoom) - wxz(bMinLng, zoom)) > W - 2 * PAD_X || (wyz(bMinLat, zoom) - wyz(bMaxLat, zoom)) > H - PAD_TOP - PAD_BOT)) zoom--;
+      const n = Math.pow(2, zoom);
+      const wx = (lng: number) => ((lng + 180) / 360) * n * 256;
+      const wy = (lat: number) => {
+        const r = (lat * Math.PI) / 180;
+        return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n * 256;
+      };
+      const tlx = wx(cLng) - W / 2, tly = wy(cLat) - (PAD_TOP + (H - PAD_BOT)) / 2;
+      const tileList: { tx: number; ty: number }[] = [];
+      for (let tx = Math.floor(tlx / 256); tx <= Math.floor((tlx + W) / 256); tx++) for (let ty = Math.floor(tly / 256); ty <= Math.floor((tly + H) / 256); ty++) tileList.push({ tx, ty });
+      return { zoom, H, n, wx, wy, tlx, tly, tileList };
     };
-    const tlx = wx(cLng) - W / 2, tly = wy(cLat) - H / 2;
+    let service = u.searchParams.get('style') === 'street' ? 'World_Street_Map' : 'World_Imagery';
+    let L = layout(zFit);
+    let skipTiles = noTiles;
+    if (ctx && !noTiles) {
+      // choose the sharpest zoom whose NEW downloads fit this map's share of the budget; zoom out (at most 1 level - PHASE27B_BACK) to need fewer tiles
+      const fresh = (l: ReturnType<typeof layout>) => l.tileList.filter((t) => !ctx.cache.has(`${service}/${l.zoom}/${t.tx}/${t.ty}`)).length;
+      const share = Math.max(6, Math.ceil(ctx.left / Math.max(1, ctx.mapsLeft)));
+      let best = L, bestFresh = fresh(L);
+      for (let k = 0; k < 1 && bestFresh > share; k++) {
+        const l2 = layout(Math.max(8, L.zoom - 1));
+        if (l2.zoom === L.zoom) break;
+        L = l2; const f = fresh(L);
+        if (f < bestFresh) { best = L; bestFresh = f; }
+      }
+      L = best;
+      if (bestFresh > ctx.left) skipTiles = true;
+    }
+    const { zoom, H, n, wx, wy, tlx, tly } = L;
     const X = (lng: number) => Math.round(wx(lng) - tlx), Y = (lat: number) => Math.round(wy(lat) - tly);
 
     const fetchTiles = async (service: string) => {
     const tiles: PdfMap['tiles'] = [];
     const jobs: Promise<void>[] = [];
-    for (let tx = Math.floor(tlx / 256); tx <= Math.floor((tlx + W) / 256); tx++) {
-      for (let ty = Math.floor(tly / 256); ty <= Math.floor((tly + H) / 256); ty++) {
+    for (const { tx, ty } of L.tileList) {
         const dx = Math.round(tx * 256 - tlx), dy = Math.round(ty * 256 - tly);
-        jobs.push(
-          fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/${zoom}/${ty}/${tx}`, { signal: AbortSignal.timeout(5000) })
+        const key = `${service}/${zoom}/${tx}/${ty}`;
+        let p = ctx ? ctx.cache.get(key) : undefined;
+        if (!p) {
+          if (ctx) ctx.left--;
+          p = fetch(`https://server.arcgisonline.com/ArcGIS/rest/services/${service}/MapServer/tile/${zoom}/${ty}/${tx}`, { signal: AbortSignal.timeout(5000) })
             .then(async (r) => {
-              if (!r.ok) return;
+              if (!r.ok) return null;
               const b = new Uint8Array(await r.arrayBuffer());
-              if (b.length <= 524288 && b[0] === 0xff && b[1] === 0xd8) tiles.push({ x: dx, y: dy, jpeg: b });
+              return b.length <= 524288 && b[0] === 0xff && b[1] === 0xd8 ? b : null;
             })
-            .catch(() => {})
-        );
-      }
+            .catch(() => null);
+          if (ctx) ctx.cache.set(key, p);
+        }
+        jobs.push(p.then((b) => { if (b) tiles.push({ x: dx, y: dy, jpeg: b }); }));
     }
     await Promise.all(jobs);
     return tiles.length === jobs.length ? tiles : [];
     };
-    let service = u.searchParams.get('style') === 'street' ? 'World_Street_Map' : 'World_Imagery';
-    let tiles = await fetchTiles(service);
-    if (!tiles.length && service === 'World_Imagery') { service = 'World_Street_Map'; tiles = await fetchTiles(service); }
+    let tiles: PdfMap['tiles'] = skipTiles ? [] : await fetchTiles(service); // PHASE27_TILES: skipTiles = no downloads (budget used up)
+    if (!ctx && !skipTiles && !tiles.length && service === 'World_Imagery') { service = 'World_Street_Map'; tiles = await fetchTiles(service); }
 
 
     const ringR = Math.max(16, Math.round(50 * (256 / ((40075016.686 * Math.cos((cLat * Math.PI) / 180)) / n))));
@@ -409,11 +460,14 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
 
     return {
       w: W, h: H, tiles,
-      mapNote: tiles.length ? (service === 'World_Imagery' ? 'Satellite imagery: Esri World Imagery' : 'Street map: Esri World Street Map') : 'Basemap unavailable - coordinate overlay only',
+      mapNote: skipTiles ? 'Route plot without satellite background (download limit of this report reached)' : tiles.length ? (service === 'World_Imagery' ? 'Satellite imagery: Esri World Imagery' : 'Street map: Esri World Street Map') : 'Basemap unavailable - coordinate overlay only',
       rings: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat), r: ringR })),
       qrLine: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
       capLine: cap.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
       drifts,
+      gapLines: gapGroups.map((g) => ({ x1: X(g.pts[0].lng), y1: Y(g.pts[0].lat), x2: X(g.pts[g.pts.length - 1].lng), y2: Y(g.pts[g.pts.length - 1].lat) })),
+      trailLines: trailGroups.map((g) => ({ rgb: g.color, pts: g.pts.map((p) => ({ x: X(p.lng), y: Y(p.lat) })) })),
+      trailEnds: trailGroups.length ? { start: { x: X(trailGroups[0].pts[0].lng), y: Y(trailGroups[0].pts[0].lat) }, end: { x: X(trailGroups[trailGroups.length - 1].pts[trailGroups[trailGroups.length - 1].pts.length - 1].lng), y: Y(trailGroups[trailGroups.length - 1].pts[trailGroups[trailGroups.length - 1].pts.length - 1].lat) } } : undefined,
       qrMarkers: qr.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'QR #' + (i + 1) })),
       capLines: (() => { const g = new Map<string, { x: number; y: number }[]>(); cap.forEach((p) => { const k = p.color || '#2563eb'; g.set(k, [...(g.get(k) || []), { x: X(p.lng), y: Y(p.lat) }]); }); return [...g.entries()].map(([k, pts]) => ({ rgb: hexRgb(k) || '0.15 0.39 0.92', pts })); })(),
       capMarkers: cap.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'Cap #' + (i + 1) + (cap.length > 1 && i === 0 ? ' START' : cap.length > 1 && i === cap.length - 1 ? ' END' : '') + (p.color && p.drift > 50 ? ' !' : ''), far: p.drift > 50, color: p.color || undefined })),
@@ -427,11 +481,17 @@ export async function collectReportMaps(html: string): Promise<Record<string, Pd
   const out: Record<string, PdfMap> = {};
   const re = /<img\b[^>]*\bsrc\s*=\s*"([^"]*route-map\.svg[^"]*)"/gi;
   let m: RegExpExecArray | null, n = 0;
+  const seen = new Set<string>();
+  while ((m = re.exec(html))) { const s0 = decode(m[1]); if (!s0.includes("?incident=")) seen.add(s0); }
+  // PHASE27_TILES: all route maps (max 12) share ONE download budget of 36 tiles (Free plan: 50 outside requests per run); tiles are reused between maps
+  const ctx: TileCtx = { cache: new Map(), left: 36, mapsLeft: Math.min(12, seen.size) };
   while ((m = re.exec(html))) {
     const src = decode(m[1]);
-    if (out[src] || (n >= 3 && !src.includes("?incident="))) continue;
-    const spec = await loadRouteMapSpec(src);
-    if (spec) { out[src] = spec; if (!src.includes("?incident=")) n++; }
+    const isIncident = src.includes("?incident=");
+    if (out[src] || (n >= 12 && !isIncident)) continue;
+    const spec = await loadRouteMapSpec(src, false, isIncident ? undefined : ctx);
+    if (!isIncident) ctx.mapsLeft = Math.max(0, ctx.mapsLeft - 1);
+    if (spec) { out[src] = spec; if (!isIncident) n++; }
   }
   return out;
 }
@@ -488,6 +548,7 @@ export function reportHtmlToPdfBase64(
     return `/Im${images.length}`;
   };
 
+  const tileIds = new Map<Uint8Array, string | null>(); // PHASE27_TILES: a tile used by several maps is embedded once
   const clientLogoId = registerAsset(assets.clientLogo);   // Grasim Logo (Top-Left)
   const appLogoId = registerAsset(assets.appLogo);         // Rakshak Logo (Top-Right)
   const spandanLogoId = registerAsset(assets.spandanLogo); // Spandan Logo (Bottom-Right)
@@ -552,7 +613,11 @@ export function reportHtmlToPdfBase64(
       y -= 3;
     } else if (b.kind === 'h3') {
       const lines = wrap(b.text, CWID, 10.5, true);
-      need(lines.length * 14 + 14 + (blocks[bi + 1] && blocks[bi + 1].kind === 'table' ? 64 : 0)); // keep a heading together with the start of its table
+      // keep a heading together with the start of its table, or with its caption line + map (PHASE26B_KEEP)
+      const nb: any = blocks[bi + 1], nb2: any = blocks[bi + 2];
+      const mapOf: any = nb && nb.kind === 'p' && nb2 && nb2.kind === 'img' ? maps[nb2.src] : nb && nb.kind === 'img' ? maps[nb.src] : null;
+      const keep = nb && nb.kind === 'table' ? 64 : mapOf ? (nb.kind === 'p' ? 18 : 0) + Math.min(1, CWID / mapOf.w) * mapOf.h + 12 : 0;
+      need(lines.length * 14 + 14 + keep);
       y -= 6;
       rect(M, y - 11, 3, 12, '0.01 0.52 0.78');
       for (const l of lines) { y -= 12; text(l, M + 8, y, 10.5, true, '0.06 0.09 0.16'); }
@@ -575,7 +640,8 @@ export function reportHtmlToPdfBase64(
       };
       o.push(`q 0.95 0.96 0.98 rg ${x0} ${yb.toFixed(2)} ${(mp.w * sc).toFixed(2)} ${hh.toFixed(2)} re f ${x0} ${yb.toFixed(2)} ${(mp.w * sc).toFixed(2)} ${hh.toFixed(2)} re W n`);
       for (const t of mp.tiles) {
-        const tid = registerAsset({ bytes: t.jpeg, format: 'jpeg', width: 256, height: 256, colorType: 2 });
+        let tid = tileIds.get(t.jpeg);
+        if (tid === undefined) { tid = registerAsset({ bytes: t.jpeg, format: 'jpeg', width: 256, height: 256, colorType: 2 }); tileIds.set(t.jpeg, tid); }
         if (tid) o.push(`q ${(256 * sc).toFixed(3)} 0 0 ${(256 * sc).toFixed(3)} ${px(t.x)} ${py(t.y + 256)} cm ${tid} Do Q`);
       }
       for (const r of mp.rings) o.push(`0.02 0.59 0.41 RG 1.2 w [4 3] 0 d ${circle(x0 + r.x * sc, yb + (mp.h - r.y) * sc, r.r * sc)} S [] 0 d`);
@@ -583,6 +649,15 @@ export function reportHtmlToPdfBase64(
         if (pts.length < 2) return;
         o.push(`${rgb} RG ${w} w ${dash ? '[6 4] 0 d' : '[] 0 d'} ${px(pts[0].x)} ${py(pts[0].y)} m ` + pts.slice(1).map((p) => `${px(p.x)} ${py(p.y)} l`).join(' ') + ' S [] 0 d');
       };
+      for (const g of mp.trailLines || []) { poly(g.pts, '1 1 1', false, 5.2); poly(g.pts, hexRgb(g.rgb) || '0.15 0.39 0.92', false, 2.6); } // PHASE26_PDFMAP: walked path
+      for (const g of mp.gapLines || []) { // PHASE28_GAPS: dotted = the phone sent no GPS here
+        o.push(`1 1 1 RG 4.2 w [] 0 d ${px(g.x1)} ${py(g.y1)} m ${px(g.x2)} ${py(g.y2)} l S`);
+        o.push(`0.2 0.25 0.33 RG 2.2 w 1 J [0.1 5] 0 d ${px(g.x1)} ${py(g.y1)} m ${px(g.x2)} ${py(g.y2)} l S [] 0 d 0 J`);
+      }
+      if (mp.trailEnds) {
+        o.push(`0.09 0.64 0.29 rg 1 G 1.2 w ${circle(x0 + mp.trailEnds.start.x * sc, yb + (mp.h - mp.trailEnds.start.y) * sc, 5 * sc)} B`);
+        o.push(`0.86 0.15 0.15 rg 1 G 1.2 w ${circle(x0 + mp.trailEnds.end.x * sc, yb + (mp.h - mp.trailEnds.end.y) * sc, 5 * sc)} B`);
+      }
       poly(mp.qrLine, '0.02 0.59 0.41', true, 1.6);
       if (mp.capLines && mp.capLines.length) { for (const g of mp.capLines) poly(g.pts, g.rgb, false, 1.8); } else poly(mp.capLine, '0.15 0.39 0.92', false, 1.8);
       for (const d of mp.drifts) poly([{ x: d.x1, y: d.y1 }, { x: d.x2, y: d.y2 }], '0.86 0.15 0.15', true, 1.3);
@@ -592,6 +667,7 @@ export function reportHtmlToPdfBase64(
         const twd = tw(toWin(txt), fs * sc, true);
         o.push(`BT /F2 ${(fs * sc).toFixed(2)} Tf 1 g ${(bx + (w * sc - twd) / 2).toFixed(2)} ${(by + (h * sc) / 2 - fs * sc * 0.35).toFixed(2)} Td (${esc(toWin(txt))}) Tj ET`);
       };
+      // PHASE27B_BACK: labels sit where they always did (on / just above their point); the map and the lines stay readable
       for (const d of mp.drifts) label((d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2 + 13, Math.max(32, d.label.length * 6.2 + 8), 13, d.label, '0.57 0.25 0.05', 8);
       for (const m of mp.qrMarkers) label(m.x, m.y, 42, 16, m.label, '0.02 0.59 0.41', 8);
       const occupied: {x:number;y:number}[] = [];
