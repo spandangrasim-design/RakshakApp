@@ -581,15 +581,17 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
   const qrPts = parsePts(c.req.query('qr'));
   const capPts = parsePts(c.req.query('cap'));
   // PHASE24_TRAIL: walked path. Format: <colour>:lat,lng;lat,lng|<colour>:lat,lng;...
-  const trailGroups = String(c.req.query('trail') || '').split('|').filter(Boolean).map((g) => {
+  const trailAll = String(c.req.query('trail') || '').split('|').filter(Boolean).map((g) => {
     const cut = g.indexOf(':');
     const col = cut > 0 ? g.slice(0, cut) : '';
     const pts = (cut > 0 ? g.slice(cut + 1) : g).split(';').map((it) => it.split(',').map(Number))
       .filter((a) => a.length === 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]) && a[0] !== 0 && a[1] !== 0)
       .map((a) => ({ lat: a[0], lng: a[1] }));
-    return { color: /^[0-9a-f]{6}$/i.test(col) ? '#' + col : '#2563eb', pts };
-  }).filter((g) => g.pts.length > 1).slice(0, 6);
-  const all = [...qrPts, ...capPts, ...trailGroups.flatMap((g) => g.pts)];
+    return { color: /^[0-9a-f]{6}$/i.test(col) ? '#' + col : '#2563eb', pts, gap: col === 'gap' };
+  }).filter((g) => g.pts.length > 1);
+  const trailGroups = trailAll.filter((g) => !g.gap).slice(0, 40); // PHASE28_GAPS: 'gap' groups are dotted lines (no GPS signal)
+  const gapGroups = trailAll.filter((g) => g.gap).slice(0, 20);
+  const all = [...qrPts, ...capPts, ...trailGroups.flatMap((g) => g.pts), ...gapGroups.flatMap((g) => g.pts)];
 
   const W = 660;
   let H = 300; // PHASE24C_FIT: grows (up to 440) for tall routes
@@ -724,11 +726,13 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
     return `<circle cx="${toX(a.lng)}" cy="${toY(a.lat)}" r="6" fill="#16a34a" stroke="#ffffff" stroke-width="2.5"/><circle cx="${toX(z.lng)}" cy="${toY(z.lat)}" r="6" fill="#dc2626" stroke="#ffffff" stroke-width="2.5"/>`;
   })() : '');
 
+  const gapSvg = gapGroups.map((g) => { const line = g.pts.map((p) => `${toX(p.lng)},${toY(p.lat)}`).join(' '); return `<polyline fill="none" stroke="#ffffff" stroke-width="4.5" opacity="0.85" points="${line}" /><polyline fill="none" stroke="#334155" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="1,6" points="${line}" />`; }).join('');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
     <rect width="${W}" height="${H}" fill="#f1f5f9"/>
     ${tileImages}
     ${geofenceRings}
     ${trailSvg}
+    ${gapSvg}
     ${qrPts.length > 1 ? `<polyline fill="none" stroke="#059669" stroke-width="2.5" stroke-dasharray="6,4" points="${qrPolyline}" />` : ''}
     ${(() => { const g = new Map<string, string[]>(); capPts.forEach((p) => { const k = p.color || '#2563eb'; g.set(k, [...(g.get(k) || []), `${toX(p.lng)},${toY(p.lat)}`]); }); return [...g.entries()].filter(([, pts]) => pts.length > 1).map(([k, pts]) => `<polyline fill="none" stroke="${k}" stroke-width="2.5" points="${pts.join(' ')}" />`).join(''); })()}
     ${driftLines.join('')}
@@ -1503,13 +1507,26 @@ app.get('/api/v1/rounds/:id/live-trail', async (c) => {
     const roundId = c.req.param('id');
     const sessionId = (c.req.query('session_id') || '').trim();
     const supabase = getSupabase(c.env);
-
-    let sessionQuery = supabase.from('patrol_sessions').select('*').eq('round_id', roundId);
-    if (sessionId) sessionQuery = sessionQuery.eq('id', sessionId);
-    const { data: session } = await sessionQuery
-      .order('start_time', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    // PHASE28_TRAIL: a run that has no real session id (built from scans) is found by guard + time window, so the map shows THAT
+    // run's walked path and not the newest session of the route.
+    const qGuard = (c.req.query('guard_id') || '').trim();
+    const qFrom = Date.parse(c.req.query('from') || '');
+    const qTo = Date.parse(c.req.query('to') || '');
+    let picked: any[] = [];
+    if (!sessionId && qGuard && Number.isFinite(qFrom)) {
+      const toMs = Number.isFinite(qTo) ? qTo : Date.now();
+      const { data: cand } = await supabase.from('patrol_sessions').select('*')
+        .eq('round_id', roundId).eq('guard_id', qGuard)
+        .lte('start_time', new Date(toMs + 5 * 60000).toISOString())
+        .order('start_time', { ascending: true }).limit(50);
+      picked = (cand || []).filter((x: any) => (x.end_time ? Date.parse(x.end_time) : Number.MAX_SAFE_INTEGER) >= qFrom - 5 * 60000);
+    } else {
+      let sessionQuery = supabase.from('patrol_sessions').select('*').eq('round_id', roundId);
+      if (sessionId) sessionQuery = sessionQuery.eq('id', sessionId);
+      const { data: one } = await sessionQuery.order('start_time', { ascending: false }).limit(1).maybeSingle();
+      if (one) picked = [one];
+    }
+    const session: any = picked.length > 0 ? picked[picked.length - 1] : null;
 
     if (!session) {
       return c.json({ success: true, has_session: false, breadcrumbs: [] });
@@ -1517,9 +1534,10 @@ app.get('/api/v1/rounds/:id/live-trail', async (c) => {
 
     const { data: breadcrumbs } = await supabase
       .from('patrol_breadcrumbs')
-      .select('lat, lng, recorded_at')
-      .eq('session_id', session.id)
-      .order('recorded_at', { ascending: true });
+      .select('lat, lng, recorded_at, session_id')
+      .in('session_id', picked.map((x: any) => x.id))
+      .order('recorded_at', { ascending: true })
+      .limit(5000);
 
     const { data: guard } = await supabase
       .from('guards')
@@ -2767,9 +2785,10 @@ async function dispatchRouteCompletionReport(
     const trails: { color: string; pts: { lat: number; lng: number }[] }[] = [];
     for (const cs of chainSessions) {
       const rows = crumbs.filter((b: any) => String(b.session_id) === String(cs.id) && Number.isFinite(Number(b.lat)) && Number.isFinite(Number(b.lng)) && Number(b.lat) !== 0 && Number(b.lng) !== 0);
-      const step = Math.max(1, Math.ceil(rows.length / perSessionCap));
-      const pts = rows.filter((_: any, i: number) => i % step === 0 || i === rows.length - 1).map((b: any) => ({ lat: Number(b.lat), lng: Number(b.lng) }));
-      if (pts.length > 1) trails.push({ color: reportGuardColor(trailOrder, cs.guard_id), pts });
+      const gcol = reportGuardColor(trailOrder, cs.guard_id);
+      const split = splitTrailRows(rows, perSessionCap); // PHASE28_GAPS
+      for (const sg of split.segs) if (sg.length > 1) trails.push({ color: gcol, pts: sg });
+      for (const g of split.gaps.slice(0, 10)) trails.push({ color: 'gap', pts: [g.a, g.b] });
     }
 
     // Collect recipients exclusively from dedicated 'route_completion' card + optional per-route override + supervisor
@@ -3007,10 +3026,14 @@ async function dispatchRouteCompletionReport(
     })) : [{ Notice: `No incidents reported by ${guard.full_name} during this route` }]), 'Guard Incidents');
 
     if (crumbs.length > 0) {
+      const prevT = new Map<string, number>();
       const gOfSession = (sid: any) => { const cs = chainSessions.find((x: any) => String(x.id) === String(sid)); return cs ? gnameOf(cs.guard_id) : 'Guard'; };
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(crumbs.slice(0, 3000).map((b: any) => {
         const tms = Date.parse(b.recorded_at);
-        return { 'Guard': gOfSession(b.session_id), 'Date & Time': Number.isNaN(tms) ? '—' : `${localDate(env, tms)} ${localHM(env, tms)}`, 'Latitude': Number(b.lat), 'Longitude': Number(b.lng) };
+        const before = prevT.get(String(b.session_id));
+        prevT.set(String(b.session_id), tms);
+        const note = before != null && Number.isFinite(tms) && tms - before > TRAIL_GAP_MS ? `No GPS for ${Math.round((tms - before) / 60000)} min before this point` : ''; // PHASE28_GAPS
+        return { 'Guard': gOfSession(b.session_id), 'Date & Time': Number.isNaN(tms) ? '—' : `${localDate(env, tms)} ${localHM(env, tms)}`, 'Latitude': Number(b.lat), 'Longitude': Number(b.lng), 'Note': note };
       })), 'GPS Trail');
     }
 
@@ -3281,6 +3304,32 @@ function reportWorkTableHtml(rows: { guardId: string; name: string; window: stri
     return `<tr><td data-dot="${col}" style="${cellRow}border-left:4px solid ${col};font-weight:700;">${esc(w.name)}</td><td style="${cellRow}">${esc(w.window)}</td><td style="${cellRow}font-weight:700;">${w.stops} of ${expected}</td><td data-bar="${pct}" data-barcolor="${col}" style="${cellRow}">${pct}%${reportBarHtml(w.share, col)}</td><td style="${cellRow}font-size:11px;">${esc(w.note)}</td></tr>`;
   }).join('');
   return `<table style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;margin-bottom:16px;"><thead><tr>${['Guard', 'On route', 'Stops done', 'Share of route', 'Handover'].map(th).join('')}</tr></thead><tbody>${body}</tbody></table>`;
+}
+// PHASE28_GAPS: a walked path is cut where the phone sent no GPS for more than 5 minutes (drawn dotted, never as a solid line)
+const TRAIL_GAP_MS = 5 * 60000;
+function splitTrailRows(rows: any[], capPts: number): { segs: { lat: number; lng: number }[][]; gaps: { a: { lat: number; lng: number }; b: { lat: number; lng: number }; fromMs: number; toMs: number }[] } {
+  const raw: any[][] = [];
+  const gaps: { a: { lat: number; lng: number }; b: { lat: number; lng: number }; fromMs: number; toMs: number }[] = [];
+  let cur: any[] = [];
+  for (const r of rows) {
+    const prev = cur[cur.length - 1];
+    if (prev) {
+      const pt = Date.parse(prev.recorded_at), t = Date.parse(r.recorded_at);
+      if (Number.isFinite(pt) && Number.isFinite(t) && t - pt > TRAIL_GAP_MS) {
+        gaps.push({ a: { lat: Number(prev.lat), lng: Number(prev.lng) }, b: { lat: Number(r.lat), lng: Number(r.lng) }, fromMs: pt, toMs: t });
+        raw.push(cur); cur = [];
+      }
+    }
+    cur.push(r);
+  }
+  if (cur.length) raw.push(cur);
+  const total = Math.max(1, rows.length);
+  const segs = raw.map((seg) => {
+    const cap = Math.max(2, Math.round((capPts * seg.length) / total));
+    const step = Math.max(1, Math.ceil(seg.length / cap));
+    return seg.filter((_: any, i: number) => i % step === 0 || i === seg.length - 1).map((b: any) => ({ lat: Number(b.lat), lng: Number(b.lng) }));
+  });
+  return { segs, gaps };
 }
 const reportMarkText = (m: 'ok' | 'warn' | 'no') => (m === 'ok' ? '✅' : m === 'warn' ? '✅ ⚠' : '❌');
 
@@ -4230,7 +4279,7 @@ function buildSingleRouteSectionHtml(
 
   return `
     <h3 style="margin:18px 0 8px;font-size:13px;color:#0f172a;">Route #${routeIndex}: ${esc(routeName)} — GPS Map &amp; Checkpoint Visual Proofs</h3>
-    <p style="margin:0 0 8px;font-size:11px;color:#475569;">Expected Checkpoints: ${qrPts.length}  |  Guard Captures: ${scanPts.length}  |  <a href="${gmapsRouteUrl}" target="_blank">Open Pins in Google Maps</a>${trails.length > 0 ? '  |  Line = path walked by the guard (green dot = start, red dot = end)' : ''}</p>
+    <p style="margin:0 0 8px;font-size:11px;color:#475569;">Expected Checkpoints: ${qrPts.length}  |  Guard Captures: ${scanPts.length}  |  <a href="${gmapsRouteUrl}" target="_blank">Open Pins in Google Maps</a>${trails.length > 0 ? '  |  Line = path walked by the guard (green dot = start, red dot = end)' + (trails.some((t) => t.color === 'gap') ? ', dotted = no GPS signal for more than 5 minutes' : '') : ''}</p>
     ${mapImgHtml}
     ${htmlPhotoCards}
   `;

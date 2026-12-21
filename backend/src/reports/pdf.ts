@@ -308,6 +308,7 @@ export interface PdfMap {
   capLines?: { rgb: string; pts: { x: number; y: number }[] }[];
   trailLines?: { rgb: string; pts: { x: number; y: number }[] }[]; // PHASE26_PDFMAP: walked path
   trailEnds?: { start: { x: number; y: number }; end: { x: number; y: number } };
+  gapLines?: { x1: number; y1: number; x2: number; y2: number }[]; // PHASE28_GAPS: no GPS signal for more than 5 minutes
 }
 
 // PHASE27_TILES: one budget for the whole report. A tile that was already downloaded for an earlier map is reused (costs nothing).
@@ -360,15 +361,17 @@ export async function loadRouteMapSpec(src: string, noTiles = false, ctx?: TileC
 
     const qr = parse(u.searchParams.get('qr')), cap = parse(u.searchParams.get('cap'));
     // PHASE26_PDFMAP: walked path, and a frame that fits every point (same rules as the web map)
-    const trailGroups = String(u.searchParams.get('trail') || '').split('|').filter(Boolean).map((g) => {
+    const trailAll = String(u.searchParams.get('trail') || '').split('|').filter(Boolean).map((g) => {
       const cut = g.indexOf(':');
       const col = cut > 0 ? g.slice(0, cut) : '';
       const pts = (cut > 0 ? g.slice(cut + 1) : g).split(';').map((it) => it.split(',').map(Number))
         .filter((a) => a.length === 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]) && a[0] !== 0 && a[1] !== 0)
         .map((a) => ({ lat: a[0], lng: a[1] }));
-      return { color: /^[0-9a-f]{6}$/i.test(col) ? '#' + col : '#2563eb', pts };
-    }).filter((g) => g.pts.length > 1).slice(0, 6);
-    const all = [...qr, ...cap, ...trailGroups.flatMap((g) => g.pts)];
+      return { color: /^[0-9a-f]{6}$/i.test(col) ? '#' + col : '#2563eb', pts, gap: col === 'gap' };
+    }).filter((g) => g.pts.length > 1);
+    const trailGroups = trailAll.filter((g) => !g.gap).slice(0, 40); // PHASE28_GAPS
+    const gapGroups = trailAll.filter((g) => g.gap).slice(0, 20);
+    const all = [...qr, ...cap, ...trailGroups.flatMap((g) => g.pts), ...gapGroups.flatMap((g) => g.pts)];
     if (all.length === 0) return null;
 
     const W = 660;
@@ -462,6 +465,7 @@ export async function loadRouteMapSpec(src: string, noTiles = false, ctx?: TileC
       qrLine: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
       capLine: cap.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
       drifts,
+      gapLines: gapGroups.map((g) => ({ x1: X(g.pts[0].lng), y1: Y(g.pts[0].lat), x2: X(g.pts[g.pts.length - 1].lng), y2: Y(g.pts[g.pts.length - 1].lat) })),
       trailLines: trailGroups.map((g) => ({ rgb: g.color, pts: g.pts.map((p) => ({ x: X(p.lng), y: Y(p.lat) })) })),
       trailEnds: trailGroups.length ? { start: { x: X(trailGroups[0].pts[0].lng), y: Y(trailGroups[0].pts[0].lat) }, end: { x: X(trailGroups[trailGroups.length - 1].pts[trailGroups[trailGroups.length - 1].pts.length - 1].lng), y: Y(trailGroups[trailGroups.length - 1].pts[trailGroups[trailGroups.length - 1].pts.length - 1].lat) } } : undefined,
       qrMarkers: qr.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'QR #' + (i + 1) })),
@@ -646,6 +650,10 @@ export function reportHtmlToPdfBase64(
         o.push(`${rgb} RG ${w} w ${dash ? '[6 4] 0 d' : '[] 0 d'} ${px(pts[0].x)} ${py(pts[0].y)} m ` + pts.slice(1).map((p) => `${px(p.x)} ${py(p.y)} l`).join(' ') + ' S [] 0 d');
       };
       for (const g of mp.trailLines || []) { poly(g.pts, '1 1 1', false, 5.2); poly(g.pts, hexRgb(g.rgb) || '0.15 0.39 0.92', false, 2.6); } // PHASE26_PDFMAP: walked path
+      for (const g of mp.gapLines || []) { // PHASE28_GAPS: dotted = the phone sent no GPS here
+        o.push(`1 1 1 RG 4.2 w [] 0 d ${px(g.x1)} ${py(g.y1)} m ${px(g.x2)} ${py(g.y2)} l S`);
+        o.push(`0.2 0.25 0.33 RG 2.2 w 1 J [0.1 5] 0 d ${px(g.x1)} ${py(g.y1)} m ${px(g.x2)} ${py(g.y2)} l S [] 0 d 0 J`);
+      }
       if (mp.trailEnds) {
         o.push(`0.09 0.64 0.29 rg 1 G 1.2 w ${circle(x0 + mp.trailEnds.start.x * sc, yb + (mp.h - mp.trailEnds.start.y) * sc, 5 * sc)} B`);
         o.push(`0.86 0.15 0.15 rg 1 G 1.2 w ${circle(x0 + mp.trailEnds.end.x * sc, yb + (mp.h - mp.trailEnds.end.y) * sc, 5 * sc)} B`);
