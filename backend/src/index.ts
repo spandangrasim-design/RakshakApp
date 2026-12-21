@@ -4252,6 +4252,34 @@ function scheduledReportWindow(env: Bindings, sendTime: string, kind: ReportCate
   return { startMs, endMs, label: `${fmt(startMs)} to ${fmt(endMs)}` }
 }
 
+// PHASE23_CUTOFF
+/** The period a MANUAL Daily / Incident report covers, counted from the Daily Digest Cutoff (site time zone), exactly like the scheduled email.
+ *  Date D chosen: (D-1) at cutoff .. D at cutoff minus 1 ms.  Range From..To: (From-1) at cutoff .. To at cutoff minus 1 ms.
+ *  No date: the latest finished cutoff period. */
+function cutoffWindowForDates(env: Bindings, sendTime: string, dateFrom: string | undefined, dateTo: string | undefined, nowMs: number): { startMs: number; endMs: number; label: string } {
+  const [h, m] = String(sendTime || '20:00').split(':').map((n) => parseInt(n, 10) || 0)
+  const off = siteOffsetMinutes(env) * MIN_MS
+  const cut = (h * 60 + m) * MIN_MS
+  const dayMs = (d: string | undefined) => (d ? new Date(`${String(d).slice(0, 10)}T00:00:00.000Z`).getTime() : NaN)
+  let from = dayMs(dateFrom)
+  let to = dayMs(dateTo)
+  if (Number.isNaN(from) && Number.isNaN(to)) {
+    const todayLocal = Math.floor((nowMs + off) / 86400000) * 86400000
+    to = (nowMs + off) >= todayLocal + cut ? todayLocal : todayLocal - 86400000
+    from = to
+  } else if (Number.isNaN(from)) { from = to }
+  else if (Number.isNaN(to)) { to = from }
+  if (to < from) { const x = from; from = to; to = x }
+  const startMs = from - 86400000 + cut - off
+  let endMs = to + cut - off - 1
+  const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+  const two = (n: number) => String(n).padStart(2, '0')
+  const fmt = (ms: number) => { const d = new Date(ms + off); return `${two(d.getUTCDate())} ${mon[d.getUTCMonth()]} ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}` }
+  let label = `${fmt(startMs)} to ${fmt(endMs)}`
+  if (endMs > nowMs) { endMs = nowMs; label += ' (so far)' }
+  return { startMs, endMs, label }
+}
+
 async function generateTypedReport(
   supabase: any,
   env: Bindings,
@@ -4290,7 +4318,7 @@ async function generateTypedReport(
     supabase.from('scans').select('*')
       .eq('tenant_id', tenantId).gte('scan_time', startISO).lte('scan_time', endISO).order('scan_time', { ascending: false }).limit(3000),
     skipIncidents ? Promise.resolve({ data: [] } as any) : supabase.from('incidents').select('*')
-      .eq('tenant_id', tenantId).gte('reported_at', startISO).lt('reported_at', endISO).order('reported_at', { ascending: false }).limit(1000),
+      .eq('tenant_id', tenantId).gte('reported_at', startISO).lte('reported_at', endISO).order('reported_at', { ascending: false }).limit(1000), // PHASE23_CUTOFF: lte = last millisecond included
     reportType === 'incident' ? supabase.from('plants').select('id, name, plant_code').eq('tenant_id', tenantId) : Promise.resolve({ data: [] } as any),
   ]);
 
@@ -4842,12 +4870,16 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
     const localNow = new Date(nowMs + siteOffsetMinutes(env) * MIN_MS);
     const curMinutes = localNow.getUTCHours() * 60 + localNow.getUTCMinutes();
     const targetMinutes = targetH * 60 + targetM;
-    const todayStr = localDate(env, nowMs);
-    const isSunday = localNow.getUTCDay() === 0;
-    const isFirstOfMonth = localNow.getUTCDate() === 1;
+    // PHASE23_CUTOFF: the hour after the send time may run past midnight (send time 23:30 -> runs at 00:10). Those runs still belong to the send time's day.
+    const sinceTarget = (curMinutes - targetMinutes + 1440) % 1440;
+    const sendMs = curMinutes < targetMinutes ? nowMs - 86400000 : nowMs;
+    const sendLocal = new Date(sendMs + siteOffsetMinutes(env) * MIN_MS);
+    const todayStr = localDate(env, sendMs);
+    const isSunday = sendLocal.getUTCDay() === 0;
+    const isFirstOfMonth = sendLocal.getUTCDate() === 1;
 
     // PHASE16_SCHEDULER_SAFE: 60-minute window = six 10-minute runs, one report per run (the covered period is anchored to the send time).
-    if (curMinutes >= targetMinutes && curMinutes < targetMinutes + 60) {
+    if (sinceTarget < 60) {
       let schedules: Record<string, { enabled: boolean; emails: string }> = {};
       try { schedules = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}'); } catch {}
 
@@ -4885,7 +4917,7 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
         budget--;
 
         try {
-          const win = scheduledReportWindow(env, sendTime, rType, nowMs);
+          const win = scheduledReportWindow(env, sendTime, rType, sendMs);
           const built = await generateTypedReport(supabase, env, t.id, t.name, rType, win.startMs, win.endMs, undefined, undefined, win.label);
           const res = await sendReportEmail(env, t.id, mail, built.subject, built.html, {
             filename: built.filename,
@@ -4960,6 +4992,13 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
         }
       }
 
+      // PHASE23_CUTOFF: Daily / Incident follow the Daily Digest Cutoff, same period as the scheduled email (a named shift keeps its own hours)
+      let cutoffLabel: string | undefined;
+      const shiftNarrowed = !!(body?.shift_name && body?.date_from && parseShifts(cfg['DAILY_REPORT_SHIFTS']).some((s) => s.name === body.shift_name));
+      if ((rType === 'daily' || rType === 'incident') && !shiftNarrowed) {
+        const cw = cutoffWindowForDates(c.env, (cfg['DAILY_REPORT_SEND_TIME'] || '20:00').trim(), body?.date_from, body?.date_to, Date.now());
+        customStartMs = cw.startMs; customEndMs = cw.endMs; cutoffLabel = cw.label;
+      }
       const filterGuardId = body?.guard_id ? String(body.guard_id) : undefined;
       const shiftLabel = body?.shift_name ? String(body.shift_name) : undefined;
       let built: any;
@@ -4979,7 +5018,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
         if (!rc) return c.json({ success: false, message: 'Could not build the Route Completed report for that run.' }, 500);
         built = { subject: rc.subject, html: rc.html, filename: rc.filename, excelBase64: rc.excelBase64, reportData: undefined };
       } else {
-        built = await generateTypedReport(supabase, c.env, tenantId, plantName, rType, customStartMs, customEndMs, shiftLabel, filterGuardId);
+        built = await generateTypedReport(supabase, c.env, tenantId, plantName, rType, customStartMs, customEndMs, shiftLabel, filterGuardId, cutoffLabel);
       }
       if (body?.pdf === true) {
         const pdfBase64 = await buildServerReportPdf(c.env, tenantId, built.html);
