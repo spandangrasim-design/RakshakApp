@@ -110,6 +110,7 @@ interface PatrolRun {
   continuedFrom?: string;
   chainText?: string;
   chainStops?: number;
+  openNote?: string; // PHASE28_STATUS: text for a run that is still open
 }
 
 interface LiveTrailData {
@@ -127,7 +128,7 @@ interface LiveTrailData {
     last_lng?: number;
     last_ping_at?: string;
   };
-  breadcrumbs: { lat: number; lng: number; recorded_at: string }[];
+  breadcrumbs: { lat: number; lng: number; recorded_at: string; session_id?: string }[];
 }
 
 // Extracts real guard capture lat/lng from numeric fields, PostGIS EWKB Hex, or GeoJSON
@@ -218,6 +219,16 @@ function formatDuration(startIso: string, endIso: string, stopCount: number): st
   return `${seconds}s`;
 }
 
+// PHASE28_TRAIL: the phone sent no GPS for more than 5 minutes
+const TRAIL_GAP_MS = 5 * 60000;
+function trailGaps(crumbs: { lat: number; lng: number; recorded_at: string }[]): { from: number; to: number; a: [number, number]; b: [number, number] }[] {
+  const out: { from: number; to: number; a: [number, number]; b: [number, number] }[] = [];
+  for (let i = 1; i < crumbs.length; i++) {
+    const t0 = new Date(crumbs[i - 1].recorded_at).getTime(), t1 = new Date(crumbs[i].recorded_at).getTime();
+    if (Number.isFinite(t0) && Number.isFinite(t1) && t1 - t0 > TRAIL_GAP_MS) out.push({ from: t0, to: t1, a: [Number(crumbs[i - 1].lat), Number(crumbs[i - 1].lng)], b: [Number(crumbs[i].lat), Number(crumbs[i].lng)] });
+  }
+  return out;
+}
 function getDistanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371000;
   const toRad = (deg: number) => (deg * Math.PI) / 180;
@@ -375,6 +386,7 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
     let runStatus: 'COMPLETED' | 'IN_PROGRESS' | 'PAUSED' | 'PARTIAL' = 'IN_PROGRESS';
     let endReason: string | undefined = undefined;
     let handoverNote = '';
+    let openNote = '';
 
     // PHASE16_HANDOVER: a walk that finished a route another guard handed over is "completed together", not a partial run
     const sessDone = (round.completed_sessions || []).find((cs: any) => {
@@ -397,7 +409,11 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
       handoverNote = `Handed over (${uniqueCps}/${totalStops} stops completed)`;
     } else {
       const msSinceLast = Date.now() - new Date(last.scan_time).getTime();
-      if (msSinceLast > 60 * 60000) {
+      // PHASE28_STATUS: when the guard's session is still open (ACTIVE / PAUSED) the run is still running, even after a long quiet time.
+      const act: any = (round as any).active_session;
+      const openSess = !nextScan && act && (act.status === 'ACTIVE' || act.status === 'PAUSED') && act.guard_id === last.guard_id
+        && new Date(last.scan_time).getTime() >= new Date(act.start_time).getTime() - 300000 ? act : null;
+      if (msSinceLast > 60 * 60000 && !openSess) {
         runStatus = 'PARTIAL';
         const matchedSession = (round.completed_sessions || []).find((cs: any) => {
           const csStart = new Date(cs.start_time).getTime();
@@ -426,7 +442,19 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
           handoverNote = `No scan for ${quietText} · last scan ${hm(last.scan_time)} · ${tail} · ${closeAtMs > Date.now() ? `auto-closes ${closeAtText}` : 'auto-close is due (checked every 10 min)'}`;
         }
       } else {
-        runStatus = 'IN_PROGRESS';
+        runStatus = openSess && openSess.status === 'PAUSED' ? 'PAUSED' : 'IN_PROGRESS';
+        if (openSess && msSinceLast > 15 * 60000) {
+          const hmL = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          const lastMs = new Date(last.scan_time).getTime();
+          const closeMs = lastMs + 8 * 3600000;
+          const q = Math.floor(msSinceLast / 60000);
+          const quiet = q >= 120 ? `${Math.floor(q / 60)} h ${q % 60} m` : `${q} min`;
+          const dayOf = (ms: number) => new Date(ms).toDateString();
+          const when = dayOf(closeMs) === dayOf(Date.now()) ? `at ${hmL(closeMs)}`
+            : dayOf(closeMs) === dayOf(Date.now() + 86400000) ? `tomorrow at ${hmL(closeMs)}`
+            : `on ${new Date(closeMs).toLocaleDateString([], { day: 'numeric', month: 'short' })} at ${hmL(closeMs)}`;
+          openNote = `Waiting for next scan · last scan ${hmL(lastMs)} (${quiet} ago) · ${uniqueCps}/${totalStops} stops done · ${closeMs > Date.now() ? `closes automatically ${when} if no scan` : 'auto-close is due (checked every 10 min)'}`;
+        }
       }
     }
 
@@ -449,6 +477,7 @@ function buildPatrolRunsForRound(round: Round, rawScans: ScanRecord[]): PatrolRu
       isHandover,
       endReason,
       handoverNote,
+      openNote,
     });
   };
 
@@ -619,11 +648,17 @@ export const ReportsPage: React.FC = () => {
     fetchAllReportsData();
   }, []);
 
-  const fetchLiveTrailForRound = async (roundId: string, sessionId?: string) => {
+  const fetchLiveTrailForRound = async (roundId: string, sessionId?: string, run?: PatrolRun | null) => {
     try {
       setLoadingTrail(true);
       const token = localStorage.getItem('token') || '';
-      const qs = sessionId && !sessionId.includes('-run-') && !sessionId.endsWith('-pending') ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+      let qs = sessionId && !sessionId.includes('-run-') && !sessionId.endsWith('-pending') ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+      // PHASE28_TRAIL: a run built from scans has no session id: ask for THIS guard's session(s) in THIS run's time window
+      if (!qs && run && run.scans.length > 0) {
+        const sc = [...run.scans].sort((a, b) => new Date(a.scan_time).getTime() - new Date(b.scan_time).getTime());
+        const open = run.status === 'IN_PROGRESS' || run.status === 'PAUSED';
+        qs = `?guard_id=${encodeURIComponent(String(sc[sc.length - 1].guard_id || ''))}&from=${encodeURIComponent(new Date(sc[0].scan_time).toISOString())}${open ? '' : `&to=${encodeURIComponent(new Date(sc[sc.length - 1].scan_time).toISOString())}`}`;
+      }
       const res = await fetch(`${API_BASE_URL}/rounds/${roundId}/live-trail${qs}`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
@@ -651,11 +686,11 @@ export const ReportsPage: React.FC = () => {
       return;
     }
 
-    fetchLiveTrailForRound(mapModalRun.roundId, mapModalRun.runId);
+    fetchLiveTrailForRound(mapModalRun.roundId, mapModalRun.runId, mapModalRun);
 
     if (!autoRefreshMap) return;
     const interval = setInterval(() => {
-      fetchLiveTrailForRound(mapModalRun.roundId, mapModalRun.runId);
+      fetchLiveTrailForRound(mapModalRun.roundId, mapModalRun.runId, mapModalRun);
     }, 4000);
 
     return () => clearInterval(interval);
@@ -835,31 +870,29 @@ export const ReportsPage: React.FC = () => {
         }
       });
 
-      // 4. Draw Actual Guard Walking Trail
-      const rawCrumbs = (liveTrail?.breadcrumbs || [])
-        .map((b) => [Number(b.lat), Number(b.lng)] as [number, number])
-        .filter(([lat, lng]) => !isNaN(lat) && !isNaN(lng) && lat !== 0);
-
-      const cleanTrail: [number, number][] = [];
-      for (let i = 0; i < rawCrumbs.length; i++) {
-        const pt = rawCrumbs[i];
-        const prev = cleanTrail.length > 0 ? cleanTrail[cleanTrail.length - 1] : null;
-        if (prev && getDistanceMeters(prev[0], prev[1], pt[0], pt[1]) < 6) {
-          continue;
+      // 4. Draw Actual Guard Walking Trail (PHASE28_TRAIL: solid where the phone sent GPS, dotted where it sent nothing for more than 5 minutes)
+      const trailRows = (liveTrail?.breadcrumbs || [])
+        .map((b) => ({ lat: Number(b.lat), lng: Number(b.lng), t: new Date(b.recorded_at).getTime() }))
+        .filter((b) => !isNaN(b.lat) && !isNaN(b.lng) && b.lat !== 0);
+      const rawCrumbs = trailRows.map((b) => [b.lat, b.lng] as [number, number]);
+      const hmT = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const trailSegs: [number, number][][] = [];
+      let segNow: [number, number][] = [];
+      for (let i = 0; i < trailRows.length; i++) {
+        const b = trailRows[i], p = i > 0 ? trailRows[i - 1] : null;
+        if (p && Number.isFinite(b.t) && Number.isFinite(p.t) && b.t - p.t > TRAIL_GAP_MS) {
+          trailSegs.push(segNow); segNow = [];
+          L.polyline([[p.lat, p.lng], [b.lat, b.lng]], { color: '#334155', weight: 3, opacity: 0.9, dashArray: '2 8', lineCap: 'round' })
+            .addTo(map)
+            .bindPopup(`<strong>No GPS signal</strong><br/>${hmT(p.t)} to ${hmT(b.t)} (${Math.round((b.t - p.t) / 60000)} min)`);
         }
-        cleanTrail.push(pt);
+        const prevPt = segNow.length > 0 ? segNow[segNow.length - 1] : null;
+        if (!prevPt || getDistanceMeters(prevPt[0], prevPt[1], b.lat, b.lng) >= 6) segNow.push([b.lat, b.lng]);
       }
-
-      if (cleanTrail.length > 1) {
-        L.polyline(cleanTrail, {
-          color: '#2563eb',
-          weight: 4,
-          opacity: 0.85,
-        }).addTo(map);
-      }
-      cleanTrail.forEach((pt) => {
-        allBounds.push(pt);
-        guardBounds.push(pt);
+      if (segNow.length > 0) trailSegs.push(segNow);
+      trailSegs.forEach((seg) => {
+        if (seg.length > 1) L.polyline(seg, { color: '#2563eb', weight: 4, opacity: 0.85 }).addTo(map);
+        seg.forEach((pt) => { allBounds.push(pt); guardBounds.push(pt); });
       });
 
       // 5. Plot Live Guard Marker ("G")
@@ -869,7 +902,8 @@ export const ReportsPage: React.FC = () => {
       const liveLat = liveTrail?.session?.last_lat || latestCrumb?.[0] || lastScanResolved.lat;
       const liveLng = liveTrail?.session?.last_lng || latestCrumb?.[1] || lastScanResolved.lng;
 
-      if (liveLat && liveLng && !isNaN(Number(liveLat)) && !isNaN(Number(liveLng)) && Number(liveLat) !== 0) {
+      const runIsOpen = ['ACTIVE', 'PAUSED'].includes(String(liveTrail?.session?.status || '')) || ['IN_PROGRESS', 'PAUSED'].includes(mapModalRun.status); // PHASE28_TRAIL
+      if (runIsOpen && liveLat && liveLng && !isNaN(Number(liveLat)) && !isNaN(Number(liveLng)) && Number(liveLat) !== 0) {
         const gLat = Number(liveLat);
         const gLng = Number(liveLng);
         allBounds.push([gLat, gLng]);
@@ -1094,6 +1128,15 @@ export const ReportsPage: React.FC = () => {
   );
 
   const completedCount = scopeRuns.filter((r) => r.status === 'COMPLETED').length;
+  // PHASE28_TRAIL: live flag of the map header (5 minutes without GPS = not reporting)
+  const trailSess = liveTrail?.session;
+  const trailOpen = !!trailSess && (trailSess.status === 'ACTIVE' || trailSess.status === 'PAUSED');
+  const trailAgeMin = trailSess?.last_ping_at ? Math.max(0, Math.floor((Date.now() - new Date(trailSess.last_ping_at).getTime()) / 60000)) : null;
+  const trailLive = trailOpen && trailAgeMin != null && trailAgeMin < 5;
+  const trailLocText = !trailSess ? 'no GPS recorded for this run' : !trailOpen ? 'run ended'
+    : trailLive ? 'LIVE'
+    : `NOT REPORTING${trailAgeMin != null ? ` for ${trailAgeMin >= 120 ? `${Math.floor(trailAgeMin / 60)} h ${trailAgeMin % 60} m` : `${trailAgeMin} min`}` : ''}${trailSess.last_ping_at ? ` (last GPS ${new Date(trailSess.last_ping_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})` : ''}`;
+  const trailGapCount = trailGaps(liveTrail?.breadcrumbs || []).length;
   const inProgressCount = scopeRuns.filter((r) => ['IN_PROGRESS', 'PAUSED', 'PARTIAL'].includes(r.status)).length;
   const totalScansCount = scopeRuns.reduce((acc, r) => acc + r.scans.length, 0);
 
@@ -1418,9 +1461,14 @@ export const ReportsPage: React.FC = () => {
                             </div>
                           )}
                           {run.status === 'PAUSED' && (
-                            <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[10px] font-extrabold text-sky-700">
-                              PAUSED
-                            </span>
+                            <div className="flex flex-col gap-0.5">
+                              <span className="inline-flex w-fit items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[10px] font-extrabold text-sky-700">
+                                PAUSED
+                              </span>
+                              {run.openNote && (
+                                <span className="text-[9px] font-medium leading-snug text-sky-700 whitespace-normal break-words max-w-xs">{run.openNote}</span>
+                              )}
+                            </div>
                           )}
                           {run.handedTo && (
                             <div className="flex max-w-xs flex-col gap-0.5 whitespace-normal break-words">
@@ -1460,6 +1508,9 @@ export const ReportsPage: React.FC = () => {
                               </span>
                               {run.continuedFrom && (
                                 <span className="text-[10px] font-semibold text-indigo-700">Continuing from {run.continuedFrom}</span>
+                              )}
+                              {run.openNote && (
+                                <span className="text-[9px] font-medium leading-snug text-amber-700 whitespace-normal break-words max-w-xs">{run.openNote}</span>
                               )}
                             </div>
                           )}
@@ -1724,19 +1775,20 @@ export const ReportsPage: React.FC = () => {
             <div className="px-6 py-4 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="flex items-center gap-2">
-                  <Radio className={`w-4 h-4 ${liveTrail?.session?.status === 'ACTIVE' && liveTrail?.session?.last_ping_at && Date.now() - new Date(liveTrail.session.last_ping_at).getTime() <= 30000 ? 'text-emerald-400 animate-pulse' : 'text-amber-400'}`} />
+                  <Radio className={`w-4 h-4 ${trailLive ? 'text-emerald-400 animate-pulse' : 'text-amber-400'}`} />
                   <h3 className="text-base font-bold">
                     Live Route Map (QR Locations vs Guard Capture Locations): {mapModalRun.roundName}
                   </h3>
                 </div>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Guard: <strong>{liveTrail?.session?.guard_name || mapModalRun.guardName}</strong> •{' '}
+                  Guard: <strong>{mapModalRun.guardName || liveTrail?.session?.guard_name}</strong> •{' '}
                   Captured Stops:{' '}
                   <strong className="text-emerald-400">
                     {mapModalRun.verifiedStopsCount} of {mapModalRun.totalRouteStops}
                   </strong>{' '}
                   • Breadcrumbs: <strong>{liveTrail?.breadcrumbs?.length || 0} pts</strong>
-                  {' '}• Location: <strong className={liveTrail?.session?.status === 'ACTIVE' && liveTrail?.session?.last_ping_at && Date.now() - new Date(liveTrail.session.last_ping_at).getTime() <= 30000 ? 'text-emerald-300' : 'text-amber-300'}>{liveTrail?.session?.status === 'ACTIVE' && liveTrail?.session?.last_ping_at && Date.now() - new Date(liveTrail.session.last_ping_at).getTime() <= 30000 ? 'LIVE' : 'STALE / NOT UPDATING'}</strong>
+                  {trailGapCount > 0 && <>{' '}• GPS gaps: <strong className="text-amber-300">{trailGapCount}</strong></>}
+                  {' '}• Location: <strong className={trailLive ? 'text-emerald-300' : 'text-amber-300'}>{trailLocText}</strong>
                 </p>
               </div>
 
@@ -1826,6 +1878,14 @@ export const ReportsPage: React.FC = () => {
                 <span className="flex items-center gap-1.5 font-semibold text-rose-600">
                   <span className="w-4 h-0.5 border-b-2 border-dashed border-rose-500 inline-block"></span>
                   Drift Offset Line
+                </span>
+                <span className="flex items-center gap-1.5 font-semibold text-blue-700">
+                  <span className="w-4 h-0.5 border-b-4 border-blue-600 inline-block"></span>
+                  Walked path (GPS)
+                </span>
+                <span className="flex items-center gap-1.5 font-semibold text-slate-700">
+                  <span className="w-4 h-0.5 border-b-4 border-dotted border-slate-600 inline-block"></span>
+                  No GPS signal (more than 5 min)
                 </span>
               </div>
             </div>
