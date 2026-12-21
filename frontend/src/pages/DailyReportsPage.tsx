@@ -116,7 +116,6 @@ const clockMinusOneMin = (t: string): string => {
 // PHASE25_UI: every scheduled report has its own send time (the server reads the same fields)
 const SITE_OFF_MIN = 330; // site time zone, the same default as the server (IST)
 const SCHEDULED_KEYS: ReportCategory[] = ['daily', 'incident', 'weekly', 'monthly'];
-const SCHEDULED_NAMES: Record<string, string> = { daily: 'Daily Consolidated', incident: 'Security & Safety Observations', weekly: 'Weekly', monthly: 'Monthly' };
 const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const okTime = (t?: string): boolean => !!t && /^\d{1,2}:\d{2}$/.test(String(t).trim());
@@ -563,10 +562,6 @@ export const DailyReportsPage: React.FC = () => {
   const activeRuleCount = REPORT_TYPES.filter((rt) => schedules[rt.key]?.enabled).length;
   const sentLogCount = log.filter((r) => r.status === 'SENT').length;
   const failedLogCount = log.filter((r) => r.status === 'FAILED').length;
-  // PHASE25_UI: the next scheduled report (own times)
-  const nextScheduled = enabled
-    ? SCHEDULED_KEYS.filter((k) => schedules[k]?.enabled).map((k) => ({ key: k, run: nextRun(k, schedules[k], sendTime) })).filter((x) => x.run).sort((a, b) => a.run!.target - b.run!.target)[0] || null
-    : null;
 
   const visibleReportTypes =
     selectedReportKey === 'ALL'
@@ -670,8 +665,8 @@ export const DailyReportsPage: React.FC = () => {
           </div>
         )}
 
-        {/* 4-Card Summary KPI Strip (Acts as Quick View Switcher) */}
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {/* 3-Card Summary KPI Strip (Acts as Quick View Switcher) */} {/* PHASE25C_NOTILE */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <button
             type="button"
             onClick={() => setWorkspaceView('dispatch')}
@@ -690,23 +685,6 @@ export const DailyReportsPage: React.FC = () => {
               </div>
             </div>
             <SlidersHorizontal className={`h-5 w-5 ${workspaceView === 'dispatch' ? 'text-sky-400' : 'text-slate-400'}`} />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWorkspaceView('automation')}
-            className={`flex items-center justify-between rounded-2xl border p-4 text-left transition ${
-              workspaceView === 'automation'
-                ? 'border-indigo-500 bg-indigo-50/70 ring-2 ring-indigo-500/20'
-                : 'border-slate-200 bg-white hover:border-slate-300'
-            }`}
-          >
-            <div>
-              <div className="text-[11px] font-bold uppercase text-indigo-700">Next Scheduled Report</div>
-              <div className="mt-1 font-mono text-2xl font-extrabold text-slate-900">{nextScheduled ? fmtSite(nextScheduled.run!.target).slice(-5) : '—'}</div>
-              <div className="text-[11px] font-semibold text-slate-500">{nextScheduled ? `${SCHEDULED_NAMES[nextScheduled.key]} · ${fmtSite(nextScheduled.run!.target, true).slice(0, -6)}` : (enabled ? 'No scheduled report is switched on' : 'Auto-Dispatch is paused')}</div>
-            </div>
-            <Clock className="h-5 w-5 text-indigo-600" />
           </button>
 
           <button
