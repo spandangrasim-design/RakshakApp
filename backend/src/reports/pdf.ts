@@ -402,11 +402,11 @@ export async function loadRouteMapSpec(src: string, noTiles = false, ctx?: TileC
     let L = layout(zFit);
     let skipTiles = noTiles;
     if (ctx && !noTiles) {
-      // choose the sharpest zoom whose NEW downloads fit this map's share of the budget; zoom out (at most 3 levels) to need fewer tiles
+      // choose the sharpest zoom whose NEW downloads fit this map's share of the budget; zoom out (at most 1 level - PHASE27B_BACK) to need fewer tiles
       const fresh = (l: ReturnType<typeof layout>) => l.tileList.filter((t) => !ctx.cache.has(`${service}/${l.zoom}/${t.tx}/${t.ty}`)).length;
       const share = Math.max(6, Math.ceil(ctx.left / Math.max(1, ctx.mapsLeft)));
       let best = L, bestFresh = fresh(L);
-      for (let k = 0; k < 4 && bestFresh > share; k++) {
+      for (let k = 0; k < 1 && bestFresh > share; k++) {
         const l2 = layout(Math.max(8, L.zoom - 1));
         if (l2.zoom === L.zoom) break;
         L = l2; const f = fresh(L);
@@ -667,38 +667,9 @@ export function reportHtmlToPdfBase64(
         const twd = tw(toWin(txt), fs * sc, true);
         o.push(`BT /F2 ${(fs * sc).toFixed(2)} Tf 1 g ${(bx + (w * sc - twd) / 2).toFixed(2)} ${(by + (h * sc) / 2 - fs * sc * 0.35).toFixed(2)} Td (${esc(toWin(txt))}) Tj ET`);
       };
-      // PHASE27_LABELS: every label gets its own free spot (nudged sideways / up / down, with a thin leader line back to its point)
-      type Box = { x: number; y: number; w: number; h: number };
-      const taken: Box[] = [];
-      if (!mp.incidentMap) {
-        if (mp.mapNote) taken.push({ x: mp.w / 2, y: mp.h - 10, w: mp.w - 4, h: 16 });
-        for (const c of mp.capMarkers) taken.push({ x: c.x, y: c.y, w: 10, h: 10 });
-      }
-      const ovl = (a: Box, b: Box) => Math.max(0, Math.min(a.x + a.w / 2, b.x + b.w / 2) - Math.max(a.x - a.w / 2, b.x - b.w / 2)) * Math.max(0, Math.min(a.y + a.h / 2, b.y + b.h / 2) - Math.max(a.y - a.h / 2, b.y - b.h / 2));
-      const DIRS = [[0, -1], [0, 1], [1, 0], [-1, 0], [1, -1], [-1, -1], [1, 1], [-1, 1]];
-      const spot = (ax: number, ay: number, w: number, h: number) => {
-        if (mp.incidentMap) return { x: ax, y: ay };
-        let best: Box = { x: ax, y: ay, w, h }, bestScore = Infinity;
-        const tryAt = (dx: number, dy: number) => {
-          const b: Box = { x: Math.max(w / 2 + 2, Math.min(mp.w - w / 2 - 2, ax + dx)), y: Math.max(h / 2 + 2, Math.min(mp.h - h / 2 - 2, ay + dy)), w, h };
-          let sc = 0; for (const t of taken) sc += ovl(b, t);
-          if (sc < bestScore) { bestScore = sc; best = b; }
-          return sc === 0;
-        };
-        if (!tryAt(0, 0)) {
-          search: for (let r = 1; r <= 6; r++) for (const [ux, uy] of DIRS) if (tryAt(ux * r * w * 0.55, uy * r * (h + 3))) break search;
-        }
-        taken.push(best);
-        return { x: best.x, y: best.y };
-      };
-      const lead = (px: number, py: number, s: { x: number; y: number }, rgb: string) => {
-        if (!mp.incidentMap && Math.hypot(s.x - px, s.y - py) > 14) poly([{ x: px, y: py }, { x: s.x, y: s.y }], rgb, false, 0.7);
-      };
-      const qrAt = mp.qrMarkers.map((m) => spot(m.x, m.y, 42, 16));
-      const capAt = mp.capMarkers.map((m) => spot(m.x, m.y - 22, Math.max(44, m.label.length * 5.2 + 10), 15));
-      const drAt = mp.drifts.map((d) => spot((d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2 + 13, Math.max(32, d.label.length * 6.2 + 8), 13));
-      mp.drifts.forEach((d, i) => { lead((d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2, drAt[i], '0.57 0.25 0.05'); label(drAt[i].x, drAt[i].y, Math.max(32, d.label.length * 6.2 + 8), 13, d.label, '0.57 0.25 0.05', 8); });
-      mp.qrMarkers.forEach((m, i) => { lead(m.x, m.y, qrAt[i], '0.02 0.59 0.41'); label(qrAt[i].x, qrAt[i].y, 42, 16, m.label, '0.02 0.59 0.41', 8); });
+      // PHASE27B_BACK: labels sit where they always did (on / just above their point); the map and the lines stay readable
+      for (const d of mp.drifts) label((d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2 + 13, Math.max(32, d.label.length * 6.2 + 8), 13, d.label, '0.57 0.25 0.05', 8);
+      for (const m of mp.qrMarkers) label(m.x, m.y, 42, 16, m.label, '0.02 0.59 0.41', 8);
       const occupied: {x:number;y:number}[] = [];
       for (const m of mp.capMarkers) {
         const col = (m.color && hexRgb(m.color)) || (m.far ? '0.86 0.15 0.15' : '0.15 0.39 0.92');
@@ -714,11 +685,7 @@ export function reportHtmlToPdfBase64(
           occupied.push({x:lx,y:ly});
           poly([{x:m.x,y:m.y},{x:lx,y:ly}], '0.86 0.15 0.15', false, 0.8);
           label(lx,ly,44,15,m.label,col,8);
-        } else {
-          const ca = capAt[mp.capMarkers.indexOf(m)];
-          lead(m.x, m.y, ca, col);
-          label(ca.x, ca.y, Math.max(44, m.label.length * 5.2 + 10), 15, m.label, col, 8);
-        }
+        } else label(m.x, m.y - 22, Math.max(44, m.label.length * 5.2 + 10), 15, m.label, col, 8);
         o.push(`${col} rg 1 G 0.8 w ${circle(x0 + m.x * sc, yb + (mp.h - m.y) * sc, 4 * sc)} B`);
       }
       if (mp.mapNote) label(mp.w/2, mp.h-10, mp.w-4, 16, mp.mapNote, '0.15 0.20 0.27', 9);
