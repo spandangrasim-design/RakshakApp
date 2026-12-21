@@ -603,7 +603,7 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
   const bMinLng = Math.min(...all.map((p) => p.lng)), bMaxLng = Math.max(...all.map((p) => p.lng));
   const centerLat = (bMinLat + bMaxLat) / 2;
   const centerLng = (bMinLng + bMaxLng) / 2;
-  const PAD_X = 34, PAD_TOP = 46, PAD_BOT = 30; // room for the stop labels (above the point) and the drift badge / caption (below)
+  const PAD_X = 34, PAD_TOP = 46, PAD_BOT = 46; // room for the stop labels (above the point) and the drift badge + caption bar (below) PHASE26_PDFMAP
   const worldX = (lng: number, zz: number) => ((lng + 180) / 360) * Math.pow(2, zz) * 256;
   const worldY = (lat: number, zz: number) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * Math.pow(2, zz) * 256; };
   let zoom = Math.min(19, Math.max(8, Number(c.req.query('z') || 17)));

@@ -306,9 +306,11 @@ export interface PdfMap {
   qrMarkers: { x: number; y: number; label: string }[];
   capMarkers: { x: number; y: number; label: string; far: boolean; color?: string }[];
   capLines?: { rgb: string; pts: { x: number; y: number }[] }[];
+  trailLines?: { rgb: string; pts: { x: number; y: number }[] }[]; // PHASE26_PDFMAP: walked path
+  trailEnds?: { start: { x: number; y: number }; end: { x: number; y: number } };
 }
 
-export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
+export async function loadRouteMapSpec(src: string, noTiles = false): Promise<PdfMap | null> {
   try {
     const u = new URL(src);
     if (u.searchParams.has('incident')) {
@@ -354,19 +356,36 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
     }).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && p.lat !== 0 && p.lng !== 0);
 
     const qr = parse(u.searchParams.get('qr')), cap = parse(u.searchParams.get('cap'));
-    const all = [...qr, ...cap];
+    // PHASE26_PDFMAP: walked path, and a frame that fits every point (same rules as the web map)
+    const trailGroups = String(u.searchParams.get('trail') || '').split('|').filter(Boolean).map((g) => {
+      const cut = g.indexOf(':');
+      const col = cut > 0 ? g.slice(0, cut) : '';
+      const pts = (cut > 0 ? g.slice(cut + 1) : g).split(';').map((it) => it.split(',').map(Number))
+        .filter((a) => a.length === 2 && Number.isFinite(a[0]) && Number.isFinite(a[1]) && a[0] !== 0 && a[1] !== 0)
+        .map((a) => ({ lat: a[0], lng: a[1] }));
+      return { color: /^[0-9a-f]{6}$/i.test(col) ? '#' + col : '#2563eb', pts };
+    }).filter((g) => g.pts.length > 1).slice(0, 6);
+    const all = [...qr, ...cap, ...trailGroups.flatMap((g) => g.pts)];
     if (all.length === 0) return null;
 
-    const W = 660, H = 250;
-    const cLat = all.reduce((a, p) => a + p.lat, 0) / all.length;
-    const cLng = all.reduce((a, p) => a + p.lng, 0) / all.length;
-    const zoom = Number(u.searchParams.get('z') || 17), n = Math.pow(2, zoom);
+    const W = 660;
+    const bMinLat = Math.min(...all.map((p) => p.lat)), bMaxLat = Math.max(...all.map((p) => p.lat));
+    const bMinLng = Math.min(...all.map((p) => p.lng)), bMaxLng = Math.max(...all.map((p) => p.lng));
+    const cLat = (bMinLat + bMaxLat) / 2;
+    const cLng = (bMinLng + bMaxLng) / 2;
+    const PAD_X = 34, PAD_TOP = 46, PAD_BOT = 46; // room for the stop labels above a point and the drift badge + caption bar below
+    const wxz = (lng: number, zz: number) => ((lng + 180) / 360) * Math.pow(2, zz) * 256;
+    const wyz = (lat: number, zz: number) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * Math.pow(2, zz) * 256; };
+    let zoom = Math.min(19, Math.max(8, Number(u.searchParams.get('z') || 17)));
+    const H = Math.min(440, Math.max(300, Math.ceil(wyz(bMinLat, zoom) - wyz(bMaxLat, zoom)) + PAD_TOP + PAD_BOT));
+    while (zoom > 8 && ((wxz(bMaxLng, zoom) - wxz(bMinLng, zoom)) > W - 2 * PAD_X || (wyz(bMinLat, zoom) - wyz(bMaxLat, zoom)) > H - PAD_TOP - PAD_BOT)) zoom--;
+    const n = Math.pow(2, zoom);
     const wx = (lng: number) => ((lng + 180) / 360) * n * 256;
     const wy = (lat: number) => {
       const r = (lat * Math.PI) / 180;
       return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n * 256;
     };
-    const tlx = wx(cLng) - W / 2, tly = wy(cLat) - H / 2;
+    const tlx = wx(cLng) - W / 2, tly = wy(cLat) - (PAD_TOP + (H - PAD_BOT)) / 2;
     const X = (lng: number) => Math.round(wx(lng) - tlx), Y = (lat: number) => Math.round(wy(lat) - tly);
 
     const fetchTiles = async (service: string) => {
@@ -390,8 +409,8 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
     return tiles.length === jobs.length ? tiles : [];
     };
     let service = u.searchParams.get('style') === 'street' ? 'World_Street_Map' : 'World_Imagery';
-    let tiles = await fetchTiles(service);
-    if (!tiles.length && service === 'World_Imagery') { service = 'World_Street_Map'; tiles = await fetchTiles(service); }
+    let tiles: PdfMap['tiles'] = noTiles ? [] : await fetchTiles(service); // PHASE26_PDFMAP: noTiles = no downloads (maps beyond the 3rd)
+    if (!noTiles && !tiles.length && service === 'World_Imagery') { service = 'World_Street_Map'; tiles = await fetchTiles(service); }
 
 
     const ringR = Math.max(16, Math.round(50 * (256 / ((40075016.686 * Math.cos((cLat * Math.PI) / 180)) / n))));
@@ -409,11 +428,13 @@ export async function loadRouteMapSpec(src: string): Promise<PdfMap | null> {
 
     return {
       w: W, h: H, tiles,
-      mapNote: tiles.length ? (service === 'World_Imagery' ? 'Satellite imagery: Esri World Imagery' : 'Street map: Esri World Street Map') : 'Basemap unavailable - coordinate overlay only',
+      mapNote: noTiles ? 'Route plot without satellite background (satellite is shown for the first 3 maps of a report)' : tiles.length ? (service === 'World_Imagery' ? 'Satellite imagery: Esri World Imagery' : 'Street map: Esri World Street Map') : 'Basemap unavailable - coordinate overlay only',
       rings: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat), r: ringR })),
       qrLine: qr.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
       capLine: cap.map((p) => ({ x: X(p.lng), y: Y(p.lat) })),
       drifts,
+      trailLines: trailGroups.map((g) => ({ rgb: g.color, pts: g.pts.map((p) => ({ x: X(p.lng), y: Y(p.lat) })) })),
+      trailEnds: trailGroups.length ? { start: { x: X(trailGroups[0].pts[0].lng), y: Y(trailGroups[0].pts[0].lat) }, end: { x: X(trailGroups[trailGroups.length - 1].pts[trailGroups[trailGroups.length - 1].pts.length - 1].lng), y: Y(trailGroups[trailGroups.length - 1].pts[trailGroups[trailGroups.length - 1].pts.length - 1].lat) } } : undefined,
       qrMarkers: qr.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'QR #' + (i + 1) })),
       capLines: (() => { const g = new Map<string, { x: number; y: number }[]>(); cap.forEach((p) => { const k = p.color || '#2563eb'; g.set(k, [...(g.get(k) || []), { x: X(p.lng), y: Y(p.lat) }]); }); return [...g.entries()].map(([k, pts]) => ({ rgb: hexRgb(k) || '0.15 0.39 0.92', pts })); })(),
       capMarkers: cap.map((p, i) => ({ x: X(p.lng), y: Y(p.lat), label: 'Cap #' + (i + 1) + (cap.length > 1 && i === 0 ? ' START' : cap.length > 1 && i === cap.length - 1 ? ' END' : '') + (p.color && p.drift > 50 ? ' !' : ''), far: p.drift > 50, color: p.color || undefined })),
@@ -429,8 +450,9 @@ export async function collectReportMaps(html: string): Promise<Record<string, Pd
   let m: RegExpExecArray | null, n = 0;
   while ((m = re.exec(html))) {
     const src = decode(m[1]);
-    if (out[src] || (n >= 3 && !src.includes("?incident="))) continue;
-    const spec = await loadRouteMapSpec(src);
+    const isIncident = src.includes("?incident=");
+    if (out[src] || (n >= 12 && !isIncident)) continue; // PHASE26_PDFMAP: up to 12 route maps; only the first 3 download a satellite background
+    const spec = await loadRouteMapSpec(src, !isIncident && n >= 3);
     if (spec) { out[src] = spec; if (!src.includes("?incident=")) n++; }
   }
   return out;
@@ -583,6 +605,11 @@ export function reportHtmlToPdfBase64(
         if (pts.length < 2) return;
         o.push(`${rgb} RG ${w} w ${dash ? '[6 4] 0 d' : '[] 0 d'} ${px(pts[0].x)} ${py(pts[0].y)} m ` + pts.slice(1).map((p) => `${px(p.x)} ${py(p.y)} l`).join(' ') + ' S [] 0 d');
       };
+      for (const g of mp.trailLines || []) { poly(g.pts, '1 1 1', false, 5.2); poly(g.pts, hexRgb(g.rgb) || '0.15 0.39 0.92', false, 2.6); } // PHASE26_PDFMAP: walked path
+      if (mp.trailEnds) {
+        o.push(`0.09 0.64 0.29 rg 1 G 1.2 w ${circle(x0 + mp.trailEnds.start.x * sc, yb + (mp.h - mp.trailEnds.start.y) * sc, 5 * sc)} B`);
+        o.push(`0.86 0.15 0.15 rg 1 G 1.2 w ${circle(x0 + mp.trailEnds.end.x * sc, yb + (mp.h - mp.trailEnds.end.y) * sc, 5 * sc)} B`);
+      }
       poly(mp.qrLine, '0.02 0.59 0.41', true, 1.6);
       if (mp.capLines && mp.capLines.length) { for (const g of mp.capLines) poly(g.pts, g.rgb, false, 1.8); } else poly(mp.capLine, '0.15 0.39 0.92', false, 1.8);
       for (const d of mp.drifts) poly([{ x: d.x1, y: d.y1 }, { x: d.x2, y: d.y2 }], '0.86 0.15 0.15', true, 1.3);
