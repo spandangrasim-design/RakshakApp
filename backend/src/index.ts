@@ -4276,7 +4276,9 @@ async function generateTypedReport(
   const endISO = new Date(nowMs).toISOString();
   const dateLabel = windowLabel || `${localDate(env, startMs)}${localDate(env, startMs) !== localDate(env, nowMs) ? ' to ' + localDate(env, nowMs) : ''}`;
 
-  const [guardsRes, roundsRes, cpsRes, sessionsRes, scansRes, incRes] = await Promise.all([
+  // PHASE22_INCIDENT: the Daily Consolidated Report does not carry incidents (they have their own report) - less to load and build
+  const skipIncidents = reportType === 'daily' || reportType === 'individual';
+  const [guardsRes, roundsRes, cpsRes, sessionsRes, scansRes, incRes, plantsRes] = await Promise.all([
     supabase.from('guards').select('*').eq('tenant_id', tenantId),
     supabase.from('rounds').select('id, name').eq('tenant_id', tenantId),
     supabase.from('checkpoints').select('checkpoint_id, round_id, name, lat, lng, sequence_order').eq('tenant_id', tenantId).order('sequence_order', { ascending: true }),
@@ -4287,8 +4289,9 @@ async function generateTypedReport(
       .order('start_time', { ascending: false }).limit(2000),
     supabase.from('scans').select('*')
       .eq('tenant_id', tenantId).gte('scan_time', startISO).lte('scan_time', endISO).order('scan_time', { ascending: false }).limit(3000),
-    supabase.from('incidents').select('*')
+    skipIncidents ? Promise.resolve({ data: [] } as any) : supabase.from('incidents').select('*')
       .eq('tenant_id', tenantId).gte('reported_at', startISO).lt('reported_at', endISO).order('reported_at', { ascending: false }).limit(1000),
+    reportType === 'incident' ? supabase.from('plants').select('id, name, plant_code').eq('tenant_id', tenantId) : Promise.resolve({ data: [] } as any),
   ]);
 
   const allGuards: any[] = guardsRes.data || [];
@@ -4297,6 +4300,14 @@ async function generateTypedReport(
   let sessions: any[] = sessionsRes.data || [];
   let scans: any[] = scansRes.data || [];
   let incidents: any[] = incRes.data || [];
+  // PHASE22_INCIDENT: plant code + name for the incident report (falls back to the plant name when there is no code)
+  const plantRows: any[] = (plantsRes && (plantsRes as any).data) || [];
+  const plantInfo = (i: any): { code: string; name: string } => {
+    const hit = plantRows.find((p) => String(p.id) === String(i.plant_id || ''))
+      || plantRows.find((p) => String(p.name || '').trim().toLowerCase() === String(i.plant_name || '').trim().toLowerCase());
+    return { code: String(hit?.plant_code || '').trim(), name: String(hit?.name || i.plant_name || '').trim() };
+  };
+  const plantText = (i: any) => { const p = plantInfo(i); return p.code && p.name ? `${p.code} · ${p.name}` : (p.code || p.name || '—'); };
 
   if (filterGuardId) {
     sessions = sessions.filter((s) => String(s.guard_id) === String(filterGuardId));
@@ -4315,7 +4326,7 @@ async function generateTypedReport(
     daily: 'Daily Consolidated Report',
     weekly: 'Weekly Executive Security & Compliance Summary',
     monthly: 'Monthly Security Operations & Audit Report',
-    incident: 'Security & Safety Incident Exception Report',
+    incident: 'Daily Consolidated Incident Report', // PHASE22_INCIDENT
   };
 
   const cellHead = 'padding:9px 11px;background:#f8fafc;font-size:11px;font-weight:700;color:#475569;text-transform:uppercase;border-bottom:1px solid #e2e8f0;text-align:left;';
@@ -4504,7 +4515,7 @@ async function generateTypedReport(
         <thead><tr>
           <th style="${cellHead}">Case #</th>
           <th style="${cellHead}">Time</th>
-          <th style="${cellHead}">Priority</th>
+          <th style="${cellHead}">Plant</th>
           <th style="${cellHead}">Title &amp; Details</th>
           <th style="${cellHead}">Reported By</th>
           <th style="${cellHead}">Status</th>
@@ -4514,8 +4525,8 @@ async function generateTypedReport(
             <tr>
               <td style="${cellRow}font-family:monospace;font-weight:700;color:#c2410c;">${i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '—'}</td>
               <td style="${cellRow}font-size:11px;">${i.reported_at ? esc(localHM(env, new Date(i.reported_at).getTime())) : '—'}</td>
-              <td style="${cellRow}"><strong>${esc(i.priority || 'P3')}</strong></td>
-              <td style="${cellRow}"><strong>${esc(i.title || 'Incident')}</strong><div style="font-size:11px;color:#64748b;">${esc(i.description || '')}</div></td>
+              <td style="${cellRow}"><strong>${esc(plantText(i))}</strong></td>
+              <td style="${cellRow}"><strong>${esc(i.title || 'Incident')}</strong><div style="font-size:11px;color:#64748b;">${esc(incidentText(i.description).description)}</div>${incidentText(i.description).location !== 'Not recorded' ? `<div style="font-size:11px;color:#475569;">Location: ${esc(incidentText(i.description).location)}</div>` : ''}</td>
               <td style="${cellRow}">${esc(guardById.get(String(i.guard_id))?.full_name || 'Field Guard')}</td>
               <td style="${cellRow}">${esc(i.status || 'OPEN')}</td>
             </tr>`).join('')}
@@ -4549,6 +4560,7 @@ async function generateTypedReport(
 
       ${routeSectionsHtml}
 
+      ${skipIncidents ? '<p style="margin:18px 0 0;font-size:12px;color:#64748b;">Incidents are not listed here. They are sent separately in the Daily Consolidated Incident Report.</p>' : `
       <h3 style="margin:20px 0 10px;font-size:14px;color:#0f172a;">Incidents &amp; Exceptions Reported (${incidents.length})</h3>
       <table style="width:100%;border-collapse:collapse;border:1px solid #fed7aa;">
         <thead><tr style="background:#fff7ed;">
@@ -4573,8 +4585,9 @@ async function generateTypedReport(
             </tr>`).join('')}
         </tbody>
       </table>
-      ${reportType === 'daily' && incidents.some(hasIncidentGps) ? `<h3>Consolidated Incident Location Map</h3><p>Numbered pins match the incident table. Satellite basemap when available; GPS coordinate plot otherwise.</p><img src="https://internal.invalid/route-map.svg?incident=${encodeURIComponent(incidents.map((i, idx) => hasIncidentGps(i) ? `${i.gps_latitude},${i.gps_longitude},${idx + 1}` : '').filter(Boolean).join(';'))}" />` : ''}
+      ${(reportType as string) === 'daily' && incidents.some(hasIncidentGps) ? `<h3>Consolidated Incident Location Map</h3><p>Numbered pins match the incident table. Satellite basemap when available; GPS coordinate plot otherwise.</p><img src="https://internal.invalid/route-map.svg?incident=${encodeURIComponent(incidents.map((i, idx) => hasIncidentGps(i) ? `${i.gps_latitude},${i.gps_longitude},${idx + 1}` : '').filter(Boolean).join(';'))}" />` : ''}
       ${incidentPhotosHtml}
+    `}
     `;
   }
 
@@ -4601,10 +4614,10 @@ async function generateTypedReport(
               <div style="font-size:10px;color:#64748b;font-weight:700;text-transform:uppercase;">QR Scans</div>
               <div style="font-size:22px;font-weight:800;color:#2563eb;">${scans.length}</div>
             </td>
-            <td style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;text-align:center;width:25%;">
+            ${skipIncidents ? '' : `<td style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;text-align:center;width:25%;">
               <div style="font-size:10px;color:#64748b;font-weight:700;text-transform:uppercase;">Incidents</div>
               <div style="font-size:22px;font-weight:800;color:${incidents.length > 0 ? '#dc2626' : '#16a34a'};">${incidents.length}</div>
-            </td>
+            </td>`}
           </tr>
         </table>
         ${summaryHtml}
@@ -4614,7 +4627,33 @@ async function generateTypedReport(
   `;
 
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(
+  if (reportType === 'incident') {
+    // PHASE22_INCIDENT: the Excel carries the same incidents as the PDF table
+    const incRows: (string | number)[][] = incidents.map((i) => {
+      const p = plantInfo(i);
+      const tms = i.reported_at ? new Date(i.reported_at).getTime() : 0;
+      return [
+        i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '—',
+        tms ? `${localDate(env, tms)} ${localHM(env, tms)}` : '—',
+        p.code || '—',
+        p.name || '—',
+        incidentText(i.description).location === 'Not recorded' ? '—' : incidentText(i.description).location,
+        String(i.title || 'Incident'),
+        incidentText(i.description).description,
+        String(guardById.get(String(i.guard_id))?.full_name || 'Field Guard'),
+        String(i.status || 'OPEN'),
+      ];
+    });
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Case #', 'Date & Time', 'Plant ID', 'Plant Name', 'Location', 'Title', 'Details', 'Reported By', 'Status'],
+        ...(incRows.length > 0 ? incRows : [['No incidents reported during this period.']]),
+      ]),
+      'Incidents'
+    );
+  }
+  if (reportType !== 'incident') XLSX.utils.book_append_sheet(
     wb,
     XLSX.utils.json_to_sheet(guardStats.length > 0 ? guardStats.map((g) => ({
       'Guard Name': g.name,
@@ -4625,12 +4664,12 @@ async function generateTypedReport(
       'Verified Scans': g.scansVerified,
       'Total Scans': g.scansTotal,
       'Avg GPS Drift (m)': g.avgDriftM,
-      'Incidents': g.incidentsCount,
+      ...(skipIncidents ? {} : { 'Incidents': g.incidentsCount }),
     })) : [{ Notice: 'No guard records in period' }]),
     'Individual Guard Summary'
   );
 
-  for (const table of summaryTables) {
+  for (const table of (reportType === 'incident' ? [] : summaryTables)) {
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([table.headers, ...table.rows]), table.title.slice(0,31));
   }
   const excelBase64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
@@ -4748,7 +4787,8 @@ async function generateTypedReport(
   return { subject, html, excelBase64, filename, reportData, counts: { guards: guardStats.length, scans: scans.length, incidents: incidents.length } };
 }
 
-async function runDailyReports(env: Bindings) {
+// PHASE22_SCHED: returns true when it started building a report, so the scheduler can skip housekeeping on that run
+async function runDailyReports(env: Bindings): Promise<boolean> {
   const supabase = getSupabase(env);
   const { data: tenants } = await supabase.from('tenants').select('id, name, features, status');
   const nowMs = Date.now();
@@ -4870,6 +4910,7 @@ async function runDailyReports(env: Bindings) {
       }
     }
   }
+  return budget < 40;
 }
 
 function reportTenant(c: any): string | null {
@@ -7895,8 +7936,10 @@ export default {
     }
 
     // Housekeeping first, each guarded so one failure never blocks incident escalation below.
-    try { await closeStaleRuns(env); } catch (e) { console.error('closeStaleRuns failed', e); }
-    try { await runDailyReports(env); } catch (e) { console.error('runDailyReports failed', e); }
+    // PHASE22_SCHED: the report goes FIRST (clean run, like Send Now). Closing stale runs only on runs where no report was built.
+    let builtReport = false;
+    try { builtReport = await runDailyReports(env); } catch (e) { console.error('runDailyReports failed', e); }
+    if (!builtReport) { try { await closeStaleRuns(env); } catch (e) { console.error('closeStaleRuns failed', e); } }
 
     const supabase = getSupabase(env);
     const tenMinutesAgo = new Date(Date.now() - 10 * 60000).toISOString();
