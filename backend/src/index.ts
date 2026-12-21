@@ -4581,7 +4581,7 @@ async function generateTypedReport(
   let sectionHtml = '';
   if (reportType === 'incident') {
     sectionHtml = `
-      <h3 style="margin:0 0 10px;font-size:14px;color:#0f172a;">Incidents &amp; Exceptions Reported (${incidents.length})</h3>
+      <h3 style="margin:0 0 10px;font-size:14px;color:#0f172a;">Security and Safety Observations (${incidents.length})</h3><!-- PHASE24B_HEADING -->
       <table style="width:100%;border-collapse:collapse;border:1px solid #fed7aa;">
         <thead><tr>
           <th style="${cellHead}">Case #</th>
