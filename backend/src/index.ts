@@ -591,16 +591,24 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
   }).filter((g) => g.pts.length > 1).slice(0, 6);
   const all = [...qrPts, ...capPts, ...trailGroups.flatMap((g) => g.pts)];
 
-  const W = 660, H = 300;
+  const W = 660;
+  let H = 300; // PHASE24C_FIT: grows (up to 440) for tall routes
   if (all.length === 0) {
     const emptySvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}"><rect width="100%" height="100%" fill="#f8fafc"/></svg>`;
     return new Response(emptySvg, { headers: { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'public, max-age=86400' } });
   }
 
-  const centerLat = all.reduce((s, p) => s + p.lat, 0) / all.length;
-  const centerLng = all.reduce((s, p) => s + p.lng, 0) / all.length;
-
-  const zoom = Number(c.req.query('z') || 17);
+  // PHASE24C_FIT: zoom out until every point (and the labels around it) fits in the picture; centre on the middle of the route
+  const bMinLat = Math.min(...all.map((p) => p.lat)), bMaxLat = Math.max(...all.map((p) => p.lat));
+  const bMinLng = Math.min(...all.map((p) => p.lng)), bMaxLng = Math.max(...all.map((p) => p.lng));
+  const centerLat = (bMinLat + bMaxLat) / 2;
+  const centerLng = (bMinLng + bMaxLng) / 2;
+  const PAD_X = 34, PAD_TOP = 46, PAD_BOT = 30; // room for the stop labels (above the point) and the drift badge / caption (below)
+  const worldX = (lng: number, zz: number) => ((lng + 180) / 360) * Math.pow(2, zz) * 256;
+  const worldY = (lat: number, zz: number) => { const r = (lat * Math.PI) / 180; return ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * Math.pow(2, zz) * 256; };
+  let zoom = Math.min(19, Math.max(8, Number(c.req.query('z') || 17)));
+  H = Math.min(440, Math.max(300, Math.ceil(worldY(bMinLat, zoom) - worldY(bMaxLat, zoom)) + PAD_TOP + PAD_BOT));
+  while (zoom > 8 && ((worldX(bMaxLng, zoom) - worldX(bMinLng, zoom)) > W - 2 * PAD_X || (worldY(bMinLat, zoom) - worldY(bMaxLat, zoom)) > H - PAD_TOP - PAD_BOT)) zoom--;
   const n = Math.pow(2, zoom);
   const lngToWorldX = (lng: number) => ((lng + 180) / 360) * n * 256;
   const latToWorldY = (lat: number) => {
@@ -611,7 +619,7 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
   const cWorldX = lngToWorldX(centerLng);
   const cWorldY = latToWorldY(centerLat);
   const topLeftWorldX = cWorldX - W / 2;
-  const topLeftWorldY = cWorldY - H / 2;
+  const topLeftWorldY = cWorldY - (PAD_TOP + (H - PAD_BOT)) / 2; // PHASE24C_FIT: the route sits in the free area between the label margins
 
   const toX = (lng: number) => Math.round(lngToWorldX(lng) - topLeftWorldX);
   const toY = (lat: number) => Math.round(latToWorldY(lat) - topLeftWorldY);
