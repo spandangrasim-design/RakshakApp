@@ -71,7 +71,7 @@ const REPORT_TYPES: {
   },
   {
     key: 'incident',
-    title: 'Incident & Exception Report',
+    title: 'Security and Safety Observations Report',
     subtitle: 'All logged P1–P4 security, fire, safety, and equipment incidents in the selected date window.',
     frequency: 'Daily at the send time (previous 24 hours)',
     icon: ShieldAlert,
