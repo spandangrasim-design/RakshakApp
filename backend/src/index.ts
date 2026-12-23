@@ -7,6 +7,7 @@ import { createClient } from '@supabase/supabase-js'
 import { registerGeofenceRoutes } from './geofence/routes'
 import { registerGroupRoutes } from './groups/routes'
 import { stripReportEvidencePhotos, reportHtmlToPdfBase64, reportMailSummary, collectReportMaps, PdfImageAsset, parseImageAsset, PdfBrandingAssets } from './reports/pdf' // PHASE14_REPORT_PDF
+import { REPORT_LOGO_RAKSHAK, REPORT_LOGO_GRASIM, REPORT_LOGO_SPANDAN } from './reports/logos' // PHASE30_LIGHT
 import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { loadPolicy as geoLoadPolicy, evaluate as geoEvaluate } from './geofence/policy' // PHASE20_PIN
 import { z } from 'zod'
@@ -63,11 +64,10 @@ app.onError((err, c) => {
 
 function utf8ToBase64(str: string): string {
   const bytes = new TextEncoder().encode(str);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
+  // PHASE30_LIGHT: blocks of 8 KB instead of one letter at a time (same result, far less time and memory for a report mail)
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += 8192) parts.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+  return btoa(parts.join(''));
 }
 
 // Role baselines (explicit values only; a missing key means OFF).
@@ -3983,18 +3983,18 @@ async function collectReportBrandingAndPhotos(
   // Bound HTTP fallbacks; R2 and map operations also consume platform resources.
   const fetchBudget = { remaining: 12 };
   const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
-  const pagesOrigin = 'https://rakshakapp.pages.dev';
+  // PHASE30_LIGHT: small built-in logos (a logo saved for the organisation is still used)
 
   // Top-Left: Grasim Logo
   const clientLogo = tenant?.logo_url
     ? await loadImageAssetFromR2OrUrl(env, tenant.logo_url, fetchBudget)
-    : await loadImageAssetFromR2OrUrl(env, `${pagesOrigin}/branding/grasim.png`, fetchBudget);
+    : await loadImageAssetFromR2OrUrl(env, REPORT_LOGO_GRASIM, fetchBudget);
 
   // Top-Right: Rakshak App Logo
-  const appLogo = await loadImageAssetFromR2OrUrl(env, `${pagesOrigin}/branding/rakshak-logo.png`, fetchBudget);
+  const appLogo = await loadImageAssetFromR2OrUrl(env, REPORT_LOGO_RAKSHAK, fetchBudget);
 
   // Bottom-Right: Spandan IT Logo
-  const spandanLogo = await loadImageAssetFromR2OrUrl(env, `${pagesOrigin}/branding/spandan-it-logo.png`, fetchBudget);
+  const spandanLogo = await loadImageAssetFromR2OrUrl(env, REPORT_LOGO_SPANDAN, fetchBudget);
 
   // Report attachments deliberately omit all patrol and incident evidence photos.
   console.info('report photo summary', { requested: 0, loaded: 0, disabled: true });
@@ -4976,6 +4976,19 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
     {
       const typesToCheck: ReportCategory[] = ['incident', 'daily', 'weekly', 'monthly']; // heaviest last. 'individual' was merged into 'daily' (PHASE17_REPORTS). The timed Shift report was removed: shift reports go when a shift ends.
 
+      // PHASE30_LIGHT: a report that is alone in its hour gets 4 tries; when reports share the hour each keeps 2, so none blocks the others
+      const dueNow = typesToCheck.filter((k) => {
+        const r = schedules[k]; if (!r || !r.enabled) return false;
+        const [h, m] = timeOf(r).split(':').map((n) => parseInt(n, 10) || 0);
+        const own = h * 60 + m;
+        if ((curMinutes - own + 1440) % 1440 >= 60) return false;
+        const d = new Date((curMinutes < own ? nowMs - 86400000 : nowMs) + offMs);
+        if (k === 'weekly') return d.getUTCDay() === numOr(r.weekday, 0, 6, 0);
+        if (k === 'monthly') return d.getUTCDate() === numOr(r.month_day, 1, 28, 1);
+        return true;
+      }).length;
+      const maxTries = dueNow > 1 ? 2 : 4;
+
       for (const rType of typesToCheck) {
         if (budget <= 0) break;
         const rule = schedules[rType] as MailRule;
@@ -5008,9 +5021,9 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
           if (existing.status === 'FAILED' && /^Timed out/.test(String(existing.error || ''))) continue; // already given up on today
           if (existing.status !== 'FAILED' && !stalePending) continue;
           const attempts = existing.status === 'PENDING' ? (parseInt((String(existing.error || '').match(/^attempt (\d+)/) || [])[1], 10) || 1) : 0;
-          if (attempts >= 2) {
-            // Stopped twice while building/sending: give up for today so it cannot block the other reports.
-            await supabase.from('daily_report_log').update({ status: 'FAILED', error: 'Timed out twice: the worker was stopped while building this report. Use Send Now, or ask support to lighten the report.' }).match(logKey);
+          if (attempts >= maxTries) {
+            // Stopped on every try while building/sending: give up for today so it cannot block the other reports.
+            await supabase.from('daily_report_log').update({ status: 'FAILED', error: `Timed out ${attempts} times: the worker was stopped while building this report. Use Send Now, or ask support to lighten the report.` }).match(logKey);
             continue;
           }
           await supabase.from('daily_report_log').update({ status: 'PENDING', error: `attempt ${attempts + 1}`, recipients: mailLogText(mail) }).match(logKey);
