@@ -3,15 +3,11 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:uuid/uuid.dart';
 
 import '../api.dart';
 import '../session.dart';
 import '../theme/app_theme.dart';
-import 'package:latlong2/latlong.dart'; // PHASE20_PIN
-import '../geofence/geofence_core.dart';
-import 'map_pin_screen.dart';
 import 'camera_capture_screen.dart';
 
 /// Shows only the fields this guard is allowed to fill, numbered 1..n with no gaps.
@@ -31,8 +27,6 @@ class _IncidentScreenState extends State<IncidentScreen> {
   late String _plantName = Api.plants.isNotEmpty ? Api.plants.first : '';
   String _category = 'Security / Patrol';
   final List<Uint8List> _photos = [];
-  LatLng? _pin; // PHASE20_PIN: location chosen on the map for gallery-only incidents
-  final List<String> _photoSources = []; // PHASE20_GALLERY: 'camera' or 'gallery', same order as _photos
   bool _sending = false;
   final _gps = IncidentGpsController();
 
@@ -69,6 +63,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
   void _toast(String t) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
 
+  // Live photos only: guards cannot attach pictures from the gallery.
   Future<void> _takePhoto() async {
     if (_photos.length >= 5) {
       _toast('Maximum 5 photos allowed per incident.');
@@ -82,90 +77,11 @@ class _IncidentScreenState extends State<IncidentScreen> {
     if (bytes == null || !mounted) return;
     setState(() {
       _photos.add(bytes);
-      _photoSources.add('camera');
-      _pin = null; // a camera photo brings the live location back
     });
-  }
-
-  // PHASE20_GALLERY: camera (live location) or gallery (no location)
-  Future<void> _addPhoto() async {
-    if (_photos.length >= 5) {
-      _toast('Maximum 5 photos allowed per incident.');
-      return;
-    }
-    final src = await showModalBottomSheet<ImageSource>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.camera_alt_outlined),
-              title: const Text('Take photo now'),
-              subtitle: const Text('Your live location is recorded'),
-              onTap: () => Navigator.pop(ctx, ImageSource.camera),
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('Choose from gallery'),
-              subtitle: const Text('You can choose the real place on a map'),
-              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (src == ImageSource.camera) {
-      await _takePhoto();
-    } else if (src == ImageSource.gallery) {
-      await _pickFromGallery();
-    }
-  }
-
-  Future<void> _pickFromGallery() async {
-    final room = 5 - _photos.length;
-    try {
-      final files = await ImagePicker().pickMultiImage(maxWidth: 1280, maxHeight: 1280, imageQuality: 70);
-      if (files.isEmpty || !mounted) return;
-      final chosen = files.take(room).toList();
-      final loaded = <Uint8List>[];
-      for (final f in chosen) {
-        loaded.add(await f.readAsBytes());
-      }
-      if (!mounted) return;
-      setState(() {
-        for (final b in loaded) {
-          _photos.add(b);
-          _photoSources.add('gallery');
-        }
-      });
-      if (files.length > room) _toast('Only 5 photos are allowed. Extra photos were ignored.');
-      _toast('Gallery photo added. You can choose the real place on the map below.');
-    } catch (_) {
-      if (mounted) _toast('Could not open the gallery.');
-    }
   }
 
   void _removePhoto(int index) {
-    setState(() {
-      _photos.removeAt(index);
-      if (index < _photoSources.length) _photoSources.removeAt(index);
-      if (!(_photoSources.isNotEmpty && _photoSources.every((s) => s == 'gallery'))) _pin = null;
-    });
-  }
-
-  bool get _galleryOnly =>
-      _fields.contains('photo') &&
-      _photos.isNotEmpty &&
-      _photoSources.length == _photos.length &&
-      _photoSources.every((s) => s == 'gallery');
-
-  Future<void> _pickPin() async {
-    final p = await Navigator.push<LatLng>(
-      context,
-      MaterialPageRoute(builder: (_) => MapPinScreen(policy: GeofenceService.instance.currentPolicy)),
-    );
-    if (p != null && mounted) setState(() => _pin = p);
+    setState(() => _photos.removeAt(index));
   }
 
   // PHASE20_POLISH: the Submit button is highlighted once there is enough to send
@@ -205,17 +121,12 @@ class _IncidentScreenState extends State<IncidentScreen> {
           .toList();
       payload['photo_url'] = encodedList.first;
       payload['photo_urls'] = encodedList;
-      payload['photo_sources'] = List<String>.from(_photoSources);
+      payload['photo_sources'] = List<String>.filled(_photos.length, 'camera');
     }
 
     setState(() => _sending = true);
     try {
-      payload.addAll(await _gps.forSubmission()); // the guard's live location is the default
-      if (_galleryOnly && _pin != null) {
-        payload['location_source'] = 'MAP_PIN'; // the server uses the pin instead of the live location
-        payload['pin_latitude'] = _pin!.latitude;
-        payload['pin_longitude'] = _pin!.longitude;
-      }
+      payload.addAll(await _gps.forSubmission()); // the guard's live location
       if (!mounted) return;
       await Api.createIncident(payload);
       if (!mounted) return;
@@ -323,7 +234,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
             const SizedBox(height: 6),
             if (_photos.isEmpty)
               OutlinedButton.icon(
-                onPressed: _sending ? null : _addPhoto,
+                onPressed: _sending ? null : _takePhoto,
                 icon: const Icon(Icons.add_a_photo_outlined),
                 label: const Text('Add Incident Photo (Up to 5)'),
                 style: OutlinedButton.styleFrom(
@@ -339,7 +250,7 @@ class _IncidentScreenState extends State<IncidentScreen> {
                   itemBuilder: (context, idx) {
                     if (idx == _photos.length) {
                       return InkWell(
-                        onTap: _sending ? null : _addPhoto,
+                        onTap: _sending ? null : _takePhoto,
                         child: Container(
                           width: 96,
                           decoration: BoxDecoration(
@@ -390,10 +301,6 @@ class _IncidentScreenState extends State<IncidentScreen> {
                 ),
               ),
             const SizedBox(height: 18),
-          ],
-          if (_galleryOnly) ...[
-            GalleryPinCard(pin: _pin, onPick: _pickPin, onClear: () => setState(() => _pin = null)),
-            const SizedBox(height: 12),
           ],
           IncidentGpsCard(controller: _gps, locked: _sending),
           const SizedBox(height: 16),

@@ -23,6 +23,10 @@ Future<Uint8List> stampPhoto(Uint8List bytes, List<String> lines, {int maxSide =
   }
 }
 
+/// Same shrink and compression as [stampPhoto], without the text strip.
+Future<Uint8List> shrinkPhoto(Uint8List bytes, {int maxSide = 1280, int quality = 60}) =>
+    stampPhoto(bytes, const [], maxSide: maxSide, quality: quality);
+
 Uint8List _stamp(_StampJob job) {
   var im = img.decodeImage(job.bytes);
   if (im == null) return job.bytes;
@@ -32,6 +36,7 @@ Uint8List _stamp(_StampJob job) {
         ? img.copyResize(im, width: job.maxSide)
         : img.copyResize(im, height: job.maxSide);
   }
+  if (job.lines.isEmpty) return Uint8List.fromList(img.encodeJpg(im, quality: job.quality));
   final big = im.width >= 900;
   final font = big ? img.arial24 : img.arial14;
   final lineH = big ? 30 : 18;

@@ -4,6 +4,8 @@ import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../media/photo_cleanup.dart';
+
 /// Opens the in-app camera and returns the JPEG bytes, or null if cancelled.
 /// When [lockLens] is true, the camera switch button is hidden and the user
 /// is restricted strictly to front (selfie) or back (site photo).
@@ -196,7 +198,7 @@ class _CameraCaptureScreenState extends State<CameraCaptureScreen> with WidgetsB
     setState(() => _capturing = true);
     try {
       final photo = await c.takePicture();
-      final bytes = await photo.readAsBytes();
+      final bytes = await readAndDeletePhoto(photo);
       _controller = null;
       try {
         await c.dispose();
@@ -224,7 +226,7 @@ class _CameraCaptureScreenState extends State<CameraCaptureScreen> with WidgetsB
         imageQuality: 70,
       );
       if (shot == null) return;
-      final bytes = await shot.readAsBytes();
+      final bytes = await readAndDeletePhoto(shot);
       if (!mounted) return;
       setState(() => _shot = bytes);
     } catch (_) {
@@ -333,6 +335,11 @@ class _CameraCaptureScreenState extends State<CameraCaptureScreen> with WidgetsB
               TextButton(
                 onPressed: _useCameraApp,
                 child: const Text('Use the phone camera app instead'),
+              ),
+              const Text(
+                'The phone camera app may keep its own copy in your gallery.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white54, fontSize: 12),
               ),
             ],
           ),

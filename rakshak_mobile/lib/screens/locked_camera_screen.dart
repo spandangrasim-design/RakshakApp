@@ -9,6 +9,7 @@ import 'package:system_clock/system_clock.dart';
 import 'package:uuid/uuid.dart';
 
 import '../config/api_config.dart';
+import '../media/photo_cleanup.dart';
 import '../media/photo_stamp.dart';
 import '../services/api_client.dart';
 import '../services/local_db_service.dart';
@@ -166,7 +167,7 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
   }
 
   Future<String?> _processAndStampImage(XFile photoFile, String stepLabel) async {
-    final bytes = await photoFile.readAsBytes();
+    final bytes = await readAndDeletePhoto(photoFile);
     final p = _guardPosition;
     final out = await stampPhoto(bytes, [
       'RAKSHAK  |  $stepLabel',

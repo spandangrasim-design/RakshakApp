@@ -3,6 +3,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
 import 'geofence/geofence_core.dart';
+import 'media/photo_cleanup.dart';
 import 'screens/login_screen.dart';
 import 'services/sync_service.dart';
 import 'theme/app_theme.dart';
@@ -13,6 +14,7 @@ void main() {
   http.runWithClient(() {
     WidgetsFlutterBinding.ensureInitialized();
     SyncService().initialize();
+    sweepOldPhotos(); // not awaited: must not delay the start
     runApp(const RakshakApp());
   }, () => GeoHeaderClient(IOClient()));
 }
