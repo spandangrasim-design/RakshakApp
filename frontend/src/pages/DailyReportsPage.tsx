@@ -421,7 +421,8 @@ export const DailyReportsPage: React.FC = () => {
       const gid = r?.guard_id && r.guard_name !== "Automated Schedule"
         && r.guard_name !== "Consolidated Report"
         ? String(r.guard_id) : undefined;
-      const res = await post("/daily-reports/send-now", {
+      const shiftOf = String(r.shift_name || "").match(/^Shift report: (.*?)(?: \(resent \d\d:\d\d\))?$/); // PHASE32_SHIFT
+      const res = await post("/daily-reports/send-now", shiftOf ? { shift_report: shiftOf[1], date_from: d } : {
         report_type: reportType, date_from: d, date_to: d,
         guard_id: gid,
       }, AbortSignal.timeout(120_000));

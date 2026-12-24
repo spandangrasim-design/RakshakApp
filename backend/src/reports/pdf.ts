@@ -477,14 +477,14 @@ export async function loadRouteMapSpec(src: string, noTiles = false, ctx?: TileC
   }
 }
 
-export async function collectReportMaps(html: string): Promise<Record<string, PdfMap>> {
+export async function collectReportMaps(html: string, tileLimit = 36): Promise<Record<string, PdfMap>> {
   const out: Record<string, PdfMap> = {};
   const re = /<img\b[^>]*\bsrc\s*=\s*"([^"]*route-map\.svg[^"]*)"/gi;
   let m: RegExpExecArray | null, n = 0;
   const seen = new Set<string>();
   while ((m = re.exec(html))) { const s0 = decode(m[1]); if (!s0.includes("?incident=")) seen.add(s0); }
   // PHASE27_TILES: all route maps (max 12) share ONE download budget of 36 tiles (Free plan: 50 outside requests per run); tiles are reused between maps
-  const ctx: TileCtx = { cache: new Map(), left: 36, mapsLeft: Math.min(12, seen.size) };
+  const ctx: TileCtx = { cache: new Map(), left: tileLimit, mapsLeft: Math.min(12, seen.size) };
   while ((m = re.exec(html))) {
     const src = decode(m[1]);
     const isIncident = src.includes("?incident=");

@@ -198,10 +198,12 @@ const updateGuardSchema = z.object({
   tenant_id: sanitizeUuid                                // Super Admin only
 })
 
-const getSupabase = (env: Bindings) =>
+// PHASE32_CALLS: `calls` counts the database calls of a scheduled run (Cloudflare Free allows 50 outside calls per run)
+interface RunCalls { n: number }
+const getSupabase = (env: Bindings, calls?: RunCalls) =>
   createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, { 
     auth: { persistSession: false },
-    global: { fetch: (...args) => fetch(...args) } 
+    global: { fetch: (...args) => { if (calls) calls.n++; return fetch(...args); } } 
   });
 
 // --- HELPER: Extended profile storage ---
@@ -3380,91 +3382,6 @@ const durationText = (sec: number) => {
   return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`;
 };
 
-async function buildShiftReport(supabase: any, env: Bindings, tenantName: string, guard: any, wStartMs: number, wEndMs: number, shiftName: string) {
-  const wStart = new Date(wStartMs).toISOString(), wEnd = new Date(wEndMs).toISOString();
-  const [sessRes, scanRes, incRes] = await Promise.all([
-    supabase.from('patrol_sessions').select('id, round_id, status, completed_route, start_time, end_time, ended_reason, ended_note, pause_reason, paused_seconds')
-      .eq('guard_id', guard.guard_id).lt('start_time', wEnd).or(`end_time.is.null,end_time.gte.${wStart}`).order('start_time'),
-    supabase.from('scans').select('checkpoint_id, scan_time').eq('guard_id', guard.guard_id).gte('scan_time', wStart).lt('scan_time', wEnd).order('scan_time').limit(1000),
-    supabase.from('incidents').select('case_number, title, priority, status, reported_at').eq('guard_id', guard.guard_id).gte('reported_at', wStart).lt('reported_at', wEnd).order('reported_at'),
-  ]);
-  const sessions: any[] = sessRes.data || [], scans: any[] = scanRes.data || [], incidents: any[] = incRes.data || [];
-
-  const roundIds = [...new Set(sessions.map((s) => s.round_id))];
-  const roundName = new Map<string, string>();
-  const cpsByRound = new Map<string, any[]>();
-  if (roundIds.length > 0) {
-    const [rr, cc] = await Promise.all([
-      supabase.from('rounds').select('id, name').in('id', roundIds),
-      supabase.from('checkpoints').select('checkpoint_id, round_id, name').in('round_id', roundIds).order('name'),
-    ]);
-    for (const r of rr.data || []) roundName.set(r.id, r.name);
-    for (const x of cc.data || []) cpsByRound.set(x.round_id, [...(cpsByRound.get(x.round_id) || []), x]);
-  }
-
-  const t = (iso: string) => localHM(env, new Date(iso).getTime());
-  let completedRuns = 0, endedEarly = 0;
-  const rows = sessions.map((s) => {
-    const cps = cpsByRound.get(s.round_id) || [];
-    const from = new Date(s.start_time).getTime();
-    const to = s.end_time ? new Date(s.end_time).getTime() : wEndMs;
-    const got = new Set(scans.filter((x) => { const m = new Date(x.scan_time).getTime(); return m >= from && m <= to; }).map((x) => x.checkpoint_id));
-    const done = cps.filter((x) => got.has(x.checkpoint_id));
-    const missed = cps.filter((x) => !got.has(x.checkpoint_id));
-    const active = s.end_time ? new Date(s.end_time).getTime() : wEndMs;
-    const worked = Math.max(0, (active - from) / 1000 - (s.paused_seconds || 0));
-
-    let status = 'Closed';
-    if (s.completed_route) { status = 'Completed'; completedRuns++; }
-    else if (s.status === 'ENDED_EARLY') { status = `Ended early · ${REASON_LABEL[s.ended_reason] || 'Other'}`; endedEarly++; }
-    else if (s.status === 'PAUSED') status = `Paused${s.pause_reason ? ' · ' + s.pause_reason : ''} (not resumed)`;
-    else if (s.status === 'ACTIVE' && !s.end_time) status = 'Still open at shift end';
-    return { name: roundName.get(s.round_id) || 'Route', start: t(s.start_time), end: s.end_time ? t(s.end_time) : '—', worked, status, done, total: cps.length, missed, note: s.ended_note };
-  });
-
-  const cell = 'padding:7px 9px;border:1px solid #e2e8f0;font-size:12px;vertical-align:top;';
-  const head = 'padding:7px 9px;border:1px solid #e2e8f0;background:#f1f5f9;font-size:11px;text-align:left;color:#475569;';
-  const tile = (n: any, l: string) => `<td style="padding:12px;border:1px solid #e2e8f0;text-align:center;"><div style="font-size:22px;font-weight:800;color:#0f172a;">${esc(n)}</div><div style="font-size:11px;color:#64748b;">${esc(l)}</div></td>`;
-
-  const subject = `[Rakshak] Shift report · ${guard.full_name} · ${shiftName} · ${localDate(env, wStartMs)}`;
-  const html = `
-  <div style="font-family:Arial,sans-serif;max-width:680px;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;">
-    <div style="background:#0f172a;color:#fff;padding:16px 20px;">
-      <h2 style="margin:0;font-size:17px;">Daily shift report</h2>
-      <p style="margin:4px 0 0;font-size:12px;color:#94a3b8;">${esc(tenantName)} · ${esc(shiftName)} shift (${localHM(env, wStartMs)}–${localHM(env, wEndMs)}) · ${localDate(env, wStartMs)}</p>
-    </div>
-    <div style="padding:18px 20px;color:#1e293b;font-size:13px;">
-      <p style="margin:0 0 12px;"><strong>${esc(guard.full_name)}</strong>${guard.phone ? ' · ' + esc(guard.phone) : ''}</p>
-      <table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><tr>
-        ${tile(completedRuns, 'Routes completed')}${tile(endedEarly, 'Ended early')}${tile(scans.length, 'Checkpoints scanned')}${tile(incidents.length, 'Incidents reported')}
-      </tr></table>
-      <h3 style="margin:0 0 6px;font-size:14px;">Routes</h3>
-      ${rows.length === 0 ? '<p style="color:#64748b;">No route was started in this shift.</p>' : `
-      <table style="width:100%;border-collapse:collapse;"><tr>
-        <th style="${head}">Route</th><th style="${head}">Time</th><th style="${head}">Worked</th><th style="${head}">Checkpoints</th><th style="${head}">Status</th></tr>
-        ${rows.map((r) => `<tr>
-          <td style="${cell}"><strong>${esc(r.name)}</strong></td>
-          <td style="${cell}">${esc(r.start)} – ${esc(r.end)}</td>
-          <td style="${cell}">${esc(durationText(r.worked))}</td>
-          <td style="${cell}">${r.done.length} of ${r.total}${r.missed.length ? `<div style="color:#b91c1c;font-size:11px;margin-top:3px;">Not scanned: ${esc(r.missed.map((m: any) => m.name).join(', '))}</div>` : ''}</td>
-          <td style="${cell}">${esc(r.status)}${r.note ? `<div style="color:#64748b;font-size:11px;margin-top:3px;">“${esc(r.note)}”</div>` : ''}</td></tr>`).join('')}
-      </table>`}
-      <h3 style="margin:18px 0 6px;font-size:14px;">Incidents</h3>
-      ${incidents.length === 0 ? '<p style="color:#64748b;">No incidents reported.</p>' : `
-      <table style="width:100%;border-collapse:collapse;"><tr>
-        <th style="${head}">Case</th><th style="${head}">Time</th><th style="${head}">Severity</th><th style="${head}">Summary</th><th style="${head}">Status</th></tr>
-        ${incidents.map((i) => `<tr>
-          <td style="${cell}">${i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '—'}</td>
-          <td style="${cell}">${esc(t(i.reported_at))}</td><td style="${cell}">${esc(i.priority)}</td>
-          <td style="${cell}">${esc(i.title)}</td><td style="${cell}">${esc(i.status)}</td></tr>`).join('')}
-      </table>`}
-      <p style="margin:18px 0 0;color:#94a3b8;font-size:11px;">Sent automatically by Rakshak after the shift ended.</p>
-    </div>
-  </div>`;
-
-  return { subject, html, hasActivity: sessions.length > 0 || scans.length > 0 || incidents.length > 0 };
-}
-
 async function reportRecipients(supabase: any, cfg: Record<string, string>, guard: any): Promise<string[]> {
   const out = new Set<string>();
   for (const e of String(cfg['DAILY_REPORT_EMAILS'] || '').split(/[,;\s]+/)) {
@@ -3878,8 +3795,8 @@ async function resolveMailGroups(supabase: any, tenantId: string, rule: MailRule
   })
 }
 
-async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment) {
-  return sendTenantEmail(env, tenantId, m.to, subject, html, attachment, { cc: m.cc, bcc: m.bcc })
+async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment, run?: ScheduledRun) {
+  return sendTenantEmail(env, tenantId, m.to, subject, html, attachment, { cc: m.cc, bcc: m.bcc }, run)
 }
 
 // PHASE14_REPORT_PDF: report mails = short message + PDF (+ the Excel that used to be attached). Falls back to the old HTML mail on any problem.
@@ -3978,11 +3895,12 @@ async function loadImageAssetFromR2OrUrl(
 async function collectReportBrandingAndPhotos(
   env: Bindings,
   supabase: any,
-  tenantId: string
+  tenantId: string,
+  run?: ScheduledRun
 ): Promise<PdfBrandingAssets> {
   // Bound HTTP fallbacks; R2 and map operations also consume platform resources.
   const fetchBudget = { remaining: 12 };
-  const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
+  const tenant: any = run ? { logo_url: run.logoUrl } : (await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle()).data;
   // PHASE30_LIGHT: small built-in logos (a logo saved for the organisation is still used)
 
   // Top-Left: Grasim Logo
@@ -4001,10 +3919,15 @@ async function collectReportBrandingAndPhotos(
   return { clientLogo, appLogo, spandanLogo };
 }
 
-async function buildServerReportPdf(env: Bindings, tenantId: string, html: string): Promise<string> {
-  const assets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId);
+// PHASE32_CALLS: what a scheduled run hands to the mail code, so nothing is loaded twice and the calls can be counted
+interface ScheduledRun { calls: RunCalls; cfg: Record<string, string>; logoUrl?: string | null }
+const MAP_TILE_LIMIT = 36, RUN_CALL_LIMIT = 50, CALLS_KEPT_FOR_MAIL = 5; // logo, token, send, log + 1 spare
+
+async function buildServerReportPdf(env: Bindings, tenantId: string, html: string, run?: ScheduledRun): Promise<string> {
+  const assets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId, run);
   html = stripReportEvidencePhotos(html);
-  const maps = await collectReportMaps(html);
+  // the mail and its log entry come first: maps may use up to 36 calls, but never the ones kept for the mail
+  const maps = await collectReportMaps(html, run ? Math.max(0, Math.min(MAP_TILE_LIMIT, RUN_CALL_LIMIT - CALLS_KEPT_FOR_MAIL - run.calls.n)) : MAP_TILE_LIMIT);
   return reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, assets);
 }
 
@@ -4016,13 +3939,14 @@ async function sendReportEmail(
   html: string,
   attachment?: EmailAttachment,
   prebuiltPdfBase64?: string,
-  prebuiltPdfFilename?: string
+  prebuiltPdfFilename?: string,
+  run?: ScheduledRun // PHASE32_CALLS
 ) {
   html = stripReportEvidencePhotos(html);
   try {
-    const cfg = await loadTenantConfig(getSupabase(env), tenantId);
+    const cfg = run?.cfg || await loadTenantConfig(getSupabase(env), tenantId);
     if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') {
-      return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
+      return sendTenantEmailTo(env, tenantId, m, subject, html, attachment, run);
     }
     const sum = reportMailSummary(html);
     const e = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -4030,7 +3954,7 @@ async function sendReportEmail(
       (sum.kpis.length ? `<p>${sum.kpis.map(e).join('<br>')}</p>` : '') +
       `<p>The full report is attached as a PDF${attachment ? ' (and as an Excel file)' : ''}.</p><p>Rakshak Security Patrol</p>`;
 
-    const pdfContentBase64 = await buildServerReportPdf(env, tenantId, html);
+    const pdfContentBase64 = await buildServerReportPdf(env, tenantId, html, run);
 
     const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
     const rawPdfName = prebuiltPdfFilename || (fname + '.pdf');
@@ -4052,7 +3976,7 @@ async function sendReportEmail(
       contentBase64: pdfContentBase64,
       ...(safeXlsxAttachment ? { also: [safeXlsxAttachment] } : {}),
     };
-    return await sendTenantEmailTo(env, tenantId, m, subject, body, pdf);
+    return await sendTenantEmailTo(env, tenantId, m, subject, body, pdf, run);
   } catch (err) {
     console.error('report PDF failed, sending HTML mail instead:', err);
     return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
@@ -4066,10 +3990,11 @@ async function sendTenantEmail(
   subject: string,
   html: string,
   attachment?: EmailAttachment,
-  extra?: { cc?: string[]; bcc?: string[] }
+  extra?: { cc?: string[]; bcc?: string[] },
+  run?: ScheduledRun
 ): Promise<{ ok: boolean; error?: string }> {
-  const supabase = getSupabase(env);
-  const cfg = await loadTenantConfig(supabase, tenantId);
+  const supabase = getSupabase(env, run?.calls);
+  const cfg = run?.cfg || await loadTenantConfig(supabase, tenantId);
   if (resolveEmailProvider(cfg) === 'M365_GRAPH') {
     return sendViaMicrosoftGraph(cfg, {
       to: recipients,
@@ -4093,7 +4018,7 @@ async function sendTenantEmail(
       bcc: extra?.bcc,
     });
   }
-  const tokenResult = await getValidGmailAccessToken(supabase, cfg, `t:${tenantId}:`);
+  const tokenResult = await getValidGmailAccessToken(supabase, cfg, `t:${tenantId}:`, !run);
   if (!tokenResult.token) return { ok: false, error: tokenResult.error || 'Gmail is not connected for this industry.' };
   const fromHeaders = buildFromHeader(cfg['GMAIL_SENDER_NAME'], cfg['GMAIL_SENDER_EMAIL'] || cfg['MANAGER_EMAIL']);
 
@@ -4912,14 +4837,153 @@ async function generateTypedReport(
 }
 
 // PHASE22_SCHED: returns true when it started building a report, so the scheduler can skip housekeeping on that run
-async function runDailyReports(env: Bindings): Promise<boolean> {
-  const supabase = getSupabase(env);
-  const { data: tenants } = await supabase.from('tenants').select('id, name, features, status');
+// =====================================================================
+// PHASE32_SHIFT: ONE report per shift with every guard who worked in it (was: one mail per guard)
+// =====================================================================
+async function loadAllRows(make: (from: number, to: number) => any, maxPages = 6): Promise<any[]> {
+  const out: any[] = [];
+  for (let p = 0; p < maxPages; p++) { // the database returns at most 1000 rows per call
+    const { data, error } = await make(p * 1000, p * 1000 + 999);
+    if (error) throw new Error(`Unable to load shift data: ${error.message || error}`);
+    out.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  return out;
+}
+
+async function buildCombinedShiftReport(supabase: any, env: Bindings, tenantId: string, tenantName: string, shiftName: string, startMs: number, endMs: number) {
+  const s0 = new Date(startMs).toISOString(), e0 = new Date(endMs).toISOString();
+  const [sessions, scans, incidents] = await Promise.all([
+    loadAllRows((a, b) => supabase.from('patrol_sessions').select('id, guard_id, round_id, status, completed_route, start_time, end_time, ended_reason, ended_note, pause_reason, paused_seconds')
+      .eq('tenant_id', tenantId).lt('start_time', e0).or(`end_time.is.null,end_time.gte.${s0}`).order('start_time').order('id').range(a, b), 2),
+    loadAllRows((a, b) => supabase.from('scans').select('guard_id, checkpoint_id, scan_time')
+      .eq('tenant_id', tenantId).gte('scan_time', s0).lt('scan_time', e0).order('scan_time').order('checkpoint_id').range(a, b)),
+    loadAllRows((a, b) => supabase.from('incidents').select('guard_id, case_number, title, priority, status, reported_at')
+      .eq('tenant_id', tenantId).gte('reported_at', s0).lt('reported_at', e0).order('reported_at').order('case_number').range(a, b), 1),
+  ]);
+  const ids = new Set<string>([...sessions, ...scans, ...incidents].map((x: any) => String(x.guard_id || '')).filter(Boolean));
+  if (ids.size === 0) return null;
+  const [guardsRes, roundsRes, cpsAll] = await Promise.all([
+    supabase.from('guards').select('*').eq('tenant_id', tenantId),
+    supabase.from('rounds').select('id, name').eq('tenant_id', tenantId),
+    loadAllRows((a, b) => supabase.from('checkpoints').select('checkpoint_id, round_id, name').eq('tenant_id', tenantId).order('name').order('checkpoint_id').range(a, b), 3),
+  ]);
+  if (guardsRes.error || roundsRes.error) throw new Error('Unable to load guards or routes');
+  const allGuards: any[] = guardsRes.data || [];
+  const roundName = new Map<string, string>((roundsRes.data || []).map((r: any) => [String(r.id), String(r.name)]));
+  const group = (rows: any[], key: string) => { const m = new Map<string, any[]>(); for (const r of rows) { const k = String(r[key] || ''); const l = m.get(k); if (l) l.push(r); else m.set(k, [r]); } return m; };
+  const cpsOf = group(cpsAll, 'round_id'), sesOf = group(sessions, 'guard_id'), scanOf = group(scans, 'guard_id'), incOf = group(incidents, 'guard_id');
+  const worked = allGuards.filter((g) => ids.has(String(g.guard_id))).sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || '')));
+  if (worked.length === 0) return null;
+
+  const hm = (iso: string) => localHM(env, Date.parse(iso));
+  const perGuard = worked.map((g) => {
+    const gid = String(g.guard_id), myScans = scanOf.get(gid) || [], inc = incOf.get(gid) || [];
+    const runs = (sesOf.get(gid) || []).map((s) => {
+      const from = Date.parse(s.start_time), to = s.end_time ? Date.parse(s.end_time) : Date.now();
+      const cps = cpsOf.get(String(s.round_id)) || [];
+      const got = new Set(myScans.filter((x) => { const t = Date.parse(x.scan_time); return t >= from && t <= to; }).map((x) => String(x.checkpoint_id)));
+      const missed = cps.filter((c) => !got.has(String(c.checkpoint_id)));
+      const crosses = from < startMs || !s.end_time || to >= endMs; // part of this run belongs to another shift
+      const completed = !!s.completed_route || s.status === 'COMPLETED';
+      const note = String(s.ended_note || '').trim();
+      const handed = !completed && /^Handed over to /.test(note);
+      const early = !completed && !handed && s.status === 'ENDED_EARLY';
+      const status = completed ? 'Completed' : handed ? note : early ? `Ended early: ${REASON_LABEL[s.ended_reason] || 'Other'}`
+        : s.status === 'PAUSED' ? 'Paused' : s.end_time ? 'Closed' : 'Still open';
+      return { name: roundName.get(String(s.round_id)) || 'Route', time: `${hm(s.start_time)} - ${s.end_time ? hm(s.end_time) : 'open'}`,
+        done: cps.length - missed.length, total: cps.length, missed: completed || crosses || handed ? [] : missed.map((c) => String(c.name)),
+        status: status + (note && !handed ? ` (${note})` : ''), crosses, completed, early };
+    });
+    return { g, runs, inc, scans: myScans.length, completed: runs.filter((r) => r.completed).length, early: runs.filter((r) => r.early).length };
+  });
+  const sum = (f: (x: any) => number) => perGuard.reduce((n, x) => n + f(x), 0);
+  const th = 'padding:7px 9px;border:1px solid #e2e8f0;background:#f1f5f9;font-size:11px;text-align:left;color:#475569;';
+  const td = 'padding:7px 9px;border:1px solid #e2e8f0;font-size:12px;vertical-align:top;';
+  const kpi = (n: number, l: string) => `<td style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;text-align:center;width:25%;"><div style="font-size:10px;color:#64748b;font-weight:700;">${l}</div><div style="font-size:22px;font-weight:800;color:#0f172a;">${n}</div></td>`;
+  const table = (heads: string[], rows: string[][]) => `<table style="width:100%;border-collapse:collapse;"><thead><tr>${heads.map((h) => `<th style="${th}">${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td style="${td}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+  const dateText = localDate(env, startMs), period = `${dateText} ${localHM(env, startMs)} to ${localDate(env, endMs) === dateText ? '' : localDate(env, endMs) + ' '}${localHM(env, endMs)}`;
+  const subject = `[${tenantName}] Shift Report · ${shiftName} · ${dateText}`;
+  const html = `
+  <div style="font-family:Arial,sans-serif;max-width:780px;margin:0 auto;">
+    <div style="background:#0f172a;color:#fff;padding:18px 22px;"><h2 style="margin:0;font-size:20px;">Shift Report: ${esc(shiftName)}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:#94a3b8;">Site: ${esc(tenantName)} | Period: ${esc(period)}</p></div>
+    <div style="padding:18px 22px;">
+      <table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><tr>${kpi(worked.length, 'Guards worked')}${kpi(sum((x) => x.completed), 'Routes completed')}${kpi(scans.length, 'Stops scanned')}${kpi(incidents.length, 'Observations')}</tr></table>
+      <h3>All guards in this shift (${worked.length})</h3>
+      ${table(['Guard', 'Routes completed', 'Ended early', 'Stops scanned', 'Observations'], perGuard.map((x) => [`<strong>${esc(x.g.full_name || 'Guard')}</strong>`, String(x.completed), String(x.early), String(x.scans), String(x.inc.length)]))}
+      ${perGuard.map((x) => `
+      <h3>${esc(x.g.full_name || 'Guard')}</h3>
+      ${x.runs.length === 0 ? '<p>No route was walked in this shift.</p>' : table(['Route', 'Time', 'Stops', 'Status', 'Not scanned'], x.runs.map((r: any) => [`<strong>${esc(r.name)}</strong>`, esc(r.time), `${r.done} of ${r.total}`, esc(r.status), r.crosses && !r.completed ? 'Part of this run is in another shift' : r.missed.length ? esc(r.missed.join(', ')) : '-']))}
+      ${x.inc.length === 0 ? '' : table(['Case', 'Time', 'Observation', 'Status'], x.inc.map((i: any) => [i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '-', esc(hm(i.reported_at)), esc(i.title || 'Observation'), esc(i.status || 'OPEN')]))}`).join('')}
+      <p style="font-size:11px;color:#64748b;">Guards who walked a route, scanned a stop or reported an observation in this shift. Sent automatically by Rakshak.</p>
+    </div>
+  </div>`;
+  return { subject, html, allGuards, worked };
+}
+
+/** Shift card recipients + default addresses + (when switched on) the supervisors of the guards who worked. */
+async function shiftMailGroups(supabase: any, tenantId: string, cfg: Record<string, string>, allGuards: any[], worked: any[]): Promise<MailGroups> {
+  const extra = new Set<string>(splitEmails(cfg['DAILY_REPORT_EMAILS'] || ''));
+  if (cfg['DAILY_REPORT_TO_SUPERVISOR'] === 'true') {
+    const byId = new Map<string, any>(allGuards.map((g) => [String(g.guard_id), g]));
+    const sups = [...new Set(worked.map((g) => String(g.reporting_to || '')).filter(Boolean))];
+    const noMail: string[] = [];
+    for (const id of sups) { const e = safeEmail(byId.get(id)?.email); if (e) extra.add(e); else noMail.push(id); }
+    if (noMail.length > 0) { const blob = await getGuardExtendedProfilesMap(supabase); for (const id of noMail) { const e = safeEmail(blob?.[id]?.email); if (e) extra.add(e); } }
+  }
+  let rule: MailRule | undefined; try { rule = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}').shift } catch (_) {}
+  return resolveMailGroups(supabase, tenantId, { ...(rule || {}), emails: '' }, [...extra]);
+}
+
+/** Sends the report of ONE shift that ended recently. true = a mail was built in this run. Tried up to 5 times, then marked FAILED. */
+async function sendDueShiftReport(supabase: any, env: Bindings, t: any, cfg: Record<string, string>, shifts: ShiftDef[], nowMs: number, run: ScheduledRun): Promise<boolean> {
+  const delayMs = (Number(cfg['DAILY_REPORT_DELAY_MIN']) > 0 ? Number(cfg['DAILY_REPORT_DELAY_MIN']) : 15) * MIN_MS;
+  const due = shiftWindows(env, shifts).filter((w) => nowMs >= w.endMs + delayMs && nowMs < w.endMs + delayMs + 3 * 3600000);
+  for (const w of due) {
+    const key = { tenant_id: t.id, guard_id: 'AUTO_SHIFT', shift_name: `Shift report: ${w.name}`, report_date: localDate(env, w.startMs) };
+    const { data: row, error: rowErr } = await supabase.from('daily_report_log').select('status, error, created_at').match(key).maybeSingle();
+    if (rowErr) return false;
+    let attempt = 1;
+    if (row) {
+      if (row.status !== 'PENDING') continue; // sent, skipped or given up
+      const sentence = String(row.error || ''), tried = parseInt((sentence.match(/^attempt (\d+)/) || [])[1], 10) || 1;
+      if (!/^attempt \d+ failed/.test(sentence) && nowMs - Date.parse(row.created_at) < (5 + (tried - 1) * 4) * MIN_MS) continue; // may still be running
+      if (tried >= 5) { await supabase.from('daily_report_log').update({ status: 'FAILED', error: `Not sent after ${tried} tries. ${sentence.replace(/^attempt \d+( failed: )?/, '')}`.trim() }).match(key); continue; }
+      attempt = tried + 1;
+      // take the row only if nobody else changed it meanwhile
+      const { data: mine } = await supabase.from('daily_report_log').update({ error: `attempt ${attempt}` }).match({ ...key, status: 'PENDING', error: row.error }).select('guard_id');
+      if (!mine || mine.length === 0) continue;
+    }
+    const rep = await buildCombinedShiftReport(supabase, env, t.id, t.name, w.name, w.startMs, w.endMs);
+    if (!rep) continue; // nobody worked (or not synced yet): no mail, checked again until the 3 hours are over
+    if (!row) {
+      const claim = await supabase.from('daily_report_log').insert([{ ...key, status: 'PENDING', error: 'attempt 1' }]);
+      if (claim.error) continue; // another run was faster
+    }
+    const mail = await shiftMailGroups(supabase, t.id, cfg, rep.allGuards, rep.worked);
+    if (mail.to.length === 0) {
+      await supabase.from('daily_report_log').update({ status: 'SKIPPED', error: 'No recipient saved for the Shift report. Add an email or plant and press Save.' }).match(key);
+      continue;
+    }
+    const sent = await sendReportEmail(env, t.id, mail, rep.subject, rep.html, undefined, undefined, undefined, run);
+    await supabase.from('daily_report_log').update(sent.ok
+      ? { status: 'SENT', error: null, recipients: mailLogText(mail), sent_at: new Date().toISOString() }
+      : { status: 'PENDING', error: `attempt ${attempt} failed: ${String(sent.error || 'mail not sent').slice(0, 300)}`, recipients: mailLogText(mail) }).match(key);
+    return true;
+  }
+  return false;
+}
+
+async function runDailyReports(env: Bindings, shiftOnly = false): Promise<boolean> {
+  const calls: RunCalls = { n: 0 };
+  const supabase = getSupabase(env, calls);
+  const { data: tenants } = await supabase.from('tenants').select('id, name, features, status, logo_url');
   const nowMs = Date.now();
   let budget = 40; // reports per run, keeps each scheduled run short
 
   for (const t of tenants || []) {
-    if (budget <= 0) break;
+    if (budget < 40) break; // PHASE32_CALLS: one report per run for all organisations together
     const f = normalizeTenantFeatures(t.features);
     if ((t.status || 'ACTIVE') !== 'ACTIVE' || !f.module_patrol.allow_daily_reports || !f.module_integrations.channels.gmail_oauth) continue;
 
@@ -4927,37 +4991,10 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
     if (cfg['DAILY_REPORT_ENABLED'] !== 'true') continue;
     const shifts = parseShifts(cfg['DAILY_REPORT_SHIFTS']);
     if (shifts.length === 0) continue;
-    const delayMs = (Number(cfg['DAILY_REPORT_DELAY_MIN']) > 0 ? Number(cfg['DAILY_REPORT_DELAY_MIN']) : 15) * MIN_MS;
-
-    // Only shifts that ended recently (grace of 3 hours covers a delayed scheduler run).
-    const due = shiftWindows(env, shifts).filter((w) => nowMs >= w.endMs + delayMs && nowMs < w.endMs + delayMs + 3 * 3600000);
-    for (const w of due) {
-      const guards = await guardsActiveBetween(supabase, t.id, new Date(w.startMs).toISOString(), new Date(w.endMs).toISOString());
-      for (const g of guards) {
-        if (budget <= 0) break;
-        const key = { tenant_id: t.id, guard_id: String(g.guard_id), shift_name: w.name, report_date: localDate(env, w.startMs) };
-
-        // Claim the slot first so two runs can never send the same report twice.
-        const claim = await supabase.from('daily_report_log').insert([{ ...key, status: 'PENDING' }]);
-        if (claim.error) {
-          const { data: existing } = await supabase.from('daily_report_log').select('status').match(key).maybeSingle();
-          if (!existing || existing.status !== 'FAILED') continue; // already sent / skipped
-        }
-        budget--;
-
-        let shiftRule: MailRule | undefined; try { shiftRule = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}').shift } catch (_) {}
-        const mail = await resolveMailGroups(supabase, t.id, { ...(shiftRule || {}), emails: '' }, await reportRecipients(supabase, cfg, g));
-        const recipients = mail.to;
-        if (recipients.length === 0) {
-          await supabase.from('daily_report_log').update({ status: 'SKIPPED', error: 'No recipient configured' }).match(key);
-          continue;
-        }
-        const report = await buildShiftReport(supabase, env, t.name, g, w.startMs, w.endMs, w.name);
-        const sent = await sendReportEmail(env, t.id, mail, report.subject, report.html);
-        await supabase.from('daily_report_log')
-          .update({ status: sent.ok ? 'SENT' : 'FAILED', error: sent.error || null, recipients: mailLogText(mail), sent_at: sent.ok ? new Date().toISOString() : null })
-          .match(key);
-      }
+    const run: ScheduledRun = { calls, cfg, logoUrl: t.logo_url };
+    if (shiftOnly) {
+      try { if (await sendDueShiftReport(supabase, env, t, cfg, shifts, nowMs, run)) budget--; } catch (e) { console.error('shift report failed', e); }
+      continue;
     }
 
     // Custom Daily Send Time Scheduler (defaults to 20:00 site local time)
@@ -5037,7 +5074,7 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
             filename: built.filename,
             contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             contentBase64: built.excelBase64,
-          });
+          }, undefined, undefined, run);
           await supabase.from('daily_report_log').update({
             status: res.ok ? 'SENT' : 'FAILED',
             error: res.error || null,
@@ -5074,6 +5111,24 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const { data: tenant } = await supabase.from('tenants').select('name').eq('id', tenantId).maybeSingle();
     const cfg = await loadTenantConfig(supabase, tenantId);
+
+    // PHASE32_SHIFT: Resend of a shift report = the same report again, for the same shift and date
+    if (body?.shift_report && body?.date_from) {
+      const off = siteOffsetMinutes(c.env) * MIN_MS;
+      const def = parseShifts(cfg['DAILY_REPORT_SHIFTS']).find((s) => s.name === body.shift_report);
+      const day = Date.parse(`${String(body.date_from).slice(0, 10)}T00:00:00.000Z`);
+      if (!def || Number.isNaN(day)) return c.json({ success: false, message: 'This shift no longer exists in the settings.' }, 404);
+      const [sh, sm] = def.start.split(':').map(Number), [eh, em] = def.end.split(':').map(Number);
+      const s0 = day - off + (sh * 60 + sm) * MIN_MS; let e0 = day - off + (eh * 60 + em) * MIN_MS; if (e0 <= s0) e0 += 86400000;
+      const rep = await buildCombinedShiftReport(supabase, c.env, tenantId, tenant?.name || 'Site', def.name, s0, e0);
+      if (!rep) return c.json({ success: false, message: 'No guard worked in this shift.' }, 404);
+      const mail = await shiftMailGroups(supabase, tenantId, cfg, rep.allGuards, rep.worked);
+      if (mail.to.length === 0) return c.json({ success: false, message: 'No recipient configured for the Shift report.' }, 400);
+      const res = await sendReportEmail(c.env, tenantId, mail, rep.subject, rep.html);
+      if (!res.ok) return c.json({ success: false, message: res.error || 'Email send failed' }, 500);
+      await supabase.from('daily_report_log').insert([{ tenant_id: tenantId, guard_id: 'MANUAL_SHIFT', shift_name: `Shift report: ${def.name} (resent ${localHM(c.env, Date.now())})`, report_date: String(body.date_from).slice(0, 10), status: 'SENT', recipients: mailLogText(mail), sent_at: new Date().toISOString() }]);
+      return c.json({ success: true, sent: 1, message: `Shift report sent to ${mail.to.join(', ')}` });
+    }
 
     // Handle typed report requests (individual, shift, daily, weekly, monthly, incident)
     if (body?.report_type) {
@@ -7561,7 +7616,8 @@ app.post('/api/v1/admin/test-gmail', async (c) => {
 async function getValidGmailAccessToken(
   supabase: any,
   configMap: Record<string, string>,
-  keyPrefix: string = ''
+  keyPrefix: string = '',
+  saveToken = true // PHASE32_CALLS: a scheduled run does not store the short-lived token (saves a call; a new one is fetched every time anyway)
 ): Promise<{ token: string | null; error?: string }> {
   const clientId = (configMap['GMAIL_CLIENT_ID'] || '').trim();
   const clientSecret = (configMap['GMAIL_CLIENT_SECRET'] || '').trim();
@@ -7586,7 +7642,7 @@ async function getValidGmailAccessToken(
 
       const data: any = await res.json().catch(() => ({}));
       if (res.ok && data.access_token) {
-        await supabase
+        if (saveToken) await supabase
           .from('admin_configurations')
           .upsert([{ key_name: `${keyPrefix}GMAIL_ACCESS_TOKEN`, key_value: data.access_token }], {
             onConflict: 'key_name',
@@ -8087,6 +8143,12 @@ export default {
     // Every-2-days Supabase keepalive cron ("0 6 */2 * *")
     if (event.cron === '0 6 */2 * *') {
       try { await pingSupabaseKeepalive(env, 'CRON'); } catch (e) { console.error('pingSupabaseKeepalive failed', e); }
+      return;
+    }
+
+    // PHASE32_SHIFT: shift reports have their own timer, so they never use up the calls of the scheduled report
+    if (event.cron === '*/2 * * * *') {
+      try { await runDailyReports(env, true); } catch (e) { console.error('shift reports failed', e); }
       return;
     }
 
