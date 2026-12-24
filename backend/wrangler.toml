@@ -16,6 +16,15 @@ binding = "R2_BUCKET"
 bucket_name = "rakshak-images"
 preview_bucket_name = "rakshak-images"
 
+# PHASE33: keep error messages for a few days (Workers Logs), so a failed report shows its real reason
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+head_sampling_rate = 1
+
 # SLA Escalation Cron Trigger (Every 10 minutes)
 [triggers]
 crons = ["*/10 * * * *", "0 6 */2 * *", "*/2 * * * *"]

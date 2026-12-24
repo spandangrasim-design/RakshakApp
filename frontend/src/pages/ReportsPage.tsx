@@ -648,6 +648,32 @@ export const ReportsPage: React.FC = () => {
     fetchAllReportsData();
   }, []);
 
+  // PHASE33_MAPS: the Route Completed report of this run (saved copy, or built again when it is older than 2 days)
+  const [reportBusy, setReportBusy] = useState<string | null>(null);
+  const downloadRouteReport = async (run: PatrolRun) => {
+    setReportBusy(run.runId);
+    try {
+      const last = [...run.scans].sort((a, b) => new Date(a.scan_time).getTime() - new Date(b.scan_time).getTime())[run.scans.length - 1];
+      const token = localStorage.getItem('token') || '';
+      const qs = `round_id=${encodeURIComponent(run.roundId)}&guard_id=${encodeURIComponent(String(last.guard_id))}&at=${encodeURIComponent(new Date(last.scan_time).toISOString())}`;
+      const res = await fetch(`${API_BASE_URL}/daily-reports/route-report?${qs}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      const d = await res.json();
+      if (!res.ok || !d.pdfBase64) throw new Error(d.message || 'The report could not be prepared.');
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(atob(d.pdfBase64), (ch) => ch.charCodeAt(0))], { type: 'application/pdf' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = d.filename || 'Route_Completed.pdf';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (e: any) {
+      alert(e?.message || 'The report could not be prepared.');
+    } finally {
+      setReportBusy(null);
+    }
+  };
+
   const fetchLiveTrailForRound = async (roundId: string, sessionId?: string, run?: PatrolRun | null) => {
     try {
       setLoadingTrail(true);
@@ -1453,6 +1479,16 @@ export const ReportsPage: React.FC = () => {
                               <span className="inline-flex w-fit items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-700">
                                 COMPLETED
                               </span>
+                              {run.scans.length > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={reportBusy !== null}
+                                  onClick={(e) => { e.stopPropagation(); downloadRouteReport(run); }}
+                                  className="w-fit text-left text-[10px] font-bold text-indigo-700 underline disabled:opacity-50"
+                                >
+                                  {reportBusy === run.runId ? 'Preparing...' : 'Download report'}
+                                </button>
+                              )}
                               {run.handoverNote && (
                                 <span className="text-[9px] font-medium leading-snug text-emerald-700 whitespace-normal break-words">
                                   {run.handoverNote}

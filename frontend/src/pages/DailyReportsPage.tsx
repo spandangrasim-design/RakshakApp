@@ -422,7 +422,8 @@ export const DailyReportsPage: React.FC = () => {
         && r.guard_name !== "Consolidated Report"
         ? String(r.guard_id) : undefined;
       const shiftOf = String(r.shift_name || "").match(/^Shift report: (.*?)(?: \(resent \d\d:\d\d\))?$/); // PHASE32_SHIFT
-      const res = await post("/daily-reports/send-now", shiftOf ? { shift_report: shiftOf[1], date_from: d } : {
+      const routeRow = /^Route Completed: /.test(String(r.shift_name || "")); // PHASE33_MAPS
+      const res = await post("/daily-reports/send-now", routeRow ? { route_report: String(r.shift_name), guard_id: String(r.guard_id), date_from: d } : shiftOf ? { shift_report: shiftOf[1], date_from: d } : {
         report_type: reportType, date_from: d, date_to: d,
         guard_id: gid,
       }, AbortSignal.timeout(120_000));
