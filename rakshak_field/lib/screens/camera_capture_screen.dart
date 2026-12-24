@@ -4,6 +4,7 @@ import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../media/camera_light.dart';
 import '../media/photo_cleanup.dart';
 
 /// Opens the in-app camera and returns the JPEG bytes, or null if cancelled.
@@ -149,6 +150,7 @@ class _CameraCaptureScreenState extends State<CameraCaptureScreen> with WidgetsB
         enableAudio: false,
       );
       await controller.initialize();
+      await CameraLight.apply(controller);
       if (!mounted) {
         await controller.dispose();
         return true;
@@ -355,11 +357,9 @@ class _CameraCaptureScreenState extends State<CameraCaptureScreen> with WidgetsB
     return Column(
       children: [
         Expanded(
-          child: Center(
-            child: CameraPreview(
-              c,
-              key: ValueKey('${_lens.name}_${c.hashCode}'),
-            ),
+          child: LitCameraPreview(
+            key: ValueKey('${_lens.name}_${c.hashCode}'),
+            controller: c,
           ),
         ),
         Padding(

@@ -9,6 +9,7 @@ import 'package:system_clock/system_clock.dart';
 import 'package:uuid/uuid.dart';
 
 import '../config/api_config.dart';
+import '../media/camera_light.dart';
 import '../media/photo_cleanup.dart';
 import '../media/photo_stamp.dart';
 import '../services/api_client.dart';
@@ -133,6 +134,7 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
       );
       try {
         await controller.initialize();
+        await CameraLight.apply(controller);
         if (!mounted) {
           await controller.dispose();
           return;
@@ -398,7 +400,10 @@ class _LockedCameraScreenState extends State<LockedCameraScreen> {
               color: Colors.black,
               child: (_cameraController != null &&
                       _cameraController!.value.isInitialized)
-                  ? CameraPreview(_cameraController!)
+                  ? LitCameraPreview(
+                      key: ValueKey(_cameraController.hashCode),
+                      controller: _cameraController!,
+                    )
                   : Center(
                       child: _cameraError == null
                           ? const Text('Initializing Camera...',

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import '../widgets/qr_light_button.dart';
 import 'locked_camera_screen.dart';
 import '../geofence/geofence_core.dart';
 
@@ -251,6 +252,11 @@ class _QrScannerScreenState extends State<QrScannerScreen>
                   fontSize: 16,
                   fontWeight: FontWeight.w500),
             ),
+          ),
+          Positioned(
+            top: 12,
+            right: 12,
+            child: QrLightButton(controller: _scannerController),
           ),
           if (_isProcessing)
             Container(
