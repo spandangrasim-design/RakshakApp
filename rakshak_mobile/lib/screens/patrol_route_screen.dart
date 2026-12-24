@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../services/token_store.dart';
 
 import '../config/api_config.dart';
+import '../widgets/qr_light_button.dart';
 import 'locked_camera_screen.dart';
 import '../widgets/scan_success.dart';
 import '../geofence/geofence_core.dart';
@@ -1462,6 +1463,11 @@ class _RouteCheckpointQrScannerState extends State<_RouteCheckpointQrScanner> {
                 borderRadius: BorderRadius.circular(20),
               ),
             ),
+          ),
+          Positioned(
+            top: 12,
+            right: 12,
+            child: QrLightButton(controller: _controller),
           ),
           Positioned(
             bottom: 36,

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../session.dart';
+import '../widgets/qr_light_button.dart';
 import 'incident_screen.dart';
 
 /// Full-screen QR scanner. Pops with the raw text of the first Rakshak checkpoint QR it sees.
@@ -227,6 +228,11 @@ class _ScannerScreenState extends State<ScannerScreen> with WidgetsBindingObserv
                 borderRadius: BorderRadius.circular(12),
               ),
             ),
+          ),
+          Positioned(
+            top: 12,
+            right: 12,
+            child: QrLightButton(controller: _controller),
           ),
           if (_showManual)
             Positioned(
