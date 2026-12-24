@@ -4,7 +4,6 @@ import 'dart:typed_data';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/token_store.dart';
 import 'package:uuid/uuid.dart';
@@ -15,9 +14,7 @@ import '../services/incident_service.dart';
 import '../services/local_db_service.dart';
 import '../services/sync_service.dart';
 import '../theme/app_theme.dart';
-import 'package:latlong2/latlong.dart'; // PHASE20_PIN
-import '../geofence/geofence_core.dart';
-import 'map_pin_screen.dart';
+import 'camera_capture_screen.dart';
 
 class IncidentReportScreen extends StatefulWidget {
   const IncidentReportScreen({super.key});
@@ -62,9 +59,6 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
 
   String? _photoBase64;
   Uint8List? _photoBytes;
-  bool _photoFromGallery = false; // PHASE20_GALLERY
-  LatLng? _pin; // PHASE20_PIN: location chosen on the map for a gallery photo
-  final ImagePicker _picker = ImagePicker();
 
   final List<String> _quickTemplates = [
     'Unauthorized Perimeter Entry',
@@ -132,66 +126,14 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
     });
   }
 
-  // PHASE20_GALLERY: camera (live location) or gallery (no location)
-  Future<void> _choosePhoto() async {
-    final src = await showModalBottomSheet<ImageSource>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.camera_alt_outlined),
-              title: const Text('Take photo now'),
-              subtitle: const Text('Your live location is recorded'),
-              onTap: () => Navigator.pop(ctx, ImageSource.camera),
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('Choose from gallery'),
-              subtitle: const Text('You can choose the real place on a map'),
-              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (src != null) await _capturePhoto(source: src);
-  }
-
-  Future<void> _capturePhoto({ImageSource source = ImageSource.camera}) async {
-    try {
-      final XFile? photo = await _picker.pickImage(
-        source: source,
-        imageQuality: 55,
-        maxWidth: 1024,
-      );
-
-      if (photo != null) {
-        final bytes = await photo.readAsBytes();
-        if (!mounted) return;
-        setState(() {
-          _photoBytes = bytes;
-          _photoFromGallery = source == ImageSource.gallery;
-          if (!_photoFromGallery) _pin = null;
-          _photoBase64 = 'data:image/jpeg;base64,${base64Encode(bytes)}';
-        });
-      }
-    } catch (e) {
-      debugPrint('Photo error: $e');
-    }
-    if (mounted && _photoBytes != null && _photoFromGallery) {
-      _showSnack('Gallery photo added. You can choose the real place on the map below.', Colors.black87);
-    }
-  }
-
-  // PHASE20_PIN: open the map and let the guard drop a pin
-  Future<void> _pickPin() async {
-    final p = await Navigator.push<LatLng>(
-      context,
-      MaterialPageRoute(builder: (_) => MapPinScreen(policy: GeofenceService.instance.currentPolicy)),
-    );
-    if (p != null && mounted) setState(() => _pin = p);
+  // Live photos only: guards cannot attach pictures from the gallery.
+  Future<void> _capturePhoto() async {
+    final bytes = await captureImage(context, title: 'Incident photo', startFront: false, lockLens: false);
+    if (bytes == null || !mounted) return;
+    setState(() {
+      _photoBytes = bytes;
+      _photoBase64 = 'data:image/jpeg;base64,${base64Encode(bytes)}';
+    });
   }
 
   void _showSnack(String text, Color color, {int seconds = 4}) {
@@ -246,16 +188,11 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
       'impact': selectedMeta['impact'],
       'urgency': selectedMeta['urgency'],
       'photo_url': _photoBase64 ?? '',
-      'photo_sources': _photoBase64 == null ? <String>[] : <String>[_photoFromGallery ? 'gallery' : 'camera'],
+      'photo_sources': _photoBase64 == null ? <String>[] : <String>['camera'],
       'reported_at': DateTime.now().toIso8601String(),
     };
 
-    payload.addAll(await _gps.forSubmission()); // the guard's live location is the default
-    if (_photoBase64 != null && _photoFromGallery && _pin != null) {
-      payload['location_source'] = 'MAP_PIN'; // the server uses the pin instead of the live location
-      payload['pin_latitude'] = _pin!.latitude;
-      payload['pin_longitude'] = _pin!.longitude;
-    }
+    payload.addAll(await _gps.forSubmission()); // the guard's live location
     if (!mounted) return;
     final connectivity = await Connectivity().checkConnectivity();
     final deviceOffline =
@@ -699,7 +636,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                               ],
                             ),
                             TextButton.icon(
-                              onPressed: _choosePhoto,
+                              onPressed: _capturePhoto,
                               icon: const Icon(Icons.camera_alt_outlined,
                                   size: 16),
                               label: const Text('Retake'),
@@ -712,7 +649,7 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                 )
               else
                 InkWell(
-                  onTap: _choosePhoto,
+                  onTap: _capturePhoto,
                   borderRadius: BorderRadius.circular(14),
                   child: Container(
                     height: 110,
@@ -741,10 +678,6 @@ class _IncidentReportScreenState extends State<IncidentReportScreen> {
                 ),
             ],
             const SizedBox(height: 28),
-            if (_photoBase64 != null && _photoFromGallery) ...[
-              GalleryPinCard(pin: _pin, onPick: _pickPin, onClear: () => setState(() => _pin = null)),
-              const SizedBox(height: 12),
-            ],
             IncidentGpsCard(controller: _gps, locked: _isSubmitting),
             const SizedBox(height: 16),
             ElevatedButton.icon(

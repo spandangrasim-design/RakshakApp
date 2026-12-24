@@ -1,9 +1,9 @@
 import 'dart:convert';
-import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
 import '../services/incident_service.dart';
 import '../theme/app_theme.dart';
+import 'camera_capture_screen.dart';
 
 class IncidentThreadScreen extends StatefulWidget {
   final String incidentId;
@@ -28,8 +28,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
   bool isPosting = false;
 
   final TextEditingController _messageController = TextEditingController();
-  File? _selectedImage;
-  final ImagePicker _picker = ImagePicker();
+  Uint8List? _selectedImage;
 
   @override
   void initState() {
@@ -53,37 +52,10 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
     }
   }
 
-  Future<void> _pickImage() async {
-    // PHASE20_GALLERY: camera or gallery
-    final src = await showModalBottomSheet<ImageSource>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.camera_alt_outlined),
-              title: const Text('Take photo now'),
-              subtitle: const Text('Use the camera'),
-              onTap: () => Navigator.pop(ctx, ImageSource.camera),
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('Choose from gallery'),
-              subtitle: const Text('Pick an existing photo'),
-              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (src == null) return;
-    final XFile? image = await _picker.pickImage(
-      source: src,
-      imageQuality: 60,
-      maxWidth: 1024,
-    );
-    if (image != null) setState(() => _selectedImage = File(image.path));
+  // Live photos only: guards cannot attach pictures from the gallery.
+  Future<void> _takePhoto() async {
+    final bytes = await captureImage(context, title: 'Photo for this update', startFront: false, lockLens: false);
+    if (bytes != null && mounted) setState(() => _selectedImage = bytes);
   }
 
   Future<void> _sendUpdate() async {
@@ -93,8 +65,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
 
     String? base64Image;
     if (_selectedImage != null) {
-      final bytes = await _selectedImage!.readAsBytes();
-      base64Image = "data:image/jpeg;base64,${base64Encode(bytes)}";
+      base64Image = "data:image/jpeg;base64,${base64Encode(_selectedImage!)}";
     }
 
     final success = await IncidentService.postIncidentUpdate(
@@ -424,7 +395,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
                   width: 80,
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(8),
-                    image: DecorationImage(image: FileImage(_selectedImage!), fit: BoxFit.cover),
+                    image: DecorationImage(image: MemoryImage(_selectedImage!), fit: BoxFit.cover),
                   ),
                 ),
                 Positioned(
@@ -441,7 +412,7 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
             children: [
               IconButton(
                 icon: const Icon(Icons.camera_alt, color: AppColors.brandDark),
-                onPressed: _pickImage,
+                onPressed: _takePhoto,
               ),
               Expanded(
                 child: TextField(
@@ -481,4 +452,3 @@ class _IncidentThreadScreenState extends State<IncidentThreadScreen> {
     );
   }
 }
-// PHASE20_PIN

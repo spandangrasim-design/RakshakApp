@@ -5,6 +5,7 @@ import 'package:http/io_client.dart';
 import 'api.dart';
 import 'config.dart';
 import 'geofence/geofence_core.dart';
+import 'media/photo_cleanup.dart';
 import 'screens/onboarding_screen.dart';
 import 'screens/routes_screen.dart';
 import 'session.dart';
@@ -17,6 +18,7 @@ Future<void> main() async {
   // Every request to our server now carries the guard's location, so the SERVER can enforce the work zone.
   await http.runWithClient(() async {
     WidgetsFlutterBinding.ensureInitialized();
+    sweepOldPhotos(); // not awaited: must not delay the start
     await Session.load();
 
     Api.onUnauthorized = () {
