@@ -6,7 +6,7 @@ import { sign, verify } from 'hono/jwt'
 import { createClient } from '@supabase/supabase-js'
 import { registerGeofenceRoutes } from './geofence/routes'
 import { registerGroupRoutes } from './groups/routes'
-import { stripReportEvidencePhotos, reportHtmlToPdfBase64, reportMailSummary, collectReportMaps, PdfImageAsset, parseImageAsset, PdfBrandingAssets } from './reports/pdf' // PHASE14_REPORT_PDF
+import { stripReportEvidencePhotos, reportHtmlToPdfBase64, reportMailSummary, collectReportMaps, loadRouteMapSpec, encodeSavedMap, decodeSavedMap, PdfMap, PdfImageAsset, parseImageAsset, PdfBrandingAssets } from './reports/pdf' // PHASE14_REPORT_PDF
 import { REPORT_LOGO_RAKSHAK, REPORT_LOGO_GRASIM, REPORT_LOGO_SPANDAN } from './reports/logos' // PHASE30_LIGHT
 import { geofenceGate, geofenceDecide } from './geofence/enforce'
 import { loadPolicy as geoLoadPolicy, evaluate as geoEvaluate } from './geofence/policy' // PHASE20_PIN
@@ -198,10 +198,12 @@ const updateGuardSchema = z.object({
   tenant_id: sanitizeUuid                                // Super Admin only
 })
 
-const getSupabase = (env: Bindings) =>
+// PHASE32_CALLS: `calls` counts the database calls of a scheduled run (Cloudflare Free allows 50 outside calls per run)
+interface RunCalls { n: number }
+const getSupabase = (env: Bindings, calls?: RunCalls) =>
   createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, { 
     auth: { persistSession: false },
-    global: { fetch: (...args) => fetch(...args) } 
+    global: { fetch: (...args) => { if (calls) calls.n++; return fetch(...args); } } 
   });
 
 // --- HELPER: Extended profile storage ---
@@ -714,10 +716,11 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
     return `<g transform="translate(${x},${y})">
       <rect x="${-lw / 2}" y="-33" width="${lw}" height="18" rx="5" fill="${fill}" stroke="${p.color && far ? '#f59e0b' : '#ffffff'}" stroke-width="2"/>
       <text y="-21" text-anchor="middle" fill="#ffffff" font-family="Arial,sans-serif" font-size="9" font-weight="bold">${labelTxt}</text>
-      <circle r="5" fill="${fill}" stroke="#ffffff" stroke-width="2"/>
     </g>`;
   }).join('');
+  const capDots = capPts.map((p) => `<circle cx="${toX(p.lng)}" cy="${toY(p.lat)}" r="5" fill="${p.color || (p.drift > 50 ? '#dc2626' : '#2563eb')}" stroke="#ffffff" stroke-width="2"/>`).join('');
 
+  // PHASE29_LINES: a capture line next to the walked path looked like a second path: it is only drawn when there is no walked path
   const trailSvg = trailGroups.map((g) => {
     const line = g.pts.map((p) => `${toX(p.lng)},${toY(p.lat)}`).join(' ');
     return `<polyline fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linejoin="round" stroke-linecap="round" opacity="0.85" points="${line}" /><polyline fill="none" stroke="${g.color}" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" points="${line}" />`;
@@ -734,8 +737,9 @@ app.get('/api/v1/public/route-map.svg', async (c) => {
     ${trailSvg}
     ${gapSvg}
     ${qrPts.length > 1 ? `<polyline fill="none" stroke="#059669" stroke-width="2.5" stroke-dasharray="6,4" points="${qrPolyline}" />` : ''}
-    ${(() => { const g = new Map<string, string[]>(); capPts.forEach((p) => { const k = p.color || '#2563eb'; g.set(k, [...(g.get(k) || []), `${toX(p.lng)},${toY(p.lat)}`]); }); return [...g.entries()].filter(([, pts]) => pts.length > 1).map(([k, pts]) => `<polyline fill="none" stroke="${k}" stroke-width="2.5" points="${pts.join(' ')}" />`).join(''); })()}
+    ${trailGroups.length > 0 ? '' : (() => { const g = new Map<string, string[]>(); capPts.forEach((p) => { const k = p.color || '#2563eb'; g.set(k, [...(g.get(k) || []), `${toX(p.lng)},${toY(p.lat)}`]); }); return [...g.entries()].filter(([, pts]) => pts.length > 1).map(([k, pts]) => `<polyline fill="none" stroke="${k}" stroke-width="2.5" points="${pts.join(' ')}" />`).join(''); })()}
     ${driftLines.join('')}
+    ${capDots}
     ${qrMarkers}
     ${capMarkers}
     ${driftBadges.join('')}
@@ -792,6 +796,7 @@ app.on('POST',   '/api/v1/rounds/:id/renew', adminTiers, requireModule('module_p
 app.on('POST',   '/api/v1/rounds/renew-all', adminTiers, requireModule('module_patrol'))
 app.on('POST',   '/api/v1/daily-reports/send-now', adminTiers, requireModule('module_patrol'), requireTenantFlag((f) => f.module_patrol.allow_daily_reports))
 app.on('GET',    '/api/v1/daily-reports/log', adminTiers, requireModule('module_patrol'), requireTenantFlag((f) => f.module_patrol.allow_daily_reports))
+app.on('GET',    '/api/v1/daily-reports/route-report', adminTiers, requireModule('module_patrol'), requireTenantFlag((f) => f.module_patrol.allow_daily_reports)) // PHASE33_MAPS
 app.on('GET',    '/api/v1/field/routes', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('POST',   '/api/v1/field/runs/start', requireModule('module_patrol'), requirePermission('patrol_route'))
 app.on('POST',   '/api/v1/field/runs/:id/complete', requireModule('module_patrol'), requirePermission('patrol_route'))
@@ -829,6 +834,8 @@ app.get('/api/v1/media/*', async (c) => {
     const url = new URL(c.req.url);
     const fileKey = decodeURIComponent(url.pathname.replace('/api/v1/media/', ''));
 
+    // PHASE33_MAPS: this address needs no login, so saved reports and maps (and system files) are never served here
+    if (/^\/*(reports|_system)(\/|$)/i.test(fileKey)) return c.json({ error_code: 'NOT_FOUND', message: 'Image not found in storage.' }, 404);
     if (!fileKey || fileKey.includes('..') || fileKey.startsWith('/') || !/^[A-Za-z0-9_\-./]+$/.test(fileKey)) {
       return c.json({ error_code: 'BAD_REQUEST', message: 'Invalid file key.' }, 400);
     }
@@ -2697,7 +2704,8 @@ async function dispatchRouteCompletionReport(
   guardId: string,
   session: any,
   doneAt: string,
-  previewOnly = false // PHASE17_RC_PREVIEW: true = build the report and return it, send nothing, skip the send checks
+  previewOnly = false, // PHASE17_RC_PREVIEW: true = build the report and return it, send nothing, skip the send checks
+  tries = 1 // PHASE33_MAPS: which try this is (the 2-minute timer tries again)
 ): Promise<any> {
   try {
     const supabase = getSupabase(env);
@@ -2772,9 +2780,7 @@ async function dispatchRouteCompletionReport(
         .lte('reported_at', doneAt)
         .order('reported_at', { ascending: true }),
       // PHASE24_TRAIL: the guard's walked path for this route run
-      supabase.from('patrol_breadcrumbs').select('session_id, lat, lng, recorded_at')
-        .in('session_id', chainSessions.map((x: any) => String(x.id)))
-        .order('recorded_at', { ascending: true }).limit(3000),
+      loadRunCrumbs(supabase, chainSessions.map((x: any) => String(x.id)), 3).then((data) => ({ data }), () => ({ data: [] as any[] })),
     ]);
 
     const scans: any[] = scansRes.data || [];
@@ -2812,6 +2818,7 @@ async function dispatchRouteCompletionReport(
     const mail = await resolveMailGroups(supabase, tenantId, schedules.route_completion as MailRule, [...recipSet]);
     const recipients = mail.to;
     if (!previewOnly && recipients.length === 0) return;
+    if (!previewOnly) await putPending(env, tenantId, String(session.id), tries); // on the waiting list first, so a stopped worker never loses it
 
     // Reverse-geocode the route center coordinate via OpenStreetMap Nominatim so the report displays the real street/area name
     let areaAddress = '';
@@ -3042,22 +3049,14 @@ async function dispatchRouteCompletionReport(
 
     if (previewOnly) return { subject, html, filename, excelBase64 };
 
-    const res = await sendReportEmail(env, tenantId, mail, subject, html, {
+    const ready = await prepareReportMail(env, tenantId, subject, html, {
       filename,
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       contentBase64: excelBase64,
     });
-
-    await supabase.from('daily_report_log').insert({
-      tenant_id: tenantId,
-      guard_id: guardId,
-      shift_name: `Route Completed: ${roundName}`,
-      report_date: dateStr,
-      status: res.ok ? 'SENT' : 'FAILED',
-      error: res.error || null,
-      recipients: mailLogText(mail),
-      sent_at: res.ok ? new Date().toISOString() : null,
-    });
+    const saved: SavedRouteMail = { subject, html: ready.html, attachment: ready.attachment, mail, log: { guard_id: guardId, shift_name: `Route Completed: ${roundName} (${localHM(env, endMs)})`, report_date: dateStr } };
+    try { if (env.R2_BUCKET) await env.R2_BUCKET.put(routeMailKey(tenantId, String(session.id)), JSON.stringify(saved), { httpMetadata: { contentType: 'application/json' } }); } catch (e) { console.error('route report not saved', e); }
+    await sendSavedRouteMail(env, supabase, tenantId, String(session.id), saved, tries);
   } catch (err) {
     console.error('dispatchRouteCompletionReport error:', err);
   }
@@ -3379,91 +3378,6 @@ const durationText = (sec: number) => {
   const m = Math.max(0, Math.round(sec / 60));
   return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`;
 };
-
-async function buildShiftReport(supabase: any, env: Bindings, tenantName: string, guard: any, wStartMs: number, wEndMs: number, shiftName: string) {
-  const wStart = new Date(wStartMs).toISOString(), wEnd = new Date(wEndMs).toISOString();
-  const [sessRes, scanRes, incRes] = await Promise.all([
-    supabase.from('patrol_sessions').select('id, round_id, status, completed_route, start_time, end_time, ended_reason, ended_note, pause_reason, paused_seconds')
-      .eq('guard_id', guard.guard_id).lt('start_time', wEnd).or(`end_time.is.null,end_time.gte.${wStart}`).order('start_time'),
-    supabase.from('scans').select('checkpoint_id, scan_time').eq('guard_id', guard.guard_id).gte('scan_time', wStart).lt('scan_time', wEnd).order('scan_time').limit(1000),
-    supabase.from('incidents').select('case_number, title, priority, status, reported_at').eq('guard_id', guard.guard_id).gte('reported_at', wStart).lt('reported_at', wEnd).order('reported_at'),
-  ]);
-  const sessions: any[] = sessRes.data || [], scans: any[] = scanRes.data || [], incidents: any[] = incRes.data || [];
-
-  const roundIds = [...new Set(sessions.map((s) => s.round_id))];
-  const roundName = new Map<string, string>();
-  const cpsByRound = new Map<string, any[]>();
-  if (roundIds.length > 0) {
-    const [rr, cc] = await Promise.all([
-      supabase.from('rounds').select('id, name').in('id', roundIds),
-      supabase.from('checkpoints').select('checkpoint_id, round_id, name').in('round_id', roundIds).order('name'),
-    ]);
-    for (const r of rr.data || []) roundName.set(r.id, r.name);
-    for (const x of cc.data || []) cpsByRound.set(x.round_id, [...(cpsByRound.get(x.round_id) || []), x]);
-  }
-
-  const t = (iso: string) => localHM(env, new Date(iso).getTime());
-  let completedRuns = 0, endedEarly = 0;
-  const rows = sessions.map((s) => {
-    const cps = cpsByRound.get(s.round_id) || [];
-    const from = new Date(s.start_time).getTime();
-    const to = s.end_time ? new Date(s.end_time).getTime() : wEndMs;
-    const got = new Set(scans.filter((x) => { const m = new Date(x.scan_time).getTime(); return m >= from && m <= to; }).map((x) => x.checkpoint_id));
-    const done = cps.filter((x) => got.has(x.checkpoint_id));
-    const missed = cps.filter((x) => !got.has(x.checkpoint_id));
-    const active = s.end_time ? new Date(s.end_time).getTime() : wEndMs;
-    const worked = Math.max(0, (active - from) / 1000 - (s.paused_seconds || 0));
-
-    let status = 'Closed';
-    if (s.completed_route) { status = 'Completed'; completedRuns++; }
-    else if (s.status === 'ENDED_EARLY') { status = `Ended early · ${REASON_LABEL[s.ended_reason] || 'Other'}`; endedEarly++; }
-    else if (s.status === 'PAUSED') status = `Paused${s.pause_reason ? ' · ' + s.pause_reason : ''} (not resumed)`;
-    else if (s.status === 'ACTIVE' && !s.end_time) status = 'Still open at shift end';
-    return { name: roundName.get(s.round_id) || 'Route', start: t(s.start_time), end: s.end_time ? t(s.end_time) : '—', worked, status, done, total: cps.length, missed, note: s.ended_note };
-  });
-
-  const cell = 'padding:7px 9px;border:1px solid #e2e8f0;font-size:12px;vertical-align:top;';
-  const head = 'padding:7px 9px;border:1px solid #e2e8f0;background:#f1f5f9;font-size:11px;text-align:left;color:#475569;';
-  const tile = (n: any, l: string) => `<td style="padding:12px;border:1px solid #e2e8f0;text-align:center;"><div style="font-size:22px;font-weight:800;color:#0f172a;">${esc(n)}</div><div style="font-size:11px;color:#64748b;">${esc(l)}</div></td>`;
-
-  const subject = `[Rakshak] Shift report · ${guard.full_name} · ${shiftName} · ${localDate(env, wStartMs)}`;
-  const html = `
-  <div style="font-family:Arial,sans-serif;max-width:680px;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;">
-    <div style="background:#0f172a;color:#fff;padding:16px 20px;">
-      <h2 style="margin:0;font-size:17px;">Daily shift report</h2>
-      <p style="margin:4px 0 0;font-size:12px;color:#94a3b8;">${esc(tenantName)} · ${esc(shiftName)} shift (${localHM(env, wStartMs)}–${localHM(env, wEndMs)}) · ${localDate(env, wStartMs)}</p>
-    </div>
-    <div style="padding:18px 20px;color:#1e293b;font-size:13px;">
-      <p style="margin:0 0 12px;"><strong>${esc(guard.full_name)}</strong>${guard.phone ? ' · ' + esc(guard.phone) : ''}</p>
-      <table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><tr>
-        ${tile(completedRuns, 'Routes completed')}${tile(endedEarly, 'Ended early')}${tile(scans.length, 'Checkpoints scanned')}${tile(incidents.length, 'Incidents reported')}
-      </tr></table>
-      <h3 style="margin:0 0 6px;font-size:14px;">Routes</h3>
-      ${rows.length === 0 ? '<p style="color:#64748b;">No route was started in this shift.</p>' : `
-      <table style="width:100%;border-collapse:collapse;"><tr>
-        <th style="${head}">Route</th><th style="${head}">Time</th><th style="${head}">Worked</th><th style="${head}">Checkpoints</th><th style="${head}">Status</th></tr>
-        ${rows.map((r) => `<tr>
-          <td style="${cell}"><strong>${esc(r.name)}</strong></td>
-          <td style="${cell}">${esc(r.start)} – ${esc(r.end)}</td>
-          <td style="${cell}">${esc(durationText(r.worked))}</td>
-          <td style="${cell}">${r.done.length} of ${r.total}${r.missed.length ? `<div style="color:#b91c1c;font-size:11px;margin-top:3px;">Not scanned: ${esc(r.missed.map((m: any) => m.name).join(', '))}</div>` : ''}</td>
-          <td style="${cell}">${esc(r.status)}${r.note ? `<div style="color:#64748b;font-size:11px;margin-top:3px;">“${esc(r.note)}”</div>` : ''}</td></tr>`).join('')}
-      </table>`}
-      <h3 style="margin:18px 0 6px;font-size:14px;">Incidents</h3>
-      ${incidents.length === 0 ? '<p style="color:#64748b;">No incidents reported.</p>' : `
-      <table style="width:100%;border-collapse:collapse;"><tr>
-        <th style="${head}">Case</th><th style="${head}">Time</th><th style="${head}">Severity</th><th style="${head}">Summary</th><th style="${head}">Status</th></tr>
-        ${incidents.map((i) => `<tr>
-          <td style="${cell}">${i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '—'}</td>
-          <td style="${cell}">${esc(t(i.reported_at))}</td><td style="${cell}">${esc(i.priority)}</td>
-          <td style="${cell}">${esc(i.title)}</td><td style="${cell}">${esc(i.status)}</td></tr>`).join('')}
-      </table>`}
-      <p style="margin:18px 0 0;color:#94a3b8;font-size:11px;">Sent automatically by Rakshak after the shift ended.</p>
-    </div>
-  </div>`;
-
-  return { subject, html, hasActivity: sessions.length > 0 || scans.length > 0 || incidents.length > 0 };
-}
 
 async function reportRecipients(supabase: any, cfg: Record<string, string>, guard: any): Promise<string[]> {
   const out = new Set<string>();
@@ -3878,8 +3792,8 @@ async function resolveMailGroups(supabase: any, tenantId: string, rule: MailRule
   })
 }
 
-async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment) {
-  return sendTenantEmail(env, tenantId, m.to, subject, html, attachment, { cc: m.cc, bcc: m.bcc })
+async function sendTenantEmailTo(env: Bindings, tenantId: string, m: MailGroups, subject: string, html: string, attachment?: EmailAttachment, run?: ScheduledRun) {
+  return sendTenantEmail(env, tenantId, m.to, subject, html, attachment, { cc: m.cc, bcc: m.bcc }, run)
 }
 
 // PHASE14_REPORT_PDF: report mails = short message + PDF (+ the Excel that used to be attached). Falls back to the old HTML mail on any problem.
@@ -3978,11 +3892,12 @@ async function loadImageAssetFromR2OrUrl(
 async function collectReportBrandingAndPhotos(
   env: Bindings,
   supabase: any,
-  tenantId: string
+  tenantId: string,
+  run?: ScheduledRun
 ): Promise<PdfBrandingAssets> {
   // Bound HTTP fallbacks; R2 and map operations also consume platform resources.
   const fetchBudget = { remaining: 12 };
-  const { data: tenant } = await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle();
+  const tenant: any = run ? { logo_url: run.logoUrl } : (await supabase.from('tenants').select('logo_url').eq('id', tenantId).maybeSingle()).data;
   // PHASE30_LIGHT: small built-in logos (a logo saved for the organisation is still used)
 
   // Top-Left: Grasim Logo
@@ -4001,36 +3916,40 @@ async function collectReportBrandingAndPhotos(
   return { clientLogo, appLogo, spandanLogo };
 }
 
-async function buildServerReportPdf(env: Bindings, tenantId: string, html: string): Promise<string> {
-  const assets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId);
+// PHASE32_CALLS: what a scheduled run hands to the mail code, so nothing is loaded twice and the calls can be counted
+interface ScheduledRun { calls: RunCalls; cfg: Record<string, string>; logoUrl?: string | null }
+const MAP_TILE_LIMIT = 36, RUN_CALL_LIMIT = 50, CALLS_KEPT_FOR_MAIL = 5; // logo, token, send, log + 1 spare
+
+async function buildServerReportPdf(env: Bindings, tenantId: string, html: string, run?: ScheduledRun, savedMaps: Record<string, PdfMap> = {}): Promise<string> {
+  const assets = await collectReportBrandingAndPhotos(env, getSupabase(env), tenantId, run);
   html = stripReportEvidencePhotos(html);
-  const maps = await collectReportMaps(html);
+  // the mail and its log entry come first: maps may use up to 36 calls, but never the ones kept for the mail
+  const maps = await collectReportMaps(html, run ? Math.max(0, Math.min(MAP_TILE_LIMIT, RUN_CALL_LIMIT - CALLS_KEPT_FOR_MAIL - run.calls.n)) : MAP_TILE_LIMIT, savedMaps);
   return reportHtmlToPdfBase64(html, 'Rakshak Security Patrol', maps, assets);
 }
 
-async function sendReportEmail(
+/** The mail text + PDF (+ Excel) of a report. If the PDF cannot be built, the report itself is the mail text, as before. */
+async function prepareReportMail(
   env: Bindings,
   tenantId: string,
-  m: MailGroups,
   subject: string,
   html: string,
   attachment?: EmailAttachment,
-  prebuiltPdfBase64?: string,
-  prebuiltPdfFilename?: string
-) {
+  prebuiltPdfFilename?: string,
+  run?: ScheduledRun, // PHASE32_CALLS
+  savedMaps?: Record<string, PdfMap> // PHASE33_MAPS
+): Promise<{ html: string; attachment?: EmailAttachment }> {
   html = stripReportEvidencePhotos(html);
   try {
-    const cfg = await loadTenantConfig(getSupabase(env), tenantId);
-    if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') {
-      return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
-    }
+    const cfg = run?.cfg || await loadTenantConfig(getSupabase(env), tenantId);
+    if (String(cfg['REPORT_EMAIL_FORMAT'] || '').trim().toLowerCase() === 'html') return { html, attachment };
     const sum = reportMailSummary(html);
     const e = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const body = `<p>Hello,</p><p>${e(sum.title || subject)}${sum.sub ? '<br>' + e(sum.sub) : ''}</p>` +
       (sum.kpis.length ? `<p>${sum.kpis.map(e).join('<br>')}</p>` : '') +
       `<p>The full report is attached as a PDF${attachment ? ' (and as an Excel file)' : ''}.</p><p>Rakshak Security Patrol</p>`;
 
-    const pdfContentBase64 = await buildServerReportPdf(env, tenantId, html);
+    const pdfContentBase64 = await buildServerReportPdf(env, tenantId, html, run, savedMaps);
 
     const fname = subject.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'Rakshak_Report';
     const rawPdfName = prebuiltPdfFilename || (fname + '.pdf');
@@ -4052,10 +3971,31 @@ async function sendReportEmail(
       contentBase64: pdfContentBase64,
       ...(safeXlsxAttachment ? { also: [safeXlsxAttachment] } : {}),
     };
-    return await sendTenantEmailTo(env, tenantId, m, subject, body, pdf);
+    return { html: body, attachment: pdf };
   } catch (err) {
     console.error('report PDF failed, sending HTML mail instead:', err);
-    return sendTenantEmailTo(env, tenantId, m, subject, html, attachment);
+    return { html, attachment };
+  }
+}
+
+async function sendReportEmail(
+  env: Bindings,
+  tenantId: string,
+  m: MailGroups,
+  subject: string,
+  html: string,
+  attachment?: EmailAttachment,
+  prebuiltPdfBase64?: string,
+  prebuiltPdfFilename?: string,
+  run?: ScheduledRun, // PHASE32_CALLS
+  savedMaps?: Record<string, PdfMap> // PHASE33_MAPS
+) {
+  const ready = await prepareReportMail(env, tenantId, subject, html, attachment, prebuiltPdfFilename, run, savedMaps);
+  try {
+    return await sendTenantEmailTo(env, tenantId, m, subject, ready.html, ready.attachment, run);
+  } catch (err) {
+    console.error('report mail failed, sending it once more without the PDF:', err);
+    return sendTenantEmailTo(env, tenantId, m, subject, stripReportEvidencePhotos(html), attachment, run);
   }
 }
 
@@ -4066,10 +4006,11 @@ async function sendTenantEmail(
   subject: string,
   html: string,
   attachment?: EmailAttachment,
-  extra?: { cc?: string[]; bcc?: string[] }
+  extra?: { cc?: string[]; bcc?: string[] },
+  run?: ScheduledRun
 ): Promise<{ ok: boolean; error?: string }> {
-  const supabase = getSupabase(env);
-  const cfg = await loadTenantConfig(supabase, tenantId);
+  const supabase = getSupabase(env, run?.calls);
+  const cfg = run?.cfg || await loadTenantConfig(supabase, tenantId);
   if (resolveEmailProvider(cfg) === 'M365_GRAPH') {
     return sendViaMicrosoftGraph(cfg, {
       to: recipients,
@@ -4093,7 +4034,7 @@ async function sendTenantEmail(
       bcc: extra?.bcc,
     });
   }
-  const tokenResult = await getValidGmailAccessToken(supabase, cfg, `t:${tenantId}:`);
+  const tokenResult = await getValidGmailAccessToken(supabase, cfg, `t:${tenantId}:`, !run);
   if (!tokenResult.token) return { ok: false, error: tokenResult.error || 'Gmail is not connected for this industry.' };
   const fromHeaders = buildFromHeader(cfg['GMAIL_SENDER_NAME'], cfg['GMAIL_SENDER_EMAIL'] || cfg['MANAGER_EMAIL']);
 
@@ -4168,19 +4109,11 @@ async function guardsActiveBetween(supabase: any, tenantId: string, wStart: stri
 // =====================================================================
 type ReportCategory = 'route_completion' | 'individual' | 'shift' | 'daily' | 'weekly' | 'monthly' | 'incident';
 
-function buildSingleRouteSectionHtml(
-  routeIndex: number,
-  routeName: string,
-  checkpoints: any[],
-  scans: any[],
-  cpById: Map<string, any>,
-  guardById: Map<string, any>,
-  apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev',
-  guardOrder: string[] = [],
-  trails: { color: string; pts: { lat: number; lng: number }[] }[] = [] // PHASE24_TRAIL
-): string {
-  const qrPts: { lat: number; lng: number; id: string; name: string }[] = [];
-  const scanPts: { lat: number; lng: number; drift?: number; qrIdx: number; color: string }[] = [];
+interface MapPts { qrPts: { lat: number; lng: number; id: string; name: string }[]; scanPts: { lat: number; lng: number; drift?: number; qrIdx: number; color: string }[]; sortedScans: any[] }
+/** PHASE33_MAPS: the points of a route map: its QR points and where the guard stood at every scan (in time order). */
+function routeMapPoints(checkpoints: any[], scans: any[], colorOf: (scan: any) => string): MapPts {
+  const qrPts: MapPts['qrPts'] = [];
+  const scanPts: MapPts['scanPts'] = [];
 
   checkpoints.forEach((cp, idx) => {
     const lat = Number(cp.lat ?? cp.latitude);
@@ -4205,43 +4138,63 @@ function buildSingleRouteSectionHtml(
         lng,
         drift: sc.distance_meters != null ? Number(sc.distance_meters) : undefined,
         qrIdx: matchedIdx,
-        color: reportGuardColor(guardOrder, sc.guard_id),
+        color: colorOf(sc),
       });
     }
   });
+  return { qrPts, scanPts, sortedScans };
+}
 
+/** The address of the map picture (the web preview loads it, the PDF code draws from it). */
+function routeMapUrl(qrPts: MapPts['qrPts'], scanPts: MapPts['scanPts'], trails: { color: string; pts: { lat: number; lng: number }[] }[], maxPts = 30, apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev'): { url: string; centerLat: number; centerLng: number } {
   const allPts = [...qrPts, ...scanPts, ...trails.flatMap((t) => t.pts)];
+  const minLat = Math.min(...allPts.map((p) => p.lat));
+  const maxLat = Math.max(...allPts.map((p) => p.lat));
+  const minLng = Math.min(...allPts.map((p) => p.lng));
+  const maxLng = Math.max(...allPts.map((p) => p.lng));
+  const centerLat = (minLat + maxLat) / 2;
+  const centerLng = (minLng + maxLng) / 2;
+
+  const spanDeg = Math.max(maxLat - minLat, maxLng - minLng);
+  let zoom = 17;
+  if (spanDeg > 0.08) zoom = 12;
+  else if (spanDeg > 0.04) zoom = 13;
+  else if (spanDeg > 0.02) zoom = 14;
+  else if (spanDeg > 0.009) zoom = 15;
+  else if (spanDeg > 0.004) zoom = 16;
+
+  const qrParam = qrPts.slice(0, maxPts).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`).join(';');
+  const capParam = scanPts.slice(0, maxPts).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)},${Math.round(p.drift ?? 0)},${p.qrIdx},${p.color.replace('#', '')}`).join(';');
+  const trailParam = trails.length > 0 ? '&trail=' + encodeURIComponent(trails.map((t) => `${t.color.replace('#', '')}:${t.pts.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join(';')}`).join('|')) : '';
+  return { url: `${apiOrigin}/api/v1/public/route-map.svg?qr=${encodeURIComponent(qrParam)}&cap=${encodeURIComponent(capParam)}&z=${zoom}${trailParam}`, centerLat, centerLng };
+}
+
+function buildSingleRouteSectionHtml(
+  routeIndex: number,
+  routeName: string,
+  checkpoints: any[],
+  scans: any[],
+  cpById: Map<string, any>,
+  guardById: Map<string, any>,
+  apiOrigin = 'https://rakshak-api.spandangrasim.workers.dev',
+  guardOrder: string[] = [],
+  trails: { color: string; pts: { lat: number; lng: number }[] }[] = [], // PHASE24_TRAIL
+  opts?: { heading: string; caption: string; src?: string } // PHASE33_MAPS: map of ONE run (src = address of its saved map)
+): string {
+  const { qrPts, scanPts, sortedScans } = routeMapPoints(checkpoints, scans, (sc) => reportGuardColor(guardOrder, sc.guard_id));
   let mapImgHtml = '';
   let gmapsRouteUrl = 'https://www.google.com/maps';
 
-  if (allPts.length > 0) {
-    const minLat = Math.min(...allPts.map((p) => p.lat));
-    const maxLat = Math.max(...allPts.map((p) => p.lat));
-    const minLng = Math.min(...allPts.map((p) => p.lng));
-    const maxLng = Math.max(...allPts.map((p) => p.lng));
-    const centerLat = (minLat + maxLat) / 2;
-    const centerLng = (minLng + maxLng) / 2;
-
-    const spanDeg = Math.max(maxLat - minLat, maxLng - minLng);
-    let zoom = 17;
-    if (spanDeg > 0.08) zoom = 12;
-    else if (spanDeg > 0.04) zoom = 13;
-    else if (spanDeg > 0.02) zoom = 14;
-    else if (spanDeg > 0.009) zoom = 15;
-    else if (spanDeg > 0.004) zoom = 16;
-
-    const qrParam = qrPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`).join(';');
-    const capParam = scanPts.slice(0, 30).map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)},${Math.round(p.drift ?? 0)},${p.qrIdx},${p.color.replace('#', '')}`).join(';');
-    const trailParam = trails.length > 0 ? '&trail=' + encodeURIComponent(trails.map((t) => `${t.color.replace('#', '')}:${t.pts.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join(';')}`).join('|')) : '';
-    const compositeMapUrl = `${apiOrigin}/api/v1/public/route-map.svg?qr=${encodeURIComponent(qrParam)}&cap=${encodeURIComponent(capParam)}&z=${zoom}${trailParam}`;
-    gmapsRouteUrl = `https://www.google.com/maps/search/?api=1&query=${centerLat.toFixed(6)},${centerLng.toFixed(6)}`;
-    mapImgHtml = `<img src="${compositeMapUrl}" width="660" height="250" alt="Route Map - ${esc(routeName)}" style="width:100%;max-width:660px;height:auto;border-radius:8px;border:1px solid #cbd5e1;display:block;margin:0 auto;" />`;
+  if (qrPts.length + scanPts.length + trails.length > 0) {
+    const m = routeMapUrl(qrPts, scanPts, trails, opts ? 60 : 30, apiOrigin);
+    gmapsRouteUrl = `https://www.google.com/maps/search/?api=1&query=${m.centerLat.toFixed(6)},${m.centerLng.toFixed(6)}`;
+    mapImgHtml = `<img src="${opts?.src || m.url}" width="660" height="250" alt="Route Map - ${esc(routeName)}" style="width:100%;max-width:660px;height:auto;border-radius:8px;border:1px solid #cbd5e1;display:block;margin:0 auto;" />`;
   }
 
   // Build route-wise checkpoint photos (1. Guard Selfie + 2. Location Proof)
   const photoItems = sortedScans
     .filter((s) => s.selfie_url || s.location_photo_url || s.photo_url)
-    .slice(0, 12)
+    .slice(0, opts ? 4 : 12)
     .map((s, idx) => {
       const cp = cpById.get(String(s.checkpoint_id));
       const g = guardById.get(String(s.guard_id));
@@ -4278,8 +4231,8 @@ function buildSingleRouteSectionHtml(
   ` : '<p style="font-size:11px;color:#64748b;">No checkpoint photos captured for this route in the selected window.</p>';
 
   return `
-    <h3 style="margin:18px 0 8px;font-size:13px;color:#0f172a;">Route #${routeIndex}: ${esc(routeName)} — GPS Map &amp; Checkpoint Visual Proofs</h3>
-    <p style="margin:0 0 8px;font-size:11px;color:#475569;">Expected Checkpoints: ${qrPts.length}  |  Guard Captures: ${scanPts.length}  |  <a href="${gmapsRouteUrl}" target="_blank">Open Pins in Google Maps</a>${trails.length > 0 ? '  |  Line = path walked by the guard (green dot = start, red dot = end)' + (trails.some((t) => t.color === 'gap') ? ', dotted = no GPS signal for more than 5 minutes' : '') : ''}</p>
+    <h3 style="margin:18px 0 8px;font-size:13px;color:#0f172a;">${opts ? esc(opts.heading) : `Route #${routeIndex}: ${esc(routeName)} — GPS Map &amp; Checkpoint Visual Proofs`}</h3>
+    <p style="margin:0 0 8px;font-size:11px;color:#475569;">${opts ? esc(opts.caption) : `Expected Checkpoints: ${qrPts.length}  |  Guard Captures: ${scanPts.length}`}  |  <a href="${gmapsRouteUrl}" target="_blank">Open Pins in Google Maps</a>${!opts && trails.length > 0 ? '  |  Line = path walked by the guard (green dot = start, red dot = end)' + (trails.some((t) => t.color === 'gap') ? ', dotted = no GPS signal for more than 5 minutes' : '') : ''}</p>
     ${mapImgHtml}
     ${htmlPhotoCards}
   `;
@@ -4415,8 +4368,9 @@ async function generateTypedReport(
       .in('status', ['ACTIVE', 'PAUSED', 'COMPLETED', 'ENDED', 'ENDED_EARLY'])
       .gte('start_time', startISO).lte('start_time', endISO)
       .order('start_time', { ascending: false }).limit(2000),
-    supabase.from('scans').select('*')
-      .eq('tenant_id', tenantId).gte('scan_time', startISO).lte('scan_time', endISO).order('scan_time', { ascending: false }).limit(3000),
+    loadAllRows((a, b) => supabase.from('scans').select('*')
+      .eq('tenant_id', tenantId).gte('scan_time', startISO).lte('scan_time', endISO).order('scan_time', { ascending: false }).order('checkpoint_id').range(a, b), 10)
+      .then((data) => ({ data, error: null as any }), (error) => ({ data: null as any, error })), // PHASE33_MAPS: more than 1000 scans were cut off before
     skipIncidents ? Promise.resolve({ data: [] } as any) : supabase.from('incidents').select('*')
       .eq('tenant_id', tenantId).gte('reported_at', startISO).lte('reported_at', endISO).order('reported_at', { ascending: false }).limit(1000), // PHASE23_CUTOFF: lte = last millisecond included
     reportType === 'incident' ? supabase.from('plants').select('id, name, plant_code').eq('tenant_id', tenantId) : Promise.resolve({ data: [] } as any),
@@ -4485,7 +4439,12 @@ async function generateTypedReport(
   }).filter((gs) => filterGuardId ? gs.guardId === String(filterGuardId) : (gs.runsTotal > 0 || gs.scansTotal > 0 || gs.incidentsCount > 0));
 
   // Build separate Route Maps & Checkpoint Photos in exact sequence of routes in Shift & Patrol Execution Summary
-  const routeSectionsHtml = buildStaticRouteMapSvg(checkpoints, scans, rounds, sessions, cpById, guardById);
+  // PHASE33_MAPS: Daily = one map per run (built below); Weekly / Monthly = tables only; the other reports as before
+  const runMapsReport = reportType === 'daily' || reportType === 'individual';
+  const savedMaps: Record<string, PdfMap> = {};
+  let routeSectionsHtml = runMapsReport ? '' : reportType === 'weekly' || reportType === 'monthly'
+    ? '<p style="font-size:11px;color:#64748b;">Route maps are in the Daily Consolidated Report.</p>'
+    : buildStaticRouteMapSvg(checkpoints, scans, rounds, sessions, cpById, guardById);
 
   // Build Incident Evidence Photos block for incidents listed in Incidents & Exceptions Reported table
   const incidentPhotoItems = incidents
@@ -4632,6 +4591,35 @@ async function generateTypedReport(
       }
       summaryHtml += `<h3 style="font-size:14px;color:#23399d;">${3 + ri + (chainUnits.length > 0 ? 1 : 0)}. Route-wise Scan Status: ${esc(rName)}</h3><table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><thead><tr>${['#', 'Checkpoint', 'Verified', 'Scan time', 'Scanned by', 'Drift'].map(th).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
     });
+    // PHASE33_MAPS: one map per run. Finished runs use their saved map; only a run without a usable saved map is drawn new.
+    const numbered = routeIds.flatMap((rid) => { const l = runs.filter((r: any) => String(r.run.round_id) === rid); return l.map((r: any, i: number) => ({ r, no: i + 1, of: l.length, route: roundById.get(rid)?.name || 'Patrol Route' })); });
+    const allMapped = numbered.filter((x) => x.r.scans.length > 0);
+    const mapped = allMapped.slice(0, MAX_RUN_MAPS);
+    const colorOfRun = (x: any) => reportGuardColor(guardOrder, x.r.run.guard_id);
+    const savedOf = await loadSavedRunMaps(env, tenantId, mapped.map((x) => ({ id: String(x.r.run.id), round: String(x.r.run.round_id), guard: String(x.r.run.guard_id), scans: x.r.scans.length, color: colorOfRun(x) })));
+    const toBuild = mapped.filter((x) => !savedOf.has(String(x.r.run.id)));
+    let crumbs: any[] = [];
+    try { crumbs = await loadRunCrumbs(supabase, toBuild.map((x) => String(x.r.run.id)), 3); } catch (e) { console.error('walked line not loaded', e); }
+    routeSectionsHtml = mapped.map((x) => {
+      const run = x.r.run, sm = savedOf.get(String(run.id)), startMs = Date.parse(run.start_time);
+      if (sm) savedMaps[sm.src] = sm.map;
+      const note = String(run.ended_note || '').trim();
+      const state = run.completed_route || run.status === 'COMPLETED' ? 'Completed' : /^Handed over to /.test(note) ? note
+        : run.status === 'ENDED_EARLY' ? `Ended early: ${REASON_LABEL[run.ended_reason] || 'Other'}` : run.status === 'PAUSED' ? 'Paused' : run.end_time ? 'Closed' : 'In progress';
+      const stops = new Set(x.r.scans.map((sc: any) => String(sc.checkpoint_id))).size;
+      const trails = sm ? [] : trailOfRun(crumbs, String(run.id), colorOfRun(x));
+      return buildSingleRouteSectionHtml(0, x.route, x.r.cps, x.r.scans, cpById, guardById, undefined, guardOrder, trails, {
+        heading: `${x.route}: run ${x.no} of ${x.of} - ${gName(run.guard_id)}`,
+        caption: `${dayHM(startMs, Date.parse(startISO))} - ${run.end_time ? dayHM(Date.parse(run.end_time), Date.parse(startISO)) : 'open'}  |  ${stops} of ${x.r.expected.size} stops  |  ${state}`,
+        src: sm?.src,
+      });
+    }).join('\n');
+    if (mapped.length > 0) routeSectionsHtml = `<p style="font-size:11px;color:#475569;">Maps: one map per run, in the colour of the guard. The line is the path the guard walked (green dot = start, red dot = end); dotted = no GPS signal for more than 5 minutes.</p>` + routeSectionsHtml;
+    if (allMapped.length > mapped.length) routeSectionsHtml += `<p style="font-size:11px;color:#64748b;">Maps of the first ${mapped.length} runs are shown (${allMapped.length} runs had scans). All runs are in the table above.</p>`;
+    const noScan = numbered.filter((x) => x.r.scans.length === 0).map((x) => `${x.route} (${gName(x.r.run.guard_id)}, ${dayHM(Date.parse(x.r.run.start_time), Date.parse(startISO))})`);
+    const notStarted = rounds.filter((r: any) => !routeIds.includes(String(r.id))).map((r: any) => String(r.name));
+    if (noScan.length > 0) routeSectionsHtml += `<p style="font-size:12px;color:#475569;">Started without any scan, so no map: ${esc(noScan.join('; '))}</p>`;
+    if (notStarted.length > 0) routeSectionsHtml += `<p style="font-size:12px;color:#475569;">Not started in this period: ${esc(notStarted.join(', '))}</p>`;
     summaryTables.push({ title: 'Route-wise Scan Status', headers: ['Route', 'Checkpoint', 'Verified', 'Scan Time (UTC)', 'Scanned By', 'Drift (m)'], rows: flat });
   }
 
@@ -4908,57 +4896,380 @@ async function generateTypedReport(
     })),
   };
 
-  return { subject, html, excelBase64, filename, reportData, counts: { guards: guardStats.length, scans: scans.length, incidents: incidents.length } };
+  return { subject, html, excelBase64, filename, savedMaps, reportData, counts: { guards: guardStats.length, scans: scans.length, incidents: incidents.length } };
 }
 
 // PHASE22_SCHED: returns true when it started building a report, so the scheduler can skip housekeeping on that run
-async function runDailyReports(env: Bindings): Promise<boolean> {
-  const supabase = getSupabase(env);
-  const { data: tenants } = await supabase.from('tenants').select('id, name, features, status');
+// =====================================================================
+// PHASE33_MAPS: finished route maps are kept for a short time (private storage folder reports/, deleted by a storage rule after 2 days)
+//   reports/maps/<organisation>/<run id>     one finished map per run (one guard), written by the 2-minute timer after the run ended
+//   reports/routes/<organisation>/<run id>   the Route Completed mail (PDF + Excel) as it was built
+//   reports/pending/<organisation>/<run id>  a Route Completed mail that is not sent yet (removed when it is sent)
+// Nothing here deletes scans, photos, GPS points or any other data.
+// =====================================================================
+const SAVED_MAP_COLOR = '#2563eb'; // stored colour; every report repaints the map in the guard's colour of that report
+const MAX_RUN_MAPS = 60;
+const mapKey = (tenantId: string, runId: string) => `reports/maps/${tenantId}/${runId}`;
+
+function scanBelongsToRun(scan: any, run: any, cpIds: Set<string>, nowMs: number): boolean {
+  if (String(run.guard_id) !== String(scan.guard_id) || !cpIds.has(String(scan.checkpoint_id))) return false;
+  if (scan.session_id) return String(scan.session_id) === String(run.id);
+  const t = Date.parse(scan.scan_time);
+  return t >= Date.parse(run.start_time) - 120000 && t <= (run.end_time ? Date.parse(run.end_time) : nowMs);
+}
+
+async function loadRunCrumbs(supabase: any, runIds: string[], maxPages: number): Promise<any[]> {
+  if (runIds.length === 0) return [];
+  return loadAllRows((a, b) => supabase.from('patrol_breadcrumbs').select('session_id, lat, lng, recorded_at')
+    .in('session_id', runIds).order('recorded_at', { ascending: true }).range(a, b), maxPages);
+}
+
+function trailOfRun(crumbs: any[], runId: string, color: string): { color: string; pts: { lat: number; lng: number }[] }[] {
+  const rows = crumbs.filter((b: any) => String(b.session_id) === String(runId) && Number(b.lat) && Number(b.lng));
+  const out: { color: string; pts: { lat: number; lng: number }[] }[] = [];
+  const split = splitTrailRows(rows, 150);
+  for (const sg of split.segs) if (sg.length > 1) out.push({ color, pts: sg });
+  for (const g of split.gaps.slice(0, 10)) out.push({ color: 'gap', pts: [g.a, g.b] });
+  return out;
+}
+
+/** Saved maps of these runs. A map is used only when route, guard and number of scans still match the database. */
+async function loadSavedRunMaps(env: Bindings, tenantId: string, wanted: { id: string; round: string; guard: string; scans: number; color: string }[]): Promise<Map<string, { map: PdfMap; src: string }>> {
+  const out = new Map<string, { map: PdfMap; src: string }>();
+  if (!env.R2_BUCKET) return out;
+  const tiles = new Map<string, Uint8Array>(); // the same satellite picture is kept once
+  for (let i = 0; i < wanted.length; i += 5) {
+    await Promise.all(wanted.slice(i, i + 5).map(async (w) => {
+      try {
+        const obj = await env.R2_BUCKET.get(mapKey(tenantId, w.id));
+        if (!obj) return;
+        const m = obj.customMetadata || {};
+        if (m.round !== w.round || m.guard !== w.guard || Number(m.scans) !== w.scans) return;
+        const dec = decodeSavedMap(new Uint8Array(await obj.arrayBuffer()), w.color, tiles);
+        if (dec) out.set(w.id, dec);
+      } catch (e) { console.error('saved map not readable', w.id, e); }
+    }));
+  }
+  return out;
+}
+
+/** 2-minute timer: saves the map of runs that ended and have none yet, and renews it when late scans arrived. */
+async function saveEndedRunMaps(env: Bindings, supabase: any, tenantId: string, run: ScheduledRun, nowMs: number): Promise<void> {
+  if (!env.R2_BUCKET) return;
+  const { data: ended, error } = await supabase.from('patrol_sessions').select('id, guard_id, round_id, start_time, end_time')
+    .eq('tenant_id', tenantId).gte('end_time', new Date(nowMs - 26 * 3600000).toISOString()).order('end_time').limit(1000);
+  if (error || !ended || ended.length === 0) return;
+
+  const have = new Map<string, number>();
+  let cursor: string | undefined;
+  for (let p = 0; p < 5; p++) {
+    const l: any = await env.R2_BUCKET.list({ prefix: mapKey(tenantId, ''), include: ['customMetadata'], cursor } as any);
+    for (const o of l.objects) have.set(String(o.key).split('/').pop() as string, Number(o.customMetadata?.scans) || 0);
+    if (!l.truncated) break;
+    cursor = l.cursor;
+  }
+  const cpRows = async (rounds: string[]) => loadAllRows((a, b) => supabase.from('checkpoints').select('checkpoint_id, round_id, name, lat, lng, sequence_order')
+    .eq('tenant_id', tenantId).in('round_id', rounds).order('sequence_order', { ascending: true }).order('checkpoint_id').range(a, b), 3);
+  const scanRows = async (runs: any[]) => loadAllRows((a, b) => supabase.from('scans').select('*').eq('tenant_id', tenantId)
+    .in('guard_id', [...new Set(runs.map((s) => String(s.guard_id)))])
+    .gte('scan_time', new Date(Math.min(...runs.map((s) => Date.parse(s.start_time))) - 120000).toISOString())
+    .lte('scan_time', new Date(Math.max(...runs.map((s) => Date.parse(s.end_time)))).toISOString()).order('scan_time').order('checkpoint_id').range(a, b));
+  const group = (cps: any[], rid: string) => cps.filter((c) => String(c.round_id) === String(rid));
+  const idsOf = (cps: any[]) => new Set<string>(cps.map((c) => String(c.checkpoint_id)));
+
+  let todo = ended.filter((s: any) => !have.has(String(s.id)));
+  if (todo.length === 0) {
+    // every half hour: did a phone without signal send more scans after the map was saved?
+    if (Math.floor(nowMs / 120000) % 15 !== 0) return;
+    const [cps, scans] = await Promise.all([cpRows([...new Set<string>(ended.map((s: any) => String(s.round_id)))]), scanRows(ended)]);
+    todo = ended.filter((s: any) => { const ids = idsOf(group(cps, s.round_id)); return scans.filter((x) => scanBelongsToRun(x, s, ids, nowMs)).length > (have.get(String(s.id)) || 0); });
+    if (todo.length === 0) return;
+  }
+  // a few runs at a time; the start moves on, so one map that cannot be made never blocks the others
+  const from = todo.length > 4 ? (Math.floor(nowMs / 120000) * 4) % todo.length : 0;
+  const batch = [...todo.slice(from), ...todo.slice(0, from)].slice(0, 4);
+  const [cps, scans] = await Promise.all([cpRows([...new Set<string>(batch.map((s: any) => String(s.round_id)))]), scanRows(batch)]);
+  const ctx = { cache: new Map<string, Promise<Uint8Array | null>>(), left: 0, mapsLeft: 1 };
+  let usedTiles = 0;
+  for (const s of batch) {
+    const rCps = group(cps, s.round_id), ids = idsOf(rCps);
+    const mine = scans.filter((x) => scanBelongsToRun(x, s, ids, nowMs));
+    const meta = { scans: String(mine.length), round: String(s.round_id), guard: String(s.guard_id) };
+    if (mine.length === 0) { await env.R2_BUCKET.put(mapKey(tenantId, s.id), new Uint8Array(0), { customMetadata: meta }); continue; } // no scans = no map
+    const room = RUN_CALL_LIMIT - 3 - run.calls.n - usedTiles - 2; // 2 = GPS points of this run
+    if (room < 12) break;
+    const crumbs = await loadRunCrumbs(supabase, [String(s.id)], 2);
+    const p = routeMapPoints(rCps, mine, () => SAVED_MAP_COLOR);
+    if (p.qrPts.length + p.scanPts.length === 0) { await env.R2_BUCKET.put(mapKey(tenantId, s.id), new Uint8Array(0), { customMetadata: { ...meta } }); continue; }
+    const src = routeMapUrl(p.qrPts, p.scanPts, trailOfRun(crumbs, s.id, SAVED_MAP_COLOR), 60).url;
+    ctx.left = room; ctx.mapsLeft = 1;
+    const map = await loadRouteMapSpec(src, false, ctx);
+    usedTiles += room - ctx.left;
+    if (!map || map.tiles.length === 0) continue; // no satellite picture right now: tried again in a later run
+    await env.R2_BUCKET.put(mapKey(tenantId, s.id), encodeSavedMap(map, src), { customMetadata: meta, httpMetadata: { contentType: 'application/octet-stream' } });
+  }
+}
+
+// ---- Route Completed mails: saved, tried again, downloadable
+interface SavedRouteMail { subject: string; html: string; attachment?: EmailAttachment; mail: MailGroups; log: { guard_id: string; shift_name: string; report_date: string } }
+const routeMailKey = (tenantId: string, runId: string) => `reports/routes/${tenantId}/${runId}`;
+const pendingKey = (tenantId: string, runId: string) => `reports/pending/${tenantId}/${runId}`;
+const ROUTE_MAIL_TRIES = 6;
+
+async function putPending(env: Bindings, tenantId: string, runId: string, tries: number, error = ''): Promise<void> {
+  try { if (env.R2_BUCKET) await env.R2_BUCKET.put(pendingKey(tenantId, runId), JSON.stringify({ tries, last: Date.now(), error: error.slice(0, 300) })); } catch (e) { console.error('waiting list not written', e); }
+}
+
+async function logRouteMail(supabase: any, tenantId: string, s: SavedRouteMail, ok: boolean, tries: number, error: string, final: boolean): Promise<void> {
+  const key = { tenant_id: tenantId, ...s.log };
+  const row = ok ? { status: 'SENT', error: null, recipients: mailLogText(s.mail), sent_at: new Date().toISOString() }
+    : { status: final ? 'FAILED' : 'PENDING', error: final ? `Not sent after ${tries} tries. ${error}` : `attempt ${tries} failed, will be tried again: ${error}`, recipients: mailLogText(s.mail), sent_at: null };
+  const { data: upd } = await supabase.from('daily_report_log').update(row).match(key).select('guard_id');
+  if (!upd || upd.length === 0) await supabase.from('daily_report_log').insert({ ...key, ...row });
+}
+
+async function sendSavedRouteMail(env: Bindings, supabase: any, tenantId: string, runId: string, s: SavedRouteMail, tries: number, run?: ScheduledRun): Promise<{ ok: boolean; error?: string }> {
+  let res: { ok: boolean; error?: string };
+  try { res = await sendTenantEmailTo(env, tenantId, s.mail, s.subject, s.html, s.attachment, run); } catch (e: any) { res = { ok: false, error: String(e?.message || e) }; }
+  const final = !res.ok && tries >= ROUTE_MAIL_TRIES;
+  if (res.ok || final) { try { await env.R2_BUCKET?.delete(pendingKey(tenantId, runId)); } catch (e) { console.error('waiting list', e); } }
+  else await putPending(env, tenantId, runId, tries, res.error || '');
+  await logRouteMail(supabase, tenantId, s, res.ok, tries, res.error || 'mail not sent', final);
+  return res;
+}
+
+/** 2-minute timer: sends ONE waiting Route Completed mail. true = something was tried in this run. */
+async function retryRouteMail(env: Bindings, supabase: any, tenantId: string, run: ScheduledRun, nowMs: number): Promise<boolean> {
+  if (!env.R2_BUCKET) return false;
+  const l = await env.R2_BUCKET.list({ prefix: pendingKey(tenantId, ''), limit: 50 });
+  for (const o of l.objects) {
+    const obj = await env.R2_BUCKET.get(o.key);
+    if (!obj) continue;
+    const p: any = await obj.json().catch(() => null);
+    const runId = o.key.split('/').pop() as string;
+    const tries = Number(p?.tries) || 1;
+    if (nowMs - (Number(p?.last) || 0) < 3 * MIN_MS) continue; // may still be on its way
+    const saved = await env.R2_BUCKET.get(routeMailKey(tenantId, runId));
+    if (tries >= ROUTE_MAIL_TRIES) { // stopped on every try
+      await env.R2_BUCKET.delete(o.key);
+      if (saved) await logRouteMail(supabase, tenantId, await saved.json() as SavedRouteMail, false, tries, String(p?.error || 'the worker was stopped'), true);
+      else console.error('Route Completed mail given up', runId);
+      continue;
+    }
+    await putPending(env, tenantId, runId, tries + 1, String(p?.error || ''));
+    if (saved) { await sendSavedRouteMail(env, supabase, tenantId, runId, await saved.json() as SavedRouteMail, tries + 1, run); return true; }
+    const { data: s } = await supabase.from('patrol_sessions').select('*').eq('tenant_id', tenantId).eq('id', runId).maybeSingle();
+    if (!s || !s.end_time) { await env.R2_BUCKET.delete(o.key); continue; }
+    await dispatchRouteCompletionReport(env, tenantId, String(s.guard_id), s, String(s.end_time), false, tries + 1);
+    return true;
+  }
+  return false;
+}
+
+async function findCompletedRun(supabase: any, env: Bindings, tenantId: string, q: { run_id?: string; round_id?: string; guard_id?: string; at?: string; route?: string; date?: string; hm?: string }): Promise<any | null> {
+  let sq = supabase.from('patrol_sessions').select('*').eq('tenant_id', tenantId).eq('status', 'COMPLETED');
+  if (q.run_id) { const { data } = await sq.eq('id', q.run_id).maybeSingle(); return data || null; }
+  if (q.guard_id) sq = sq.eq('guard_id', q.guard_id);
+  if (q.round_id && q.at && Number.isFinite(Date.parse(q.at))) {
+    const at = Date.parse(q.at);
+    const { data } = await sq.eq('round_id', q.round_id).gte('end_time', new Date(at - 2 * MIN_MS).toISOString()).lte('end_time', new Date(at + 60 * MIN_MS).toISOString()).order('end_time').limit(1);
+    return data?.[0] || null;
+  }
+  if (q.date && Number.isFinite(Date.parse(q.date + 'T00:00:00Z'))) {
+    const d0 = Date.parse(q.date + 'T00:00:00Z') - siteOffsetMinutes(env) * MIN_MS;
+    const [{ data }, { data: rounds }] = await Promise.all([
+      sq.gte('end_time', new Date(d0).toISOString()).lt('end_time', new Date(d0 + 86400000).toISOString()).order('end_time', { ascending: false }).limit(100),
+      supabase.from('rounds').select('id, name').eq('tenant_id', tenantId),
+    ]);
+    const nameOf = new Map((rounds || []).map((r: any) => [String(r.id), String(r.name)]));
+    return (data || []).find((s: any) => nameOf.get(String(s.round_id)) === q.route && (!q.hm || localHM(env, Date.parse(s.end_time)) === q.hm)) || null;
+  }
+  return null;
+}
+
+app.get('/api/v1/daily-reports/route-report', async (c) => {
+  try {
+    const tenantId = reportTenant(c);
+    if (!tenantId) return c.json({ success: false, message: 'tenant_id is required.' }, 400);
+    const supabase = getSupabase(c.env);
+    const s = await findCompletedRun(supabase, c.env, tenantId, { run_id: c.req.query('run_id') || undefined, round_id: c.req.query('round_id') || undefined, guard_id: c.req.query('guard_id') || undefined, at: c.req.query('at') || undefined });
+    if (!s) return c.json({ success: false, message: 'No completed route found for this row.' }, 404);
+    const obj = c.env.R2_BUCKET ? await c.env.R2_BUCKET.get(routeMailKey(tenantId, String(s.id))) : null;
+    if (obj) {
+      const m = await obj.json().catch(() => null) as SavedRouteMail | null;
+      if (m?.attachment?.contentType === 'application/pdf') return c.json({ success: true, saved: true, filename: m.attachment.filename, pdfBase64: m.attachment.contentBase64 });
+    }
+    const rc: any = await dispatchRouteCompletionReport(c.env, tenantId, String(s.guard_id), s, String(s.end_time), true);
+    if (!rc) return c.json({ success: false, message: 'Could not build the report for this route.' }, 500);
+    return c.json({ success: true, saved: false, filename: String(rc.filename).replace(/\.xlsx$/i, '.pdf'), pdfBase64: await buildServerReportPdf(c.env, tenantId, rc.html) });
+  } catch (error) {
+    return c.json({ success: false, message: errMsg(error) }, 500);
+  }
+});
+
+// =====================================================================
+// PHASE32_SHIFT: ONE report per shift with every guard who worked in it (was: one mail per guard)
+// =====================================================================
+async function loadAllRows(make: (from: number, to: number) => any, maxPages = 6): Promise<any[]> {
+  const out: any[] = [];
+  for (let p = 0; p < maxPages; p++) { // the database returns at most 1000 rows per call
+    const { data, error } = await make(p * 1000, p * 1000 + 999);
+    if (error) throw new Error(`Unable to load shift data: ${error.message || error}`);
+    out.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  return out;
+}
+
+async function buildCombinedShiftReport(supabase: any, env: Bindings, tenantId: string, tenantName: string, shiftName: string, startMs: number, endMs: number) {
+  const s0 = new Date(startMs).toISOString(), e0 = new Date(endMs).toISOString();
+  const [sessions, scans, incidents] = await Promise.all([
+    loadAllRows((a, b) => supabase.from('patrol_sessions').select('id, guard_id, round_id, status, completed_route, start_time, end_time, ended_reason, ended_note, pause_reason, paused_seconds')
+      .eq('tenant_id', tenantId).lt('start_time', e0).or(`end_time.is.null,end_time.gte.${s0}`).order('start_time').order('id').range(a, b), 2),
+    loadAllRows((a, b) => supabase.from('scans').select('guard_id, checkpoint_id, scan_time')
+      .eq('tenant_id', tenantId).gte('scan_time', s0).lt('scan_time', e0).order('scan_time').order('checkpoint_id').range(a, b)),
+    loadAllRows((a, b) => supabase.from('incidents').select('guard_id, case_number, title, priority, status, reported_at')
+      .eq('tenant_id', tenantId).gte('reported_at', s0).lt('reported_at', e0).order('reported_at').order('case_number').range(a, b), 1),
+  ]);
+  const ids = new Set<string>([...sessions, ...scans, ...incidents].map((x: any) => String(x.guard_id || '')).filter(Boolean));
+  if (ids.size === 0) return null;
+  const [guardsRes, roundsRes, cpsAll] = await Promise.all([
+    supabase.from('guards').select('*').eq('tenant_id', tenantId),
+    supabase.from('rounds').select('id, name').eq('tenant_id', tenantId),
+    loadAllRows((a, b) => supabase.from('checkpoints').select('checkpoint_id, round_id, name').eq('tenant_id', tenantId).order('name').order('checkpoint_id').range(a, b), 3),
+  ]);
+  if (guardsRes.error || roundsRes.error) throw new Error('Unable to load guards or routes');
+  const allGuards: any[] = guardsRes.data || [];
+  const roundName = new Map<string, string>((roundsRes.data || []).map((r: any) => [String(r.id), String(r.name)]));
+  const group = (rows: any[], key: string) => { const m = new Map<string, any[]>(); for (const r of rows) { const k = String(r[key] || ''); const l = m.get(k); if (l) l.push(r); else m.set(k, [r]); } return m; };
+  const cpsOf = group(cpsAll, 'round_id'), sesOf = group(sessions, 'guard_id'), scanOf = group(scans, 'guard_id'), incOf = group(incidents, 'guard_id');
+  const worked = allGuards.filter((g) => ids.has(String(g.guard_id))).sort((a, b) => String(a.full_name || '').localeCompare(String(b.full_name || '')));
+  if (worked.length === 0) return null;
+
+  const hm = (iso: string) => localHM(env, Date.parse(iso));
+  const perGuard = worked.map((g) => {
+    const gid = String(g.guard_id), myScans = scanOf.get(gid) || [], inc = incOf.get(gid) || [];
+    const runs = (sesOf.get(gid) || []).map((s) => {
+      const from = Date.parse(s.start_time), to = s.end_time ? Date.parse(s.end_time) : Date.now();
+      const cps = cpsOf.get(String(s.round_id)) || [];
+      const got = new Set(myScans.filter((x) => { const t = Date.parse(x.scan_time); return t >= from && t <= to; }).map((x) => String(x.checkpoint_id)));
+      const missed = cps.filter((c) => !got.has(String(c.checkpoint_id)));
+      const crosses = from < startMs || !s.end_time || to >= endMs; // part of this run belongs to another shift
+      const completed = !!s.completed_route || s.status === 'COMPLETED';
+      const note = String(s.ended_note || '').trim();
+      const handed = !completed && /^Handed over to /.test(note);
+      const early = !completed && !handed && s.status === 'ENDED_EARLY';
+      const status = completed ? 'Completed' : handed ? note : early ? `Ended early: ${REASON_LABEL[s.ended_reason] || 'Other'}`
+        : s.status === 'PAUSED' ? 'Paused' : s.end_time ? 'Closed' : 'Still open';
+      return { name: roundName.get(String(s.round_id)) || 'Route', time: `${hm(s.start_time)} - ${s.end_time ? hm(s.end_time) : 'open'}`,
+        done: cps.length - missed.length, total: cps.length, missed: completed || crosses || handed ? [] : missed.map((c) => String(c.name)),
+        status: status + (note && !handed ? ` (${note})` : ''), crosses, completed, early };
+    });
+    return { g, runs, inc, scans: myScans.length, completed: runs.filter((r) => r.completed).length, early: runs.filter((r) => r.early).length };
+  });
+  const sum = (f: (x: any) => number) => perGuard.reduce((n, x) => n + f(x), 0);
+  const th = 'padding:7px 9px;border:1px solid #e2e8f0;background:#f1f5f9;font-size:11px;text-align:left;color:#475569;';
+  const td = 'padding:7px 9px;border:1px solid #e2e8f0;font-size:12px;vertical-align:top;';
+  const kpi = (n: number, l: string) => `<td style="padding:12px;background:#f8fafc;border:1px solid #e2e8f0;text-align:center;width:25%;"><div style="font-size:10px;color:#64748b;font-weight:700;">${l}</div><div style="font-size:22px;font-weight:800;color:#0f172a;">${n}</div></td>`;
+  const table = (heads: string[], rows: string[][]) => `<table style="width:100%;border-collapse:collapse;"><thead><tr>${heads.map((h) => `<th style="${th}">${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td style="${td}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+  const dateText = localDate(env, startMs), period = `${dateText} ${localHM(env, startMs)} to ${localDate(env, endMs) === dateText ? '' : localDate(env, endMs) + ' '}${localHM(env, endMs)}`;
+  const subject = `[${tenantName}] Shift Report · ${shiftName} · ${dateText}`;
+  const html = `
+  <div style="font-family:Arial,sans-serif;max-width:780px;margin:0 auto;">
+    <div style="background:#0f172a;color:#fff;padding:18px 22px;"><h2 style="margin:0;font-size:20px;">Shift Report: ${esc(shiftName)}</h2>
+      <p style="margin:4px 0 0;font-size:12px;color:#94a3b8;">Site: ${esc(tenantName)} | Period: ${esc(period)}</p></div>
+    <div style="padding:18px 22px;">
+      <table style="width:100%;border-collapse:collapse;margin-bottom:16px;"><tr>${kpi(worked.length, 'Guards worked')}${kpi(sum((x) => x.completed), 'Routes completed')}${kpi(scans.length, 'Stops scanned')}${kpi(incidents.length, 'Observations')}</tr></table>
+      <h3>All guards in this shift (${worked.length})</h3>
+      ${table(['Guard', 'Routes completed', 'Ended early', 'Stops scanned', 'Observations'], perGuard.map((x) => [`<strong>${esc(x.g.full_name || 'Guard')}</strong>`, String(x.completed), String(x.early), String(x.scans), String(x.inc.length)]))}
+      ${perGuard.map((x) => `
+      <h3>${esc(x.g.full_name || 'Guard')}</h3>
+      ${x.runs.length === 0 ? '<p>No route was walked in this shift.</p>' : table(['Route', 'Time', 'Stops', 'Status', 'Not scanned'], x.runs.map((r: any) => [`<strong>${esc(r.name)}</strong>`, esc(r.time), `${r.done} of ${r.total}`, esc(r.status), r.crosses && !r.completed ? 'Part of this run is in another shift' : r.missed.length ? esc(r.missed.join(', ')) : '-']))}
+      ${x.inc.length === 0 ? '' : table(['Case', 'Time', 'Observation', 'Status'], x.inc.map((i: any) => [i.case_number ? 'RKS-' + String(i.case_number).padStart(6, '0') : '-', esc(hm(i.reported_at)), esc(i.title || 'Observation'), esc(i.status || 'OPEN')]))}`).join('')}
+      <p style="font-size:11px;color:#64748b;">Guards who walked a route, scanned a stop or reported an observation in this shift. Sent automatically by Rakshak.</p>
+    </div>
+  </div>`;
+  return { subject, html, allGuards, worked };
+}
+
+/** Shift card recipients + default addresses + (when switched on) the supervisors of the guards who worked. */
+async function shiftMailGroups(supabase: any, tenantId: string, cfg: Record<string, string>, allGuards: any[], worked: any[]): Promise<MailGroups> {
+  const extra = new Set<string>(splitEmails(cfg['DAILY_REPORT_EMAILS'] || ''));
+  if (cfg['DAILY_REPORT_TO_SUPERVISOR'] === 'true') {
+    const byId = new Map<string, any>(allGuards.map((g) => [String(g.guard_id), g]));
+    const sups = [...new Set(worked.map((g) => String(g.reporting_to || '')).filter(Boolean))];
+    const noMail: string[] = [];
+    for (const id of sups) { const e = safeEmail(byId.get(id)?.email); if (e) extra.add(e); else noMail.push(id); }
+    if (noMail.length > 0) { const blob = await getGuardExtendedProfilesMap(supabase); for (const id of noMail) { const e = safeEmail(blob?.[id]?.email); if (e) extra.add(e); } }
+  }
+  let rule: MailRule | undefined; try { rule = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}').shift } catch (_) {}
+  return resolveMailGroups(supabase, tenantId, { ...(rule || {}), emails: '' }, [...extra]);
+}
+
+/** Sends the report of ONE shift that ended recently. true = a mail was built in this run. Tried up to 5 times, then marked FAILED. */
+async function sendDueShiftReport(supabase: any, env: Bindings, t: any, cfg: Record<string, string>, shifts: ShiftDef[], nowMs: number, run: ScheduledRun): Promise<boolean> {
+  const delayMs = (Number(cfg['DAILY_REPORT_DELAY_MIN']) > 0 ? Number(cfg['DAILY_REPORT_DELAY_MIN']) : 15) * MIN_MS;
+  const due = shiftWindows(env, shifts).filter((w) => nowMs >= w.endMs + delayMs && nowMs < w.endMs + delayMs + 3 * 3600000);
+  for (const w of due) {
+    const key = { tenant_id: t.id, guard_id: 'AUTO_SHIFT', shift_name: `Shift report: ${w.name}`, report_date: localDate(env, w.startMs) };
+    const { data: row, error: rowErr } = await supabase.from('daily_report_log').select('status, error, created_at').match(key).maybeSingle();
+    if (rowErr) return false;
+    let attempt = 1;
+    if (row) {
+      if (row.status !== 'PENDING') continue; // sent, skipped or given up
+      const sentence = String(row.error || ''), tried = parseInt((sentence.match(/^attempt (\d+)/) || [])[1], 10) || 1;
+      if (!/^attempt \d+ failed/.test(sentence) && nowMs - Date.parse(row.created_at) < (5 + (tried - 1) * 4) * MIN_MS) continue; // may still be running
+      if (tried >= 5) { await supabase.from('daily_report_log').update({ status: 'FAILED', error: `Not sent after ${tried} tries. ${sentence.replace(/^attempt \d+( failed: )?/, '')}`.trim() }).match(key); continue; }
+      attempt = tried + 1;
+      // take the row only if nobody else changed it meanwhile
+      const { data: mine } = await supabase.from('daily_report_log').update({ error: `attempt ${attempt}` }).match({ ...key, status: 'PENDING', error: row.error }).select('guard_id');
+      if (!mine || mine.length === 0) continue;
+    }
+    const rep = await buildCombinedShiftReport(supabase, env, t.id, t.name, w.name, w.startMs, w.endMs);
+    if (!rep) continue; // nobody worked (or not synced yet): no mail, checked again until the 3 hours are over
+    if (!row) {
+      const claim = await supabase.from('daily_report_log').insert([{ ...key, status: 'PENDING', error: 'attempt 1' }]);
+      if (claim.error) continue; // another run was faster
+    }
+    const mail = await shiftMailGroups(supabase, t.id, cfg, rep.allGuards, rep.worked);
+    if (mail.to.length === 0) {
+      await supabase.from('daily_report_log').update({ status: 'SKIPPED', error: 'No recipient saved for the Shift report. Add an email or plant and press Save.' }).match(key);
+      continue;
+    }
+    const sent = await sendReportEmail(env, t.id, mail, rep.subject, rep.html, undefined, undefined, undefined, run);
+    await supabase.from('daily_report_log').update(sent.ok
+      ? { status: 'SENT', error: null, recipients: mailLogText(mail), sent_at: new Date().toISOString() }
+      : { status: 'PENDING', error: `attempt ${attempt} failed: ${String(sent.error || 'mail not sent').slice(0, 300)}`, recipients: mailLogText(mail) }).match(key);
+    return true;
+  }
+  return false;
+}
+
+async function runDailyReports(env: Bindings, shiftOnly = false): Promise<boolean> {
+  const calls: RunCalls = { n: 0 };
+  const supabase = getSupabase(env, calls);
+  const { data: tenants } = await supabase.from('tenants').select('id, name, features, status, logo_url');
   const nowMs = Date.now();
   let budget = 40; // reports per run, keeps each scheduled run short
 
   for (const t of tenants || []) {
-    if (budget <= 0) break;
+    if (budget < 40) break; // PHASE32_CALLS: one report per run for all organisations together
     const f = normalizeTenantFeatures(t.features);
     if ((t.status || 'ACTIVE') !== 'ACTIVE' || !f.module_patrol.allow_daily_reports || !f.module_integrations.channels.gmail_oauth) continue;
 
     const cfg = await loadTenantConfig(supabase, t.id);
-    if (cfg['DAILY_REPORT_ENABLED'] !== 'true') continue;
     const shifts = parseShifts(cfg['DAILY_REPORT_SHIFTS']);
-    if (shifts.length === 0) continue;
-    const delayMs = (Number(cfg['DAILY_REPORT_DELAY_MIN']) > 0 ? Number(cfg['DAILY_REPORT_DELAY_MIN']) : 15) * MIN_MS;
-
-    // Only shifts that ended recently (grace of 3 hours covers a delayed scheduler run).
-    const due = shiftWindows(env, shifts).filter((w) => nowMs >= w.endMs + delayMs && nowMs < w.endMs + delayMs + 3 * 3600000);
-    for (const w of due) {
-      const guards = await guardsActiveBetween(supabase, t.id, new Date(w.startMs).toISOString(), new Date(w.endMs).toISOString());
-      for (const g of guards) {
-        if (budget <= 0) break;
-        const key = { tenant_id: t.id, guard_id: String(g.guard_id), shift_name: w.name, report_date: localDate(env, w.startMs) };
-
-        // Claim the slot first so two runs can never send the same report twice.
-        const claim = await supabase.from('daily_report_log').insert([{ ...key, status: 'PENDING' }]);
-        if (claim.error) {
-          const { data: existing } = await supabase.from('daily_report_log').select('status').match(key).maybeSingle();
-          if (!existing || existing.status !== 'FAILED') continue; // already sent / skipped
-        }
-        budget--;
-
-        let shiftRule: MailRule | undefined; try { shiftRule = JSON.parse(cfg['REPORT_SCHEDULES_JSON'] || '{}').shift } catch (_) {}
-        const mail = await resolveMailGroups(supabase, t.id, { ...(shiftRule || {}), emails: '' }, await reportRecipients(supabase, cfg, g));
-        const recipients = mail.to;
-        if (recipients.length === 0) {
-          await supabase.from('daily_report_log').update({ status: 'SKIPPED', error: 'No recipient configured' }).match(key);
-          continue;
-        }
-        const report = await buildShiftReport(supabase, env, t.name, g, w.startMs, w.endMs, w.name);
-        const sent = await sendReportEmail(env, t.id, mail, report.subject, report.html);
-        await supabase.from('daily_report_log')
-          .update({ status: sent.ok ? 'SENT' : 'FAILED', error: sent.error || null, recipients: mailLogText(mail), sent_at: sent.ok ? new Date().toISOString() : null })
-          .match(key);
-      }
+    const run: ScheduledRun = { calls, cfg, logoUrl: t.logo_url };
+    if (shiftOnly) {
+      // one job per run: shift report, else a waiting Route Completed mail, else maps of runs that ended (PHASE33_MAPS)
+      const on = cfg['DAILY_REPORT_ENABLED'];
+      try { if (on === 'true' && shifts.length > 0 && await sendDueShiftReport(supabase, env, t, cfg, shifts, nowMs, run)) { budget--; continue; } } catch (e) { console.error('shift report failed', e); budget--; continue; }
+      try { if (on !== 'false' && await retryRouteMail(env, supabase, t.id, run, nowMs)) { budget--; continue; } } catch (e) { console.error('Route Completed mail not repeated', e); budget--; continue; }
+      try { if (on === 'true') await saveEndedRunMaps(env, supabase, t.id, run, nowMs); } catch (e) { console.error('maps not saved', e); }
+      continue;
     }
+    if (cfg['DAILY_REPORT_ENABLED'] !== 'true') continue;
+    if (shifts.length === 0) continue;
 
     // Custom Daily Send Time Scheduler (defaults to 20:00 site local time)
     const sendTime = (cfg['DAILY_REPORT_SEND_TIME'] || '20:00').trim();
@@ -5037,7 +5348,7 @@ async function runDailyReports(env: Bindings): Promise<boolean> {
             filename: built.filename,
             contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             contentBase64: built.excelBase64,
-          });
+          }, undefined, undefined, run, built.savedMaps);
           await supabase.from('daily_report_log').update({
             status: res.ok ? 'SENT' : 'FAILED',
             error: res.error || null,
@@ -5074,6 +5385,38 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const { data: tenant } = await supabase.from('tenants').select('name').eq('id', tenantId).maybeSingle();
     const cfg = await loadTenantConfig(supabase, tenantId);
+
+    // PHASE33_MAPS: Resend of a Route Completed row = exactly that report (saved copy, or built again)
+    if (body?.route_report && body?.guard_id && body?.date_from) {
+      const m = String(body.route_report).match(/^Route Completed: (.*?)(?: \((\d\d:\d\d)\))?$/);
+      const s = m ? await findCompletedRun(supabase, c.env, tenantId, { guard_id: String(body.guard_id), date: String(body.date_from).slice(0, 10), route: m[1], hm: m[2] }) : null;
+      if (!s) return c.json({ success: false, message: 'This completed route was not found.' }, 404);
+      const obj = c.env.R2_BUCKET ? await c.env.R2_BUCKET.get(routeMailKey(tenantId, String(s.id))) : null;
+      if (obj) {
+        const r = await sendSavedRouteMail(c.env, supabase, tenantId, String(s.id), await obj.json() as SavedRouteMail, 1);
+        return r.ok ? c.json({ success: true, sent: 1, message: 'Route Completed report sent again.' }) : c.json({ success: false, message: `${r.error || 'Email send failed'}. It will be tried again automatically.` }, 500);
+      }
+      c.executionCtx.waitUntil(dispatchRouteCompletionReport(c.env, tenantId, String(s.guard_id), s, String(s.end_time)));
+      return c.json({ success: true, sent: 1, message: 'The report is being built and sent.' });
+    }
+
+    // PHASE32_SHIFT: Resend of a shift report = the same report again, for the same shift and date
+    if (body?.shift_report && body?.date_from) {
+      const off = siteOffsetMinutes(c.env) * MIN_MS;
+      const def = parseShifts(cfg['DAILY_REPORT_SHIFTS']).find((s) => s.name === body.shift_report);
+      const day = Date.parse(`${String(body.date_from).slice(0, 10)}T00:00:00.000Z`);
+      if (!def || Number.isNaN(day)) return c.json({ success: false, message: 'This shift no longer exists in the settings.' }, 404);
+      const [sh, sm] = def.start.split(':').map(Number), [eh, em] = def.end.split(':').map(Number);
+      const s0 = day - off + (sh * 60 + sm) * MIN_MS; let e0 = day - off + (eh * 60 + em) * MIN_MS; if (e0 <= s0) e0 += 86400000;
+      const rep = await buildCombinedShiftReport(supabase, c.env, tenantId, tenant?.name || 'Site', def.name, s0, e0);
+      if (!rep) return c.json({ success: false, message: 'No guard worked in this shift.' }, 404);
+      const mail = await shiftMailGroups(supabase, tenantId, cfg, rep.allGuards, rep.worked);
+      if (mail.to.length === 0) return c.json({ success: false, message: 'No recipient configured for the Shift report.' }, 400);
+      const res = await sendReportEmail(c.env, tenantId, mail, rep.subject, rep.html);
+      if (!res.ok) return c.json({ success: false, message: res.error || 'Email send failed' }, 500);
+      await supabase.from('daily_report_log').insert([{ tenant_id: tenantId, guard_id: 'MANUAL_SHIFT', shift_name: `Shift report: ${def.name} (resent ${localHM(c.env, Date.now())})`, report_date: String(body.date_from).slice(0, 10), status: 'SENT', recipients: mailLogText(mail), sent_at: new Date().toISOString() }]);
+      return c.json({ success: true, sent: 1, message: `Shift report sent to ${mail.to.join(', ')}` });
+    }
 
     // Handle typed report requests (individual, shift, daily, weekly, monthly, incident)
     if (body?.report_type) {
@@ -5137,7 +5480,7 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
         built = await generateTypedReport(supabase, c.env, tenantId, plantName, rType, customStartMs, customEndMs, shiftLabel, filterGuardId, cutoffLabel);
       }
       if (body?.pdf === true) {
-        const pdfBase64 = await buildServerReportPdf(c.env, tenantId, built.html);
+        const pdfBase64 = await buildServerReportPdf(c.env, tenantId, built.html, undefined, built.savedMaps);
         return c.json({ success: true, filename: built.filename, pdfBase64 });
       }
       if (body?.preview || body?.download) {
@@ -5174,7 +5517,9 @@ app.post('/api/v1/daily-reports/send-now', async (c) => {
           contentBase64: built.excelBase64,
         },
         typeof body?.pdfBase64 === 'string' && body.pdfBase64.length > 100 ? body.pdfBase64 : undefined,
-        typeof body?.pdfFilename === 'string' && body.pdfFilename.trim() ? body.pdfFilename.trim() : undefined
+        typeof body?.pdfFilename === 'string' && body.pdfFilename.trim() ? body.pdfFilename.trim() : undefined,
+        undefined,
+        built.savedMaps
       );
       if (!res.ok) return c.json({ success: false, message: res.error || 'Email send failed' }, 500);
       try {
@@ -7561,7 +7906,8 @@ app.post('/api/v1/admin/test-gmail', async (c) => {
 async function getValidGmailAccessToken(
   supabase: any,
   configMap: Record<string, string>,
-  keyPrefix: string = ''
+  keyPrefix: string = '',
+  saveToken = true // PHASE32_CALLS: a scheduled run does not store the short-lived token (saves a call; a new one is fetched every time anyway)
 ): Promise<{ token: string | null; error?: string }> {
   const clientId = (configMap['GMAIL_CLIENT_ID'] || '').trim();
   const clientSecret = (configMap['GMAIL_CLIENT_SECRET'] || '').trim();
@@ -7586,7 +7932,7 @@ async function getValidGmailAccessToken(
 
       const data: any = await res.json().catch(() => ({}));
       if (res.ok && data.access_token) {
-        await supabase
+        if (saveToken) await supabase
           .from('admin_configurations')
           .upsert([{ key_name: `${keyPrefix}GMAIL_ACCESS_TOKEN`, key_value: data.access_token }], {
             onConflict: 'key_name',
@@ -8087,6 +8433,12 @@ export default {
     // Every-2-days Supabase keepalive cron ("0 6 */2 * *")
     if (event.cron === '0 6 */2 * *') {
       try { await pingSupabaseKeepalive(env, 'CRON'); } catch (e) { console.error('pingSupabaseKeepalive failed', e); }
+      return;
+    }
+
+    // PHASE32_SHIFT: shift reports have their own timer, so they never use up the calls of the scheduled report
+    if (event.cron === '*/2 * * * *') {
+      try { await runDailyReports(env, true); } catch (e) { console.error('shift reports failed', e); }
       return;
     }
 

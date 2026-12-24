@@ -101,3 +101,6 @@ _phase0_backup/
 
 # Gradle build caches
 **/android/.gradle/
+
+# one-time update scripts
+/phase*.sh

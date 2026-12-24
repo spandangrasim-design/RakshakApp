@@ -294,11 +294,13 @@ export function parseReportHtml(html: string): Block[] {
   return blocks;
 }
 
+const MAX_NEW_MAPS = 60; // maps drawn in one report (PHASE33_MAPS, was 12); satellite pictures are limited separately
+
 export interface PdfMap {
   w: number; h: number;
   incidentMap?: boolean;
   mapNote?: string;
-  tiles: { x: number; y: number; jpeg: Uint8Array }[];
+  tiles: { x: number; y: number; jpeg: Uint8Array; key?: string }[]; // key = which satellite picture (PHASE33_MAPS)
   rings: { x: number; y: number; r: number }[];
   qrLine: { x: number; y: number }[];
   capLine: { x: number; y: number }[];
@@ -436,7 +438,7 @@ export async function loadRouteMapSpec(src: string, noTiles = false, ctx?: TileC
             .catch(() => null);
           if (ctx) ctx.cache.set(key, p);
         }
-        jobs.push(p.then((b) => { if (b) tiles.push({ x: dx, y: dy, jpeg: b }); }));
+        jobs.push(p.then((b) => { if (b) tiles.push({ x: dx, y: dy, jpeg: b, key }); }));
     }
     await Promise.all(jobs);
     return tiles.length === jobs.length ? tiles : [];
@@ -477,18 +479,55 @@ export async function loadRouteMapSpec(src: string, noTiles = false, ctx?: TileC
   }
 }
 
-export async function collectReportMaps(html: string): Promise<Record<string, PdfMap>> {
+// PHASE33_MAPS: a finished map as one file: [length][JSON of the drawing][satellite pictures]
+export function encodeSavedMap(map: PdfMap, src: string): Uint8Array {
+  const head = new TextEncoder().encode(JSON.stringify({ v: 1, src, map: { ...map, tiles: map.tiles.map((t) => ({ x: t.x, y: t.y, key: t.key, len: t.jpeg.length })) } }));
+  const out = new Uint8Array(4 + head.length + map.tiles.reduce((n, t) => n + t.jpeg.length, 0));
+  new DataView(out.buffer).setUint32(0, head.length);
+  out.set(head, 4);
+  let at = 4 + head.length;
+  for (const t of map.tiles) { out.set(t.jpeg, at); at += t.jpeg.length; }
+  return out;
+}
+
+/** Reads a saved map and paints it in `color` (the guard's colour of this report). `shared` keeps every satellite picture once. */
+export function decodeSavedMap(buf: Uint8Array, color: string, shared: Map<string, Uint8Array>): { map: PdfMap; src: string } | null {
+  if (buf.length < 8) return null;
+  const n = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(0);
+  if (n < 2 || 4 + n > buf.length) return null;
+  const h = JSON.parse(new TextDecoder().decode(buf.subarray(4, 4 + n)));
+  if (h.v !== 1 || !h.map || !Array.isArray(h.map.tiles)) return null;
+  let at = 4 + n;
+  const tiles: PdfMap['tiles'] = [];
+  for (const t of h.map.tiles) {
+    const end = at + Number(t.len);
+    if (!(end <= buf.length)) return null; // incomplete file
+    let jpeg = t.key ? shared.get(t.key) : undefined;
+    if (!jpeg) { jpeg = buf.slice(at, end); if (t.key) shared.set(t.key, jpeg); }
+    tiles.push({ x: t.x, y: t.y, key: t.key, jpeg });
+    at = end;
+  }
+  const map: PdfMap = { ...h.map, tiles };
+  const rgb = hexRgb(color);
+  for (const m of map.capMarkers) m.color = color;
+  for (const l of map.capLines || []) if (rgb) l.rgb = rgb;
+  for (const l of map.trailLines || []) l.rgb = color;
+  return { map, src: String(h.src).split('2563eb').join(color.replace('#', '')) };
+}
+
+export async function collectReportMaps(html: string, tileLimit = 36, ready: Record<string, PdfMap> = {}): Promise<Record<string, PdfMap>> {
   const out: Record<string, PdfMap> = {};
   const re = /<img\b[^>]*\bsrc\s*=\s*"([^"]*route-map\.svg[^"]*)"/gi;
   let m: RegExpExecArray | null, n = 0;
   const seen = new Set<string>();
-  while ((m = re.exec(html))) { const s0 = decode(m[1]); if (!s0.includes("?incident=")) seen.add(s0); }
+  while ((m = re.exec(html))) { const s0 = decode(m[1]); if (!s0.includes("?incident=") && !ready[s0]) seen.add(s0); }
   // PHASE27_TILES: all route maps (max 12) share ONE download budget of 36 tiles (Free plan: 50 outside requests per run); tiles are reused between maps
-  const ctx: TileCtx = { cache: new Map(), left: 36, mapsLeft: Math.min(12, seen.size) };
+  const ctx: TileCtx = { cache: new Map(), left: tileLimit, mapsLeft: Math.min(MAX_NEW_MAPS, seen.size) };
   while ((m = re.exec(html))) {
     const src = decode(m[1]);
     const isIncident = src.includes("?incident=");
-    if (out[src] || (n >= 12 && !isIncident)) continue;
+    if (!out[src] && ready[src]) { out[src] = ready[src]; continue; } // PHASE33_MAPS: saved map, nothing to download
+    if (out[src] || (n >= MAX_NEW_MAPS && !isIncident)) continue;
     const spec = await loadRouteMapSpec(src, false, isIncident ? undefined : ctx);
     if (!isIncident) ctx.mapsLeft = Math.max(0, ctx.mapsLeft - 1);
     if (spec) { out[src] = spec; if (!isIncident) n++; }
@@ -659,7 +698,9 @@ export function reportHtmlToPdfBase64(
         o.push(`0.86 0.15 0.15 rg 1 G 1.2 w ${circle(x0 + mp.trailEnds.end.x * sc, yb + (mp.h - mp.trailEnds.end.y) * sc, 5 * sc)} B`);
       }
       poly(mp.qrLine, '0.02 0.59 0.41', true, 1.6);
-      if (mp.capLines && mp.capLines.length) { for (const g of mp.capLines) poly(g.pts, g.rgb, false, 1.8); } else poly(mp.capLine, '0.15 0.39 0.92', false, 1.8);
+      if (!(mp.trailLines && mp.trailLines.length)) { // PHASE29_LINES: with a walked path the capture line is not drawn (it looked like a second path)
+        if (mp.capLines && mp.capLines.length) { for (const g of mp.capLines) poly(g.pts, g.rgb, false, 1.8); } else poly(mp.capLine, '0.15 0.39 0.92', false, 1.8);
+      }
       for (const d of mp.drifts) poly([{ x: d.x1, y: d.y1 }, { x: d.x2, y: d.y2 }], '0.86 0.15 0.15', true, 1.3);
       const label = (cx: number, cy: number, w: number, h: number, txt: string, rgb: string, fs: number) => {
         const bx = x0 + (cx - w / 2) * sc, by = yb + (mp.h - cy - h / 2) * sc;
@@ -667,6 +708,10 @@ export function reportHtmlToPdfBase64(
         const twd = tw(toWin(txt), fs * sc, true);
         o.push(`BT /F2 ${(fs * sc).toFixed(2)} Tf 1 g ${(bx + (w * sc - twd) / 2).toFixed(2)} ${(by + (h * sc) / 2 - fs * sc * 0.35).toFixed(2)} Td (${esc(toWin(txt))}) Tj ET`);
       };
+      for (const m of mp.capMarkers) { // PHASE29_LINES: capture dots first, so a dot never covers the text of a label
+        const dcol = (m.color && hexRgb(m.color)) || (m.far ? '0.86 0.15 0.15' : '0.15 0.39 0.92');
+        o.push(`${dcol} rg 1 G 0.8 w ${circle(x0 + m.x * sc, yb + (mp.h - m.y) * sc, 4 * sc)} B`);
+      }
       // PHASE27B_BACK: labels sit where they always did (on / just above their point); the map and the lines stay readable
       for (const d of mp.drifts) label((d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2 + 13, Math.max(32, d.label.length * 6.2 + 8), 13, d.label, '0.57 0.25 0.05', 8);
       for (const m of mp.qrMarkers) label(m.x, m.y, 42, 16, m.label, '0.02 0.59 0.41', 8);
@@ -686,7 +731,6 @@ export function reportHtmlToPdfBase64(
           poly([{x:m.x,y:m.y},{x:lx,y:ly}], '0.86 0.15 0.15', false, 0.8);
           label(lx,ly,44,15,m.label,col,8);
         } else label(m.x, m.y - 22, Math.max(44, m.label.length * 5.2 + 10), 15, m.label, col, 8);
-        o.push(`${col} rg 1 G 0.8 w ${circle(x0 + m.x * sc, yb + (mp.h - m.y) * sc, 4 * sc)} B`);
       }
       if (mp.mapNote) label(mp.w/2, mp.h-10, mp.w-4, 16, mp.mapNote, '0.15 0.20 0.27', 9);
       o.push('Q');
